@@ -1500,6 +1500,12 @@ def cmd_repair(args):
 def cmd_doctor(args):
     cfg = load_cfg()
     problems = 0
+    fixes = []          # --fix 时要执行的动作，检查阶段只登记不执行
+    # 先记下权限：下面的 check_config() 会重写 config.json（顺带 chmod 600），
+    # 等检查走到权限那一项时早就被改回来了，检查会永远"通过"。
+    cfgp = RUNTIME / "config.json"
+    cfgp_mode = (cfgp.stat().st_mode & 0o777) if cfgp.exists() else None
+    log_mode = (LOG_PATH.stat().st_mode & 0o777) if LOG_PATH.exists() else None
     out(f"{C_DIM}=== proxyctl doctor ==={C_R}")
     core = core_path(cfg)
     if core.exists():
@@ -1525,6 +1531,7 @@ def cmd_doctor(args):
     rs = [d["tag"] for d in rule_set_defs(cfg)]
     if c.get("cn_direct") and len(rs) < 3:
         warn(f"规则集不全（只有 {rs}），国内直连会退化；跑 proxyctl rules update")
+        fixes.append(("rules", "更新缺失的规则集"))
     else:
         ok(f"规则集：{', '.join(rs) or '无'}")
     if c.get("ad_block", True):
@@ -1532,6 +1539,7 @@ def cmd_doctor(args):
             ok("广告拦截：已开启（geosite-category-ads-all 规则集就绪）")
         else:
             warn("广告拦截已开启但缺少 geosite-category-ads-all.srs；跑 proxyctl rules update")
+            fixes.append(("rules", "更新广告规则集"))
     port, api = eff_port(cfg), eff_api_port(cfg)
     pid = running_pid()
     pl = listener_pids(port)
@@ -1577,14 +1585,15 @@ def cmd_doctor(args):
             if bad:
                 err(f"系统 DNS 没指向 TUN（{', '.join(bad)}）—— 查询会走路由器/运营商，泄漏")
                 problems += 1
+                fixes.append(("dns", f"把 {', '.join(bad)} 的 DNS 指回 TUN"))
             else:
                 ok(f"系统 DNS 全部指向 TUN（{tun_dns_addr(cfg)}）")
-    cfgp = RUNTIME / "config.json"
-    if cfgp.exists():
-        mode = cfgp.stat().st_mode & 0o777
+    if cfgp_mode is not None:
+        mode = cfgp_mode
         if mode & 0o077:
             err(f"{cfgp.name} 权限是 {mode:03o}（含全部节点密码/uuid 明文，应为 600）—— 跑 proxyctl gen 修复")
             problems += 1
+            fixes.append(("chmod", f"把 {cfgp.name} 收紧到 600"))
         else:
             ok(f"{cfgp.name} 权限 {mode:03o}")
     if pid and port_open(api):
@@ -1593,6 +1602,7 @@ def cmd_doctor(args):
             urllib.request.urlopen(f"http://127.0.0.1:{api}/version", timeout=3).read()
             err(f"clash api（{api}）无需鉴权即可访问 —— 本机任意进程/网页可读写代理状态")
             problems += 1
+            fixes.append(("api", "给 clash api 加 secret（需要重启内核生效）"))
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 ok(f"clash api 需要鉴权（{api}）")
@@ -1602,6 +1612,7 @@ def cmd_doctor(args):
             warn(f"clash api 不可达（{api}）")
     if SYSPROXY_STATE.exists():
         warn(f"存在系统代理备份 {SYSPROXY_STATE.name}：接管前的设置还没还原（proxyctl sysproxy off 会还原）")
+        fixes.append(("sysproxy", "把系统代理还原到接管前的状态"))
     dom = [n["server"] for n in cfg["nodes"] if not is_ip(n["server"])]
     if dom:
         try:
@@ -1619,7 +1630,12 @@ def cmd_doctor(args):
         except Exception as e:
             warn(f"引导 DoH 查询失败：{e}")
             problems += 1
-    if LOG_PATH.exists():
+    if log_mode is not None:
+        lmode = log_mode
+        if lmode & 0o077:
+            err(f"日志权限是 {lmode:03o}（日志含访问过的域名，应为 600）")
+            problems += 1
+            fixes.append(("chmod", f"把 {LOG_PATH.name} 收紧到 600"))
         groups = log_errors()
         real = [(n, s) for n, s, noise in groups if not noise]
         noise_n = sum(n for n, _s, noise in groups if noise)
@@ -1636,8 +1652,57 @@ def cmd_doctor(args):
     out()
     if problems:
         warn(f"发现 {problems} 个待处理项")
+        if fixes:
+            out(f"  可自动修复 {len(fixes)} 项：")
+            for kind, desc in fixes:
+                out(f"    · {desc}")
+            if getattr(args, "fix", False):
+                _doctor_fix(fixes, cfg)
+            else:
+                out(f"  {C_DIM}跑 {Path(__file__).name} doctor --fix 自动处理{C_R}")
     else:
         ok("体检通过")
+    return problems
+
+
+def _doctor_fix(fixes, cfg):
+    """执行 doctor 登记的可修项。每项独立 try，一个失败不影响其余。"""
+    out(f"\n{C_DIM}--- 自动修复 ---{C_R}")
+    kinds = [k for k, _d in fixes]
+    need_restart = False
+    for kind, desc in fixes:
+        try:
+            if kind == "chmod":
+                for path in (RUNTIME / "config.json", LOG_PATH):
+                    if path.exists() and (path.stat().st_mode & 0o077):
+                        os.chmod(path, 0o600)
+                        ok(f"已收紧 {path.name} → 600")
+            elif kind == "sysproxy":
+                sysproxy_off()
+            elif kind == "dns":
+                dns_override_on(cfg)
+                bad = dns_misconfigured(cfg)
+                if bad:
+                    warn(f"仍有网卡没指到 TUN：{', '.join(bad)}")
+                else:
+                    ok("系统 DNS 已指回 TUN")
+            elif kind == "rules":
+                cmd_rules(argparse.Namespace(action="update"))
+            elif kind == "api":
+                # 配置里已经有 secret 才会 401；这里能做的只是重新生成配置并提示重启
+                write_config(cfg)
+                ok("配置已重新生成（含 clash api secret）")
+                need_restart = True
+        except SystemExit:
+            warn(f"修复失败：{desc}")
+        except Exception as e:  # noqa: BLE001
+            warn(f"修复失败（{desc}）：{e}")
+    if need_restart and running_pid():
+        out()
+        warn("clash api secret 需要重启内核才生效：sudo proxyctl restart")
+    elif "rules" in kinds:
+        out()
+        info("规则集更新后需要 proxyctl restart 生效")
 
 
 def _srs_ok(p):
@@ -2495,7 +2560,9 @@ def build_parser():
     sp.add_argument("--dry-run", action="store_true")
     sp.set_defaults(func=cmd_tune)
 
-    sub.add_parser("doctor", help="体检").set_defaults(func=cmd_doctor)
+    sp = sub.add_parser("doctor", help="体检")
+    sp.add_argument("--fix", action="store_true", help="自动修复可修项（权限/系统代理/DNS/规则集）")
+    sp.set_defaults(func=cmd_doctor)
     sp = sub.add_parser("disable", help="停用节点（不进 selector）")
     sp.add_argument("node")
     sp.set_defaults(func=lambda a: cmd_toggle(a, True))

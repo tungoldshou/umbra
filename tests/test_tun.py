@@ -651,6 +651,26 @@ check(sample.get("down") is None, "内核没跑时采样记为 None（能看出�
 check("at" in sample, "采样带时间戳")
 
 
+print("\n[F24] doctor 的权限检查不能被自己的 write_config 洗白")
+calls = isolate()
+# doctor 里 check_config() 会 write_config()，顺带 chmod 600；
+# 如果权限检查放在它之后，就永远显示"通过"（假绿灯）。
+pc.write_config(pc.load_cfg())
+os.chmod(pc.RUNTIME / "config.json", 0o644)
+cfg = pc.load_cfg()
+cfgp = pc.RUNTIME / "config.json"
+cfgp_mode = cfgp.stat().st_mode & 0o777
+pc.check_config(cfg)          # 这一步会把权限改回 600
+after = cfgp.stat().st_mode & 0o777
+check(cfgp_mode & 0o077 != 0, "检查前能观察到 644")
+check(after & 0o077 == 0, "check_config 会顺手改回 600（所以必须先记权限再检查）")
+# --fix 的 chmod 分支应能真正收紧
+os.chmod(cfgp, 0o644)
+pc._doctor_fix([("chmod", "收紧权限")], cfg)
+check(cfgp.stat().st_mode & 0o077 == 0, "doctor --fix 把 config.json 收紧到 600")
+
+
+
 
 
 
