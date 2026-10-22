@@ -4,7 +4,7 @@ macOS 上的自建轻量代理客户端：sing-box 内核的前端，Python 单�
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.1.1（`./proxyctl -V`）
+- 版本：0.1.2（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -70,6 +70,8 @@ backups/                本机数据/旧版本归档（root/、runtime/ 分目�
 launchd/                守护任务模板（__ROOT__ 占位）+ install.sh
 watchdog.py             看门狗：当前节点挂了自动切换，全挂则刷新节点列表
 monitor-vps.py          VPS 流量/服务健康/线路延迟巡检
+monitor-vps.local.example.json  VPS 连接信息示例（真实值放 monitor-vps.local.json，不入库）
+monitor-vps.local.json  真实的 VPS 地址/SSH 端口/trafficStats secret（0600，不入库）
 refresh-free-nodes.py   免费节点订阅刷新
 subcmd.py               订阅管理实现（proxyctl sub 调用）
 tests/test_tun.py       TUN/DNS 防泄漏补丁的回归测试（全部打桩，不碰真系统）
@@ -120,11 +122,16 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 ## 安全约定
 
 - `nodes.json`、`subs.json`、`free-nodes/` 含节点凭据 / 订阅地址，已在 `.gitignore` 中排除，**不要提交**。
+- `monitor-vps.local.json` 含 VPS 地址、SSH 端口和 trafficStats secret，同样排除；仓库只放
+  `monitor-vps.local.example.json` 占位示例，首次使用复制成 `.local.json` 并 `chmod 600`。
 - `runtime/` 内有生成的 config、日志、DNS 备份，同样不入库。
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
 
+- **0.1.2**（2026-10-22）：`monitor-vps.py` 的 VPS 地址、SSH 端口与 trafficStats secret 从源码移到
+  `monitor-vps.local.json`（不入库，可用 `PROXYCTL_VPS_*` / `PROXYCTL_STATS_*` 环境变量覆盖），
+  仓库只留 `.example.json` 占位；缺配置时给出明确提示而不是拼出无效 SSH 命令。
 - **0.1.1**（2026-10-22）：DNS 分流细化（`direct_domains` 提到 `geosite-gfw` 之前，与路由层对齐）；
   新增广告拦截 `client.ad_block`（默认开：DNS 回 NXDOMAIN + 路由 reject，误杀可用显式名单放行）；
   TUN + `block_ipv6` 时 DNS `strategy=prefer_ipv4`；`rules update` 在 `.srs` 直链下架时回退 geo db 导出；

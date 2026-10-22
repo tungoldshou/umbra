@@ -1,0 +1,7 @@
+{
+  "vps_host": "203.0.113.10",
+  "vps_ssh_port": 22,
+  "vps_user": "root",
+  "stats_secret": "REPLACE_WITH_HYSTERIA_TRAFFICSTATS_SECRET",
+  "stats_url": "http://127.0.0.1:9999/traffic"
+}

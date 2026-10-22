@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""VPS 监控（198.51.100.10）：流量用量 + 服务健康 + 线路延迟。
+"""VPS 监控：流量用量 + 服务健康 + 线路延迟。
 
 设计取舍：
 - 纯标准库，不依赖第三方包；只读，不做任何切换（切换交给 watchdog.py，避免两者抢动作）。
 - 流量统计来自 hysteria 的 trafficStats（服务端 127.0.0.1:9999），经 ssh 读取，不暴露公网。
 - trafficStats 是内存计数，服务重启就归零 —— 所以本地用「累计偏移 + 当月份」的方式记账。
 - 套餐流量未知时按 QUOTA_GB 估算，第一次跑会提示你改。
+- 服务端地址 / SSH 端口 / stats secret 属于私有数据，放在 monitor-vps.local.json
+  （已在 .gitignore，建议 chmod 600），仓库只提交 monitor-vps.local.example.json。
 
 用法：
+    cp monitor-vps.local.example.json monitor-vps.local.json  # 先填真实值
     python3 monitor-vps.py                # 巡检一次，正常/异常都打印
     python3 monitor-vps.py --quiet        # 只在有问题时打印并通知
     python3 monitor-vps.py --json         # 机器可读
@@ -27,17 +30,46 @@ from datetime import datetime, timezone
 
 # ----------------------------------------------------------------- 配置
 
-VPS_HOST = "198.51.100.10"
-VPS_SSH_PORT = 22
-VPS_USER = "root"
-STATS_SECRET = "REDACTED-STATS-SECRET"
-STATS_URL = "http://127.0.0.1:9999/traffic"
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+# 私有数据（服务端地址/端口/secret）不入库：放 monitor-vps.local.json，环境变量可覆盖。
+LOCAL_CONFIG = os.path.join(BASE, "monitor-vps.local.json")
+
+
+def _load_local_config() -> dict:
+    try:
+        with open(LOCAL_CONFIG, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # noqa: BLE001
+        print(f"读取 {os.path.basename(LOCAL_CONFIG)} 失败：{e}", file=sys.stderr)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+_LOCAL = _load_local_config()
+
+
+def _conf(key: str, env: str, default):
+    """环境变量 > monitor-vps.local.json > 默认值。"""
+    val = os.environ.get(env)
+    if val not in (None, ""):
+        return val
+    return _LOCAL.get(key, default)
+
+
+VPS_HOST = str(_conf("vps_host", "PROXYCTL_VPS_HOST", ""))
+VPS_SSH_PORT = int(_conf("vps_ssh_port", "PROXYCTL_VPS_SSH_PORT", 22))
+VPS_USER = str(_conf("vps_user", "PROXYCTL_VPS_USER", "root"))
+STATS_SECRET = str(_conf("stats_secret", "PROXYCTL_STATS_SECRET", ""))
+STATS_URL = str(_conf("stats_url", "PROXYCTL_STATS_URL", "http://127.0.0.1:9999/traffic"))
+CONFIGURED = bool(VPS_HOST and STATS_SECRET)
 
 PROXY = "http://127.0.0.1:10808"          # 本机 sing-box 混合端口
 LATENCY_URL = "https://www.gstatic.com/generate_204"
 LATENCY_WARN_MS = 3000
 
-BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "runtime", "monitor-state.json")
 LOG_FILE = os.path.join(BASE, "runtime", "monitor.log")
 NODES_FILE = os.path.join(BASE, "nodes.json")
@@ -46,11 +78,22 @@ DEFAULT_QUOTA_GB = 2000                   # 未知套餐时的保守值，用 --
 WARN_RATIO = 0.80
 CRIT_RATIO = 0.95
 
-SSH = [
-    "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-    "-o", "StrictHostKeyChecking=yes",
-    "-p", str(VPS_SSH_PORT), f"{VPS_USER}@{VPS_HOST}",
-]
+CONFIG_HINT = (
+    "缺少服务端连接信息：把 monitor-vps.local.example.json 复制为 "
+    "monitor-vps.local.json 并填入 vps_host / vps_ssh_port / stats_secret"
+    "（chmod 600；该文件已在 .gitignore 中）。"
+)
+
+
+def ssh_argv() -> list[str] | None:
+    """SSH 命令前缀；未配置时返回 None。"""
+    if not CONFIGURED:
+        return None
+    return [
+        "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=yes",
+        "-p", str(VPS_SSH_PORT), f"{VPS_USER}@{VPS_HOST}",
+    ]
 
 # ----------------------------------------------------------------- 小工具
 
@@ -70,7 +113,10 @@ def run(cmd: list[str], timeout: int = 25) -> tuple[int, str]:
 
 
 def ssh_run(remote_cmd: str, timeout: int = 25) -> tuple[int, str]:
-    return run(SSH + [remote_cmd], timeout=timeout)
+    argv = ssh_argv()
+    if argv is None:
+        return 2, CONFIG_HINT
+    return run(argv + [remote_cmd], timeout=timeout)
 
 
 def load_state() -> dict:
@@ -259,6 +305,11 @@ def main() -> int:
         print(f"已设置套餐月流量：{args.set_quota:g} GB")
         if args.set_used is None:
             return 0
+
+    if not CONFIGURED:
+        print(CONFIG_HINT)
+        log("CONFIG " + CONFIG_HINT)
+        return 2
 
     if args.set_used is not None:
         cur = fetch_traffic()

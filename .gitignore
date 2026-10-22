@@ -6,6 +6,7 @@ nodes.json
 nodes.json.bak*
 subs.json
 free-nodes/
+monitor-vps.local.json
 
 # 内核二进制，体积大；用 proxyctl setup 从 v2rayN 目录复制
 bin/
