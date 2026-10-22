@@ -154,6 +154,34 @@ proxy_domains 走远程）、广告拦截（规则集加载、NXDOMAIN/reject �
 显式名单放行、`ad_block=false` 全关、DNS `strategy=prefer_ipv4`）、
 路由优先级（gfw proxy 在 geoip-cn/geosite-cn 之前）、`repair` 两条分支。
 
+## hijack-dns 只收 53 端口（2026-10-23 修）
+
+```py
+{"network": ["udp"], "port": [5353, 5355], "outbound": "direct"}   # mDNS / LLMNR 先直连
+{"protocol": ["dns"], "port": [53], "action": "hijack-dns"}        # 只劫持真正的 DNS 端口
+```
+
+**症状**：日志里成串出现
+
+```
+router: process DNS packet: unpack request: bad question name: dns: bad rdata
+router: process DNS packet: unpack request: bad question name: dns: buffer size too small
+```
+
+**定位过程**：267 条报错全部落在 33 个 trace 上，每个 trace 只在 1–2 秒内爆发（连接本身
+存活 1–5 分钟）；时间上完全落在 DNS 分流上线（0.1.1）之后的旧进程里，04:43 重启后归零。
+报错来自 miekg/dns 的 `Unpack`：`bad rdata` 是 QNAME 标签非法，`buffer size too small`
+是报文被截断——两者都表示「交给 DNS 模块的东西不是一条合法 DNS 查询」。
+
+**根因**：原规则 `{"protocol": ["dns"], "action": "hijack-dns"}` 没有端口限制，凡是 sniff
+判成 dns 的流量都会被交给 DNS 模块解包。mDNS（5353）与 LLMNR（5355）的报文长得像 DNS，
+但多播响应、QU 位、被 MTU 截断的包都会让解包失败，于是刷出上面的错。它们本来就不该走代理。
+
+**没抓包验证的部分**：本机 `sudo` 需要密码（`sudo -n true` 直接报错），没法 `tcpdump -i utun9` 确认发送方进程，
+所以「是哪个客户端发的」仍未定位；上面的加固消除了 mDNS/LLMNR 这一整类可能来源，
+并把这些报错登记为已知归因（`proxyctl log --errors` 会直接给出结论）。若升级后再出现，
+说明确实有客户端在 53 端口上跑非 DNS 协议。
+
 ## 已知边界
 
 - 多播规则（`224.0.0.0/4`、`ff00::/8`）实际不命中——sing-box 不装多播路由，AirDrop/mDNS 走 en0 本来就正常。

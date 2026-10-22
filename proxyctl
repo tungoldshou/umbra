@@ -529,7 +529,15 @@ def build_rules(cfg, tun_on, rs):
     c = cfg["client"]
     rules = [
         {"action": "sniff"},
-        {"protocol": ["dns"], "action": "hijack-dns"},
+        # mDNS(5353) / LLMNR(5355) 必须先直连出去，且不能被下面的 hijack-dns 收走。
+        # 它们是 Bonjour / Windows 名字解析，报文虽然长得像 DNS，但常见的多播响应、
+        # 带 QU 位、被 MTU 截断的包会让 miekg/dns 的 Unpack 失败，日志里刷出
+        # "process DNS packet: unpack request: bad question name: dns: bad rdata"。
+        # 这些从来不该走代理，直连即可，顺带消掉这类噪音。
+        {"network": ["udp"], "port": [5353, 5355], "outbound": "direct"},
+        # hijack-dns 限定在真正的 DNS 端口 53：不加 port 限制时，凡是 sniff 判成 dns
+        # 的流量都会被交给 DNS 模块解包，非标准报文就会报上面那两条错。
+        {"protocol": ["dns"], "port": [53], "action": "hijack-dns"},
         {"outbound": "direct", "clash_mode": "Direct"},
         {"outbound": "proxy", "clash_mode": "Global"},
     ]
@@ -810,6 +818,25 @@ _LOG_NOISE = (
 
 def _log_is_noise(sig):
     return any(n in sig for n in _LOG_NOISE)
+
+
+# 已经定过因、但不算"网络切换噪音"的报错：仍然算真实报错（可能指向真问题），
+# 只是把结论写在这里，省得每次都要重新查一遍。
+_LOG_KNOWN = {
+    "process dns packet: unpack request: bad question name":
+        "有非标准 DNS 报文被当成 DNS 请求解包（miekg/dns Unpack 失败）。"
+        "hijack-dns 已限定到 53 端口、mDNS/LLMNR 已改为直连；若再出现，"
+        "多半是某个客户端在 53 端口上跑非 DNS 协议",
+    "process dns packet: unpack request: dns: buffer size too small":
+        "同上，报文被截断（DNS 报文长度与实际不符）",
+}
+
+
+def _log_known(sig):
+    for k, v in _LOG_KNOWN.items():
+        if k in sig:
+            return v
+    return ""
 
 
 def log_errors(limit=4000):
@@ -1695,6 +1722,10 @@ def cmd_doctor(args):
         real = [(n, s) for n, s, noise in groups if not noise]
         noise_n = sum(n for n, _s, noise in groups if noise)
         if real:
+            for n, s in real:
+                known = _log_known(s)
+                if known:
+                    rec("info", f"  已知归因（{n} 条）：{known}")
             top = real[0]
             rec("err", f"日志本次运行有 {sum(n for n, _s in real)} 条真实报错（{len(real)} 类），最多的一类：\n"
                 f"    {top[0]}× {top[1][:160]}\n"

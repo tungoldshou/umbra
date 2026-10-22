@@ -595,7 +595,7 @@ rs_defs = pc.rule_set_defs(cfg)
 rules = pc.build_rules(cfg, tun_on, [d["tag"] for d in rs_defs])
 check(isinstance(rules, list) and len(rules) >= 8, "build_rules 返回规则列表")
 check(rules[0].get("action") == "sniff", "第一条是 sniff")
-check(rules[1].get("action") == "hijack-dns", "第二条劫持 DNS")
+check(any(r.get("action") == "hijack-dns" for r in rules), "有 hijack-dns 规则")
 tags = [r["outbound"] for r in rules if "outbound" in r]
 check("direct" in tags and "proxy" in tags, "直连与代理规则都存在")
 # 显式直连名单必须排在 reject 之前（否则用户放行的域名会被广告规则误杀）
@@ -668,6 +668,27 @@ check(after & 0o077 == 0, "check_config 会顺手改回 600（所以必须先记
 os.chmod(cfgp, 0o644)
 pc._doctor_fix([("chmod", "收紧权限")], cfg)
 check(cfgp.stat().st_mode & 0o077 == 0, "doctor --fix 把 config.json 收紧到 600")
+
+
+print("\n[F25] hijack-dns 只收 53 端口，mDNS/LLMNR 先直连")
+calls = isolate()
+cfg = pc.load_cfg()
+rules = pc.build_rules(cfg, True, [d["tag"] for d in pc.rule_set_defs(cfg)])
+hijack = [r for r in rules if r.get("action") == "hijack-dns"]
+check(len(hijack) == 1, "只有一条 hijack-dns 规则")
+check(hijack[0].get("port") == [53], "hijack-dns 限定 53 端口（避免非标准 DNS 报文被解包报错）")
+mdns = [r for r in rules if r.get("port") == [5353, 5355]]
+check(len(mdns) == 1, "有 mDNS/LLMNR 直连规则")
+check(mdns[0].get("outbound") == "direct", "mDNS/LLMNR 走直连")
+idx_mdns = rules.index(mdns[0])
+idx_hijack = rules.index(hijack[0])
+check(idx_mdns < idx_hijack, "mDNS/LLMNR 规则排在 hijack-dns 之前（否则会被劫走）")
+# 已知归因表
+check("53" in pc._log_known("process dns packet: unpack request: bad question name"), "bad rdata 有已知归因说明")
+check(pc._log_known("something else entirely") == "", "无关报错没有归因")
+# 这两类仍然算真实报错（不塞进噪音）
+check(not pc._log_is_noise("bad question name dns bad rdata"), "bad rdata 不当作噪音，仍是真实报错")
+
 
 
 
