@@ -166,14 +166,177 @@ elif [ -f "$PKG_ROOT/proxyctl" ]; then
   PKG_VER="$(grep -m1 '^VERSION = ' "$PKG_ROOT/proxyctl" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/')"
 fi
 
-printf '  %-12s %s (%s)\n' "系统"     "$OS" "$OS_LABEL"
-printf '  %-12s %s (uname -m 为 %s)\n' "架构" "$ARCH" "$ARCH_RAW"
-printf '  %-12s %s\n' "初始化系统" "$INIT_SYS"
-printf '  %-12s %s\n' "安装目录"   "$PREFIX"
-printf '  %-12s %s\n' "命令目录"   "$BIN_DIR"
-printf '  %-12s %s\n' "模式"       "$MODE_LABEL"
-printf '  %-12s %s\n' "包版本"     "${PKG_VER:-未知（无 VERSION 文件）}"
-printf '  %-12s %s\n' "包目录"     "$PKG_ROOT"
+# ---- 内核版本 ----
+# 「内核」在这套工具里有两层意思，两件都要看：
+#   1) 系统内核：uname -r。TUN 靠 utun + 路由接管，老 macOS 上行为不一致。
+#   2) sing-box 内核：包里的 bin/sing-box。架构不符 / 缺动态库 / 被 Gatekeeper
+#      隔离都会跑不起来，而它跑不起来 = 装完 proxyctl up 必然失败。
+KERNEL_RAW="$(uname -r 2>/dev/null || true)"
+MACOS_VER=""
+if [ "$OS" = "darwin" ]; then
+  MACOS_VER="$(sw_vers -productVersion 2>/dev/null || true)"
+fi
+if [ -n "${MACOS_VER}" ]; then
+  KERNEL_SHOW="Darwin ${KERNEL_RAW}（macOS ${MACOS_VER}）"
+else
+  KERNEL_SHOW="${KERNEL_RAW:-未知}"
+fi
+
+# TUN 的系统基线：低于它不拦安装（系统代理模式照样能用），但要提前说清楚。
+TUN_MIN_MACOS=13
+MACOS_MAJOR=""
+case "${MACOS_VER}" in
+  "")  ;;
+  *.*) MACOS_MAJOR="${MACOS_VER%%.*}" ;;
+  *)   MACOS_MAJOR="${MACOS_VER}" ;;
+esac
+case "${MACOS_MAJOR}" in
+  ''|*[!0-9]*) MACOS_MAJOR="" ;;
+esac
+
+# 包内 sing-box：真跑一次 `version`。这是唯一可靠的「能不能在本机跑」的判断，
+# 比猜架构字符串准——CPU 类型、动态库、Gatekeeper 隔离全包含在这一次执行里。
+CORE_BIN="$PKG_ROOT/bin/sing-box"
+CORE_SHOW=""
+CORE_BROKEN=0
+CORE_MISSING=0
+CORE_WHY=""
+CORE_OUT=""
+CORE_QUARANTINED=0
+if [ ! -f "${CORE_BIN}" ]; then
+  CORE_SHOW="未随包提供"
+  CORE_MISSING=1
+elif [ ! -x "${CORE_BIN}" ]; then
+  CORE_SHOW="没有可执行位"
+  CORE_BROKEN=1
+  CORE_WHY="Permission denied"
+else
+  # macOS 上带 com.apple.quarantine 的二进制一执行就弹 Gatekeeper 对话框，
+  # 在无人值守的安装脚本里会直接卡死（实测挂住 60s+）。先查 xattr，查到了不跑。
+  if [ "$OS" = "darwin" ] && command -v xattr >/dev/null 2>&1; then
+    if xattr "${CORE_BIN}" 2>/dev/null | grep -q '^com\.apple\.quarantine$'; then
+      CORE_QUARANTINED=1
+    fi
+  fi
+  if [ "${CORE_QUARANTINED}" = 1 ]; then
+    CORE_SHOW="被 Gatekeeper 隔离"
+    CORE_BROKEN=1
+    CORE_WHY="quarantine"
+  else
+    # 探测要有超时：损坏/挂死的二进制不能让安装脚本无限等。macOS 自带没有
+    # timeout 命令（那是 GNU coreutils），所以自己拿后台进程 + 轮询兜底。
+    CORE_RC=0
+    CORE_OUT=""
+    if command -v timeout >/dev/null 2>&1; then
+      CORE_OUT="$(timeout 10 "${CORE_BIN}" version 2>&1)" || CORE_RC=$?
+    else
+      CORE_TMP="${TMPDIR:-/tmp}/proxyctl-core.$$"
+      "${CORE_BIN}" version >"${CORE_TMP}" 2>&1 &
+      CORE_PID=$!
+      # 用 SECONDS 内建算截止时间，不数循环次数：小数秒 sleep 不是所有系统都有，
+      # 退回 sleep 1 时「次数」就不等于「秒数」了。
+      CORE_DEADLINE=$((SECONDS + 10))
+      while kill -0 "${CORE_PID}" 2>/dev/null; do
+        if [ "${SECONDS}" -ge "${CORE_DEADLINE}" ]; then
+          kill -TERM "${CORE_PID}" 2>/dev/null || true
+          sleep 1
+          kill -KILL "${CORE_PID}" 2>/dev/null || true
+          CORE_RC=124
+          break
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+      done
+      if [ "${CORE_RC}" = 0 ]; then
+        wait "${CORE_PID}" 2>/dev/null || CORE_RC=$?
+      else
+        wait "${CORE_PID}" 2>/dev/null || true
+      fi
+      CORE_OUT="$(cat "${CORE_TMP}" 2>/dev/null || true)"
+      rm -f "${CORE_TMP}"
+    fi
+
+    if [ "${CORE_RC}" = 0 ]; then
+      CORE_VER="$(printf '%s\n' "${CORE_OUT}" | sed -n 's/^sing-box version \(.*\)$/\1/p' | head -1)"
+      CORE_ENV="$(printf '%s\n' "${CORE_OUT}" | sed -n 's/^Environment: \(.*\)$/\1/p' | head -1)"
+      CORE_SHOW="${CORE_VER:-版本未知}（可执行"
+      if [ -n "${CORE_ENV}" ]; then CORE_SHOW="${CORE_SHOW}，${CORE_ENV}"; fi
+      CORE_SHOW="${CORE_SHOW}）"
+    else
+      CORE_SHOW="跑不起来"
+      CORE_BROKEN=1
+      if [ "${CORE_RC}" = 124 ]; then
+        CORE_WHY="timeout"
+      else
+        CORE_WHY="${CORE_OUT}"
+      fi
+    fi
+  fi
+fi
+
+# 跑不起来的原因分四类，处理方式完全不同，别混成一句「失败」。
+core_hint() {
+  case "$1" in
+    *"Bad CPU type"*|*"cannot execute binary file"*|*"Exec format error"*)
+      printf '内核架构与本机不符（本机 %s）：换对应架构的发布包；或装完跑 proxyctl setup 从 v2rayN 目录复制本机内核' "$ARCH" ;;
+    *"Library not loaded"*|*"dyld"*|*"error while loading shared libraries"*)
+      printf '内核缺动态库（打包机系统版本比本机新）：换本机构建的包；或跑 proxyctl setup 复制本机内核' ;;
+    *"Killed"*|*"killed"*|*"Operation not permitted"*|*"cannot be opened"*)
+      if [ "$OS" = "darwin" ]; then
+        printf '内核被 Gatekeeper 隔离拦下：xattr -d com.apple.quarantine "%s"' "$CORE_BIN"
+      else
+        printf '内核被系统拦下（noexec 挂载 / SELinux / AppArmor）：检查挂载选项与审计日志'
+      fi ;;
+    *"Permission denied"*)
+      printf '内核没有可执行位：chmod 755 "%s"' "$CORE_BIN" ;;
+    quarantine)
+      if [ "$OS" = "darwin" ]; then
+        printf '被 Gatekeeper 隔离（不会自动执行，避免弹窗卡住安装）：xattr -d com.apple.quarantine "%s"' "$CORE_BIN"
+      else
+        printf '被安全策略拦下'
+      fi ;;
+    timeout)
+      printf '执行 10 秒无响应（二进制损坏或系统弹窗卡住）：换本机构建的包，或跑 proxyctl setup 复制内核' ;;
+    "") printf '内核无法执行（没有任何输出）' ;;
+    *) printf '内核无法执行，原始输出：%s' "$1" ;;
+  esac
+}
+
+# 表格对齐：printf 的 %-12s 按字节数补空格，中文标签（3 字节/字）会提前顶格，
+# 中英混排就对不齐了。按显示宽度补：ASCII 算 1 列、UTF-8 多字节字符算 2 列。
+# 只用字节数推算，不依赖 locale（LC_ALL=C 下照样对）。
+pad_label() {
+  lab="$1"
+  nbytes="$(printf '%s' "${lab}" | LC_ALL=C wc -c | tr -d '[:space:]')"
+  # tr 不补换行，wc -c 才是纯 ASCII 字节数（用 sed 会多算一个 \n）
+  ascii="$(printf '%s' "${lab}" | LC_ALL=C tr -cd '\000-\177' | LC_ALL=C wc -c | tr -d '[:space:]')"
+  wide=$(( (nbytes - ascii) / 3 ))
+  width=$(( ascii + wide * 2 ))
+  out="${lab}"
+  while [ "${width}" -lt 12 ]; do out="${out} "; width=$((width + 1)); done
+  printf '%s' "${out}"
+}
+
+printf '  %s %s (%s)\n' "$(pad_label "系统")" "$OS" "$OS_LABEL"
+printf '  %s %s (uname -m 为 %s)\n' "$(pad_label "架构")" "$ARCH" "$ARCH_RAW"
+printf '  %s %s\n' "$(pad_label "初始化系统")" "$INIT_SYS"
+printf '  %s %s\n' "$(pad_label "安装目录")" "$PREFIX"
+printf '  %s %s\n' "$(pad_label "命令目录")" "$BIN_DIR"
+printf '  %s %s\n' "$(pad_label "模式")" "$MODE_LABEL"
+printf '  %s %s\n' "$(pad_label "包版本")" "${PKG_VER:-未知（无 VERSION 文件）}"
+printf '  %s %s\n' "$(pad_label "包目录")" "$PKG_ROOT"
+printf '  %s %s\n' "$(pad_label "系统内核")" "$KERNEL_SHOW"
+printf '  %s %s\n' "$(pad_label "sing-box")" "$CORE_SHOW"
+
+if [ -n "${MACOS_MAJOR}" ] && [ "${MACOS_MAJOR}" -lt "${TUN_MIN_MACOS}" ]; then
+  warn "macOS ${MACOS_VER} 低于 TUN 基线（macOS ${TUN_MIN_MACOS}）：TUN 模式可能起不来"
+  info "  不拦安装；装完先用系统代理模式：proxyctl sysproxy on"
+fi
+if [ "${CORE_BROKEN}" = 1 ]; then
+  warn "包内 sing-box $(core_hint "${CORE_WHY}")"
+  info "  不拦安装；装完可跑 proxyctl setup 从 v2rayN 目录复制本机内核"
+elif [ "${CORE_MISSING}" = 1 ]; then
+  info "包里没有 bin/sing-box（仓库模式常见）：装完跑 proxyctl setup 从 v2rayN 目录复制内核"
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
   info ""
