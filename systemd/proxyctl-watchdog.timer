@@ -1,0 +1,13 @@
+# 对应 launchd 的 StartInterval 7200 + RunAtLoad=true：开机 2 分钟后跑第一次，
+# 之后每 2 小时一次。用 OnUnitActiveSec 而不是 OnCalendar —— 语义就是"距上次跑完多久"。
+[Unit]
+Description=每 2 小时跑一次 proxyctl 看门狗
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2h
+AccuracySec=1min
+Unit=proxyctl-watchdog.service
+
+[Install]
+WantedBy=timers.target

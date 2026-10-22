@@ -10,6 +10,27 @@ macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Pyt
 
 ## 快速开始
 
+### 装到新机器（分发安装）
+
+```bash
+# 方式一：curl | bash（从发布源拉最新版）
+curl -fsSL https://example.com/proxyctl/get.sh | bash
+
+# 方式二：下载发布包，本地安装
+curl -fsSLO https://example.com/proxyctl/proxyctl-0.3.0-darwin-arm64.tar.gz
+tar xzf proxyctl-0.3.0-darwin-arm64.tar.gz && cd proxyctl-0.3.0-darwin-arm64
+bash install.sh                    # 默认装到 ~/.proxyctl
+bash install.sh --system           # 系统级：/opt/proxyctl + /usr/local/bin（需 root）
+bash install.sh --dry-run          # 只看会做什么，不写文件
+bash install.sh --rollback         # 回滚到上一份快照
+bash install.sh --uninstall        # 卸载（不动 nodes.json / .snapshots/）
+```
+
+`install.sh` 会自动检测 OS/架构/init 系统（launchd / systemd）/python3/依赖，
+缺什么提示装什么；`--no-deps` 只警告不退出，`--no-services` 跳过定时任务。
+
+### 在已有仓库里用
+
 ```bash
 cd ~/Projects/proxyctl
 

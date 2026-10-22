@@ -1,0 +1,780 @@
+#!/usr/bin/env bash
+# proxyctl 安装器。
+#
+# 用法：
+#   bash install.sh                       # 装到 ~/.proxyctl
+#   bash install.sh --prefix /opt/foo     # 自定义安装目录
+#   sudo bash install.sh --system         # 装到 /opt/proxyctl（命令进 /usr/local/bin）
+#   bash install.sh --rollback            # 回滚到上一份版本快照
+#   bash install.sh --uninstall           # 卸载（删目录前会二次确认）
+#   bash install.sh --dry-run             # 只打印要做什么，不动手
+#
+# 选项：
+#   --prefix DIR   安装目录（默认 ~/.proxyctl；--system 时为 /opt/proxyctl）
+#   --system       系统级安装（/opt/proxyctl + /usr/local/bin，需要 root）
+#   --no-deps      依赖缺失只警告不退出（装完可能跑不起来）
+#   --force        跳过交互确认（卸载时也跳过；仍会做安全路径校验）
+#   --rollback     用 proxyctl snapshot restore 回到上一份快照
+#   --uninstall    卸载
+#   --dry-run      所有动作只打印不执行
+#   --no-services  不安装定时任务（launchd/systemd），适合测试、容器或自己管服务
+#
+# 兼容 macOS 自带的 bash 3.2：不用关联数组 / mapfile / ${var,,}。
+set -euo pipefail
+
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "✘ 请用 bash 运行：bash install.sh [选项]" >&2
+  exit 1
+fi
+
+PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PKG_NAME="proxyctl"
+SELF="$(basename "${BASH_SOURCE[0]}")"
+
+# ---- 选项 ----
+PREFIX_OPT=""
+SYSTEM=0
+NO_DEPS=0
+FORCE=0
+DO_ROLLBACK=0
+DO_UNINSTALL=0
+DRY_RUN=0
+NO_SERVICES=0
+
+# 用法说明 = 文件开头的连续注释块（不写死行号，改注释不会错位）
+usage() { awk 'NR>1 && /^#/ {sub(/^# ?/, ""); print; next} NR>1 {exit}' "$PKG_ROOT/$SELF"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix)
+      [ $# -ge 2 ] || { echo "✘ --prefix 需要一个目录参数" >&2; exit 1; }
+      PREFIX_OPT="$2"; shift 2 ;;
+    --prefix=*)
+      PREFIX_OPT="${1#--prefix=}"; shift ;;
+    --system)     SYSTEM=1; shift ;;
+    --no-deps)    NO_DEPS=1; shift ;;
+    --force|-f)   FORCE=1; shift ;;
+    --rollback)   DO_ROLLBACK=1; shift ;;
+    --uninstall)  DO_UNINSTALL=1; shift ;;
+    --dry-run|-n) DRY_RUN=1; shift ;;
+    --no-services) NO_SERVICES=1; shift ;;
+    --help|-h)    usage; exit 0 ;;
+    --version|-V)
+      if [ -f "$PKG_ROOT/VERSION" ]; then cat "$PKG_ROOT/VERSION"
+      else grep -m1 '^VERSION = ' "$PKG_ROOT/proxyctl" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/'
+      fi
+      exit 0 ;;
+    *) echo "✘ 未知参数：$1（--help 看用法）" >&2; exit 1 ;;
+  esac
+done
+
+if [ "$DO_ROLLBACK" = 1 ] && [ "$DO_UNINSTALL" = 1 ]; then
+  echo "✘ --rollback 和 --uninstall 不能同时用" >&2
+  exit 1
+fi
+
+# 运维动作（回滚/卸载）不需要安装包本身：不查 curl/tar、不校验包完整性。
+# 否则一台 curl 坏掉、或者本地文件被改过的机器，连卸载都做不了。
+MAINT=0
+if [ "$DO_ROLLBACK" = 1 ] || [ "$DO_UNINSTALL" = 1 ]; then MAINT=1; fi
+
+# ---- 输出 ----
+C_DIM=""; C_R=""; C_OK=""; C_WARN=""; C_ERR=""
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_DIM=$'\033[2m'; C_R=$'\033[0m'; C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'
+fi
+step() { printf '\n%s=== %s ===%s\n' "$C_DIM" "$1" "$C_R"; }
+ok()   { printf '  %s✔%s %s\n' "$C_OK" "$C_R" "$1"; }
+warn() { printf '  %s!%s %s\n' "$C_WARN" "$C_R" "$1"; }
+err()  { printf '  %s✘%s %s\n' "$C_ERR" "$C_R" "$1" >&2; }
+info() { printf '  %s%s%s\n' "$C_DIM" "$1" "$C_R"; }
+die()  { err "$1"; shift || true; for l in "$@"; do printf '    %s\n' "$l" >&2; done; exit 1; }
+
+# 执行动作：dry-run 时只打印。描述在前，命令在后。
+act() {
+  desc="$1"; shift
+  if [ "$DRY_RUN" = 1 ]; then
+    printf '  %s[dry-run]%s %s\n' "$C_DIM" "$C_R" "$desc"
+    return 0
+  fi
+  "$@"
+}
+
+confirm() {
+  if [ "$FORCE" = 1 ]; then return 0; fi
+  if [ "$DRY_RUN" = 1 ]; then return 0; fi
+  printf '  %s [y/N] ' "$1"
+  ans=""
+  read -r ans || ans=""
+  case "$ans" in
+    y|Y|yes|YES|Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# =========================================================================== 系统检测
+step "系统检测"
+OS_RAW="$(uname -s)"
+case "$OS_RAW" in
+  Darwin) OS="darwin"; OS_LABEL="macOS" ;;
+  Linux)  OS="linux";  OS_LABEL="Linux" ;;
+  *) die "不支持的系统：$OS_RAW" "proxyctl 只支持 macOS（完整）和 Linux（部分支持）" ;;
+esac
+
+ARCH_RAW="$(uname -m)"
+case "$ARCH_RAW" in
+  arm64|aarch64) ARCH="arm64" ;;
+  x86_64|amd64|x64) ARCH="x86_64" ;;
+  *) ARCH="$ARCH_RAW" ;;
+esac
+
+INIT_SYS="none"
+if [ "$OS" = "darwin" ] && command -v launchctl >/dev/null 2>&1; then
+  INIT_SYS="launchd"
+elif command -v systemctl >/dev/null 2>&1; then
+  INIT_SYS="systemd"
+fi
+
+# 安装目录
+if [ -n "$PREFIX_OPT" ]; then
+  PREFIX="$PREFIX_OPT"
+elif [ "$SYSTEM" = 1 ]; then
+  PREFIX="/opt/$PKG_NAME"
+else
+  PREFIX="$HOME/.$PKG_NAME"
+fi
+case "$PREFIX" in
+  /*) ;;
+  *) PREFIX="$(cd "$PWD" && pwd)/$PREFIX" ;;
+esac
+# 去掉结尾斜杠（否则 rm -rf 的路径校验和拼接都会出怪问题）
+while [ "${PREFIX%/}" != "$PREFIX" ] && [ "$PREFIX" != "/" ]; do PREFIX="${PREFIX%/}"; done
+
+if [ "$SYSTEM" = 1 ]; then
+  BIN_DIR="/usr/local/bin"
+  MODE_LABEL="系统安装（需要 root）"
+else
+  BIN_DIR="$HOME/.local/bin"
+  MODE_LABEL="用户安装"
+fi
+
+PKG_VER=""
+if [ -f "$PKG_ROOT/VERSION" ]; then
+  PKG_VER="$(head -1 "$PKG_ROOT/VERSION" | tr -d '[:space:]')"
+elif [ -f "$PKG_ROOT/proxyctl" ]; then
+  # 从仓库直接装（没有 VERSION 文件）时，从主程序里抠版本号
+  PKG_VER="$(grep -m1 '^VERSION = ' "$PKG_ROOT/proxyctl" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/')"
+fi
+
+printf '  %-12s %s (%s)\n' "系统"     "$OS" "$OS_LABEL"
+printf '  %-12s %s (uname -m 为 %s)\n' "架构" "$ARCH" "$ARCH_RAW"
+printf '  %-12s %s\n' "初始化系统" "$INIT_SYS"
+printf '  %-12s %s\n' "安装目录"   "$PREFIX"
+printf '  %-12s %s\n' "命令目录"   "$BIN_DIR"
+printf '  %-12s %s\n' "模式"       "$MODE_LABEL"
+printf '  %-12s %s\n' "包版本"     "${PKG_VER:-未知（无 VERSION 文件）}"
+printf '  %-12s %s\n' "包目录"     "$PKG_ROOT"
+
+if [ "$DRY_RUN" = 1 ]; then
+  info ""
+  warn "dry-run：以下所有动作只打印不执行"
+fi
+
+# =========================================================================== 依赖
+step "依赖检查"
+
+# 找可用的 python3（>= 3.9）。顺序：$PYTHON → PATH → 常见安装位置。
+py_version() { "$1" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null; }
+py_ok()      { "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; }
+
+PYTHON_BIN=""
+PY_VER=""
+PY_TOO_OLD=""
+for cand in ${PYTHON:-} $(command -v python3 2>/dev/null || true) \
+            /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+  [ -n "$cand" ] || continue
+  [ -x "$cand" ] || continue
+  v="$(py_version "$cand" || true)"
+  [ -n "$v" ] || continue
+  if py_ok "$cand"; then PYTHON_BIN="$cand"; PY_VER="$v"; break; fi
+  [ -n "$PY_TOO_OLD" ] || PY_TOO_OLD="$cand $v"
+done
+
+# 缺失依赖表：每项是 "命令|包名|说明"
+missing=()
+dep_ok() { printf '  %s✔%s %-14s %s\n' "$C_OK" "$C_R" "$1" "${2:-}"; }
+
+if [ -n "$PYTHON_BIN" ]; then
+  dep_ok "python3" "$PY_VER  ($PYTHON_BIN)"
+else
+  if [ -n "$PY_TOO_OLD" ]; then
+    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "python3" "版本过低（${PY_TOO_OLD}），需要 >= 3.9"
+  else
+    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "python3" "找不到"
+  fi
+  missing+=("python3")
+fi
+
+# 通用依赖 + 平台依赖。值里用 | 分隔「包名」与「用途说明」。
+check_cmd() {  # check_cmd <命令> <包名或空> <用途>
+  if command -v "$1" >/dev/null 2>&1; then
+    dep_ok "$1" "$(command -v "$1")"
+    return 0
+  fi
+  printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "$1" "缺少（$3）"
+  missing+=("$1|${2:-}|$3")
+  return 1
+}
+
+check_cmd curl "curl" "下载更新与节点订阅"
+check_cmd tar  "tar"  "解压发布包"
+if [ "$OS" = "darwin" ]; then
+  check_cmd plutil       "" "校验 launchd plist 语法（系统自带）"
+  check_cmd networksetup "" "设置系统代理与 DNS（系统自带）"
+  check_cmd launchctl    "" "加载定时任务（系统自带）"
+else
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user show-environment >/dev/null 2>&1; then
+      dep_ok "systemctl --user" "可用"
+    else
+      printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "systemctl --user" "用户实例连不上（见下方修复建议）"
+      missing+=("systemctl --user||systemd 用户实例没起来")
+    fi
+  else
+    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "systemctl" "缺少（定时任务需要 systemd）"
+    missing+=("systemctl|systemd|定时任务需要 systemd")
+  fi
+  if command -v resolvectl >/dev/null 2>&1; then
+    dep_ok "resolvectl" "$(command -v resolvectl)"
+  else
+    printf '  %s-!%s %-14s %s\n' "$C_WARN" "$C_R" "resolvectl" "可选：TUN 模式下的 DNS 接管会退回手改 /etc/resolv.conf"
+  fi
+fi
+
+# 依赖缺失的修复建议
+distro_hint() {
+  if [ "$OS" = "darwin" ]; then
+    echo "brew install $1"
+    return
+  fi
+  id=""
+  if [ -f /etc/os-release ]; then
+    id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1)"
+    like="$(sed -n 's/^ID_LIKE=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1)"
+    [ -n "$id" ] || id="$like"
+  fi
+  case "$id" in
+    *debian*|*ubuntu*) echo "sudo apt-get install -y $1" ;;
+    *fedora*|*rhel*|*centos*) echo "sudo dnf install -y $1" ;;
+    *arch*|*manjaro*) echo "sudo pacman -S $1" ;;
+    *suse*|*opensuse*) echo "sudo zypper install -y $1" ;;
+    *) echo "用你的包管理器安装 $1" ;;
+  esac
+}
+
+if [ ${#missing[@]} -gt 0 ]; then
+  printf '\n'
+  for m in "${missing[@]}"; do
+    name="${m%%|*}"
+    rest="${m#*|}"
+    pkg="${rest%%|*}"
+    use="${rest#*|}"
+    [ "$rest" = "$m" ] && { pkg=""; use=""; }
+    if [ -n "$pkg" ]; then
+      err "$name 缺失（${use}）→ $(distro_hint "$pkg")"
+    else
+      err "$name 缺失（${use}）→ 系统自带组件，请修复系统环境"
+    fi
+  done
+  printf '\n'
+  if [ "$OS" = "darwin" ]; then
+    info "macOS 上 plutil / networksetup / launchctl 属于系统自带，缺失通常意味着"
+    info "Command Line Tools 不完整：xcode-select --install"
+  else
+    info "Linux 上 systemd --user 连不上（SSH/无登录会话常见），开 linger 后重新登录："
+    info "  sudo loginctl enable-linger $USER"
+  fi
+  if [ "$MAINT" = 1 ]; then
+    warn "回滚/卸载不依赖这些组件，继续"
+  elif [ "$NO_DEPS" = 1 ]; then
+    warn "--no-deps：忽略缺失依赖继续（装完大概率跑不起来）"
+  else
+    die "依赖不满足，已中止（确定要硬装可加 --no-deps）"
+  fi
+else
+  ok "依赖齐全"
+fi
+
+# =========================================================================== 包校验
+step "安装包校验"
+
+MANIFEST_OK=0
+MF_RAW=""
+if [ "$MAINT" = 1 ]; then
+  # 回滚/卸载用不到包内容：本地文件本来就可能被改过（回滚后 VERSION 与 MANIFEST
+  # 天然不一致），在这里卡住会让用户连卸载都做不了。只读一下版本号用于显示。
+  info "回滚/卸载不校验安装包完整性（不需要包本身）"
+  if [ -f "$PKG_ROOT/MANIFEST.json" ] && [ -n "$PYTHON_BIN" ]; then
+    PKG_VER="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version") or "")' "$PKG_ROOT/MANIFEST.json" 2>/dev/null || true)"
+  fi
+  [ -n "$PKG_VER" ] || PKG_VER="未知"
+elif [ -f "$PKG_ROOT/MANIFEST.json" ]; then
+  MF_RAW="$("$PYTHON_BIN" - "$PKG_ROOT/MANIFEST.json" <<'PY' 2>/dev/null || true
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for k in ("name", "version", "os", "arch", "built_at", "python_min"):
+    print("%s\t%s" % (k, d.get(k) or ""))
+for f in d.get("files") or []:
+    print("file\t%s" % (f.get("path") or ""))
+PY
+)"
+  if [ -z "$MF_RAW" ]; then
+    die "MANIFEST.json 解析失败（文件损坏？）" "位置：$PKG_ROOT/MANIFEST.json"
+  fi
+  MANIFEST_OK=1
+else
+  warn "没有 MANIFEST.json：按开发模式安装（不做平台/版本校验）"
+  info "发布包一定有这个文件；从仓库直接装才会缺"
+fi
+
+mf_field() {
+  printf '%s\n' "$MF_RAW" | while IFS="$(printf '\t')" read -r k v; do
+    if [ "$k" = "$1" ]; then printf '%s' "$v"; break; fi
+  done
+}
+
+if [ "$MANIFEST_OK" = 1 ]; then
+  MF_NAME="$(mf_field name)"
+  MF_VER="$(mf_field version)"
+  MF_OS="$(mf_field os)"
+  MF_ARCH="$(mf_field arch)"
+  MF_PYMIN="$(mf_field python_min)"
+  [ -n "$MF_NAME" ] || die "MANIFEST.json 缺少 name 字段"
+  [ "$MF_NAME" = "$PKG_NAME" ] || die "包名不对：MANIFEST 写 ${MF_NAME}，期望 $PKG_NAME"
+  [ -n "$MF_VER" ] || die "MANIFEST.json 缺少 version 字段"
+  PKG_VER="$MF_VER"
+  if [ -n "$MF_OS" ] && [ "$MF_OS" != "$OS" ]; then
+    die "平台不匹配：这个包是 $MF_OS 的，当前系统是 $OS" \
+        "请下载 proxyctl-<版本>-$OS-$ARCH.tar.gz"
+  fi
+  if [ -n "$MF_ARCH" ] && [ "$MF_ARCH" != "$ARCH" ]; then
+    die "架构不匹配：这个包是 $MF_ARCH 的，当前机器是 $ARCH" \
+        "请下载 proxyctl-<版本>-$OS-$ARCH.tar.gz"
+  fi
+  if [ -n "$MF_PYMIN" ] && [ -n "$PYTHON_BIN" ]; then
+    # python_min 形如 "3.9"，只比较主次版本
+    pm_maj="${MF_PYMIN%%.*}"
+    pm_min="$(printf '%s' "${MF_PYMIN#*.}" | sed 's/[^0-9].*//')"
+    [ -n "$pm_min" ] || pm_min=0
+    if ! "$PYTHON_BIN" -c "import sys; sys.exit(0 if sys.version_info[:2] >= ($pm_maj, $pm_min) else 1)" 2>/dev/null; then
+      die "python3 版本过低：需要 >= ${MF_PYMIN}，当前 ${PY_VER}（${PYTHON_BIN}）" \
+          "macOS: brew install python@3.12    Debian/Ubuntu: sudo apt-get install python3.12"
+    fi
+  fi
+  ok "$PKG_NAME ${PKG_VER}（$MF_OS/${MF_ARCH}，python >= ${MF_PYMIN:-未标注}）"
+  info "构建时间：$(mf_field built_at)"
+  # 逐文件校验：包在路上被截断/篡改的话，这里就拦住
+  bad_sum=0
+  checked=0
+  for line in $("$PYTHON_BIN" - "$PKG_ROOT/MANIFEST.json" <<'PY' 2>/dev/null || true
+import hashlib, json, os, sys
+root = os.path.dirname(os.path.abspath(sys.argv[1]))
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for f in d.get("files") or []:
+    p = os.path.join(root, f["path"])
+    if not os.path.exists(p):
+        print("MISSING\t%s" % f["path"])
+        continue
+    h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    if h != f.get("sha256"):
+        print("BAD\t%s" % f["path"])
+PY
+); do
+    [ -n "$line" ] || continue
+    case "$line" in
+      MISSING*) err "包里缺少文件：${line#MISSING	}"; bad_sum=1 ;;
+      BAD*)     err "校验和不符（文件被改过）：${line#BAD	}"; bad_sum=1 ;;
+    esac
+  done
+  if [ "$bad_sum" = 0 ]; then
+    checked="$("$PYTHON_BIN" -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("files") or []))' "$PKG_ROOT/MANIFEST.json" 2>/dev/null || echo '?')"
+    ok "全部 $checked 个文件校验和一致"
+  else
+    die "安装包内容校验失败，拒绝安装" "重新下载：官方发布页的 proxyctl-<版本>-$OS-$ARCH.tar.gz 与同名 .sha256"
+  fi
+fi
+
+# =========================================================================== 安全路径
+# 任何删除/覆盖前都必须过这一关：路径绝对、非空、不是 /、不是 $HOME、不是 $HOME 的祖先。
+assert_safe_path() {
+  p="$1"
+  what="$2"
+  [ -n "$p" ] || die "$what 路径为空，拒绝操作"
+  case "$p" in
+    /*) ;;
+    *) die "$what 不是绝对路径（${p}），拒绝操作" ;;
+  esac
+  [ "$p" != "/" ] || die "$what 是 /，拒绝操作"
+  [ "$p" != "$HOME" ] || die "$what 等于 \$HOME（${p}），拒绝操作"
+  case "$HOME/" in
+    "$p"/*) die "${what}（${p}）是 \$HOME 的上级目录，拒绝操作" ;;
+  esac
+  case "$p" in
+    */..|*/../*) die "$what 含 .. 路径段（${p}），拒绝操作" ;;
+  esac
+  case "$p" in
+    /bin|/boot|/dev|/etc|/lib|/lib64|/opt|/proc|/root|/sbin|/srv|/sys|/usr|/usr/bin|/usr/local|/usr/local/bin|/var|/tmp|/Users|/home)
+      die "$what 是系统目录（${p}），拒绝操作" ;;
+  esac
+  return 0
+}
+
+# 只认「看起来像 proxyctl 安装目录」的目录：避免手滑 rm -rf 掉别的项目
+looks_like_install() {
+  d="$1"
+  [ -f "$d/proxyctl" ] || [ -f "$d/VERSION" ] || [ -f "$d/MANIFEST.json" ] || [ -d "$d/.snapshots" ] || [ -d "$d/runtime" ]
+}
+
+# =========================================================================== 回滚
+if [ "$DO_ROLLBACK" = 1 ]; then
+  step "回滚到上一份版本快照"
+  [ -f "$PREFIX/proxyctl" ] || die "没找到已安装的 proxyctl：$PREFIX" "先正常安装一次：bash $SELF"
+  if [ "$DRY_RUN" = 1 ]; then
+    info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl snapshot list"
+    info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl snapshot restore"
+    ok "dry-run 结束"
+    exit 0
+  fi
+  info "当前安装：$PREFIX"
+  "$PYTHON_BIN" "$PREFIX/proxyctl" snapshot list || true
+  printf '\n'
+  warn "即将用最近一份快照覆盖当前程序文件（nodes.json / subs.json / runtime/ 不动）"
+  confirm "继续回滚？" || { info "已取消"; exit 0; }
+  "$PYTHON_BIN" "$PREFIX/proxyctl" snapshot restore
+  ok "回滚完成（想再往前退一份：proxyctl snapshot restore <快照名>）"
+  exit 0
+fi
+
+# =========================================================================== 卸载
+if [ "$DO_UNINSTALL" = 1 ]; then
+  step "卸载 proxyctl"
+  assert_safe_path "$PREFIX" "安装目录"
+  WRAPPER="$BIN_DIR/$PKG_NAME"
+  assert_safe_path "$WRAPPER" "命令包装脚本"
+
+  printf '  将删除：\n'
+  printf '    · 安装目录      %s\n' "$PREFIX"
+  [ -f "$WRAPPER" ] && printf '    · 命令包装脚本  %s\n' "$WRAPPER"
+  if [ "$INIT_SYS" = "launchd" ]; then
+    printf '    · launchd 任务  %s/Library/LaunchAgents/com.zc.proxyctl.*.plist\n' "$HOME"
+  elif [ "$INIT_SYS" = "systemd" ]; then
+    printf '    · systemd 任务  %s/systemd/user/proxyctl-*.service|timer\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+  fi
+  printf '  保留：系统代理/DNS 设置（卸载后若还开着，先 proxyctl down）\n'
+
+  if ! looks_like_install "$PREFIX" && [ -e "$PREFIX" ]; then
+    die "$PREFIX 存在但不像 proxyctl 安装目录，为安全起见不删" \
+        "确认要删请手动执行：rm -rf '$PREFIX'"
+  fi
+  printf '\n'
+  confirm "确认卸载？（不可撤销）" || { info "已取消"; exit 0; }
+
+  if [ -f "$PREFIX/proxyctl" ]; then
+    info "停止内核…"
+    if [ "$DRY_RUN" = 1 ]; then
+      info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl down"
+    else
+      "$PYTHON_BIN" "$PREFIX/proxyctl" down || \
+        warn "停内核失败（TUN 模式需要 root：sudo $PYTHON_BIN $PREFIX/proxyctl down）"
+    fi
+  fi
+
+  # 先备份用户数据，再删目录 —— nodes.json 里是用户攒的节点，删了找不回来
+  if [ -f "$PREFIX/nodes.json" ] || [ -f "$PREFIX/subs.json" ]; then
+    BK="$HOME/.proxyctl-uninstalled-$(date +%Y%m%d-%H%M%S)"
+    if [ "$DRY_RUN" = 1 ]; then
+      info "[dry-run] 备份 nodes.json / subs.json → $BK"
+    else
+      mkdir -p "$BK"
+      for f in nodes.json subs.json MANIFEST.json VERSION; do
+        if [ -f "$PREFIX/$f" ]; then cp -p "$PREFIX/$f" "$BK/" 2>/dev/null || true; fi
+      done
+      chmod 700 "$BK" 2>/dev/null || true
+      chmod 600 "$BK"/nodes.json "$BK"/subs.json 2>/dev/null || true
+      ok "已备份节点与订阅 → $BK"
+    fi
+  fi
+
+  if [ "$INIT_SYS" = "launchd" ] && [ -f "$PREFIX/launchd/install.sh" ]; then
+    act "卸载 launchd 任务：bash $PREFIX/launchd/install.sh uninstall" \
+        bash "$PREFIX/launchd/install.sh" uninstall || warn "launchd 任务卸载失败（可手动 launchctl bootout）"
+  elif [ "$INIT_SYS" = "systemd" ] && [ -f "$PREFIX/systemd/install.sh" ]; then
+    act "卸载 systemd 任务：bash $PREFIX/systemd/install.sh uninstall" \
+        bash "$PREFIX/systemd/install.sh" uninstall || warn "systemd 任务卸载失败（可手动 systemctl --user disable）"
+  fi
+
+  if [ -f "$WRAPPER" ] || [ -L "$WRAPPER" ]; then
+    act "删除命令包装脚本 $WRAPPER" rm -f "$WRAPPER"
+  fi
+
+  act "删除安装目录 $PREFIX" rm -rf "$PREFIX"
+  printf '\n'
+  ok "已卸载"
+  info "如果 $BIN_DIR 是你为 proxyctl 才加进 PATH 的，可以从 shell 配置里去掉"
+  exit 0
+fi
+
+# =========================================================================== 安装 / 升级
+step "准备安装"
+
+# 安装也要过路径安全校验（不能只在卸载时校验）：
+# `--prefix /` 真的会把文件写进根目录，`--prefix /tmp` 会把整个 /tmp 当安装目录。
+WRAPPER="$BIN_DIR/$PKG_NAME"
+assert_safe_path "$PREFIX" "安装目录"
+assert_safe_path "$WRAPPER" "命令包装脚本"
+
+# 系统级安装要 root：/opt 和 /usr/local/bin 普通用户写不了
+if [ "$SYSTEM" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+  if [ "$(id -u)" != "0" ]; then
+    die "--system 需要 root：sudo bash $SELF --system" \
+        "不想用 root 就去掉 --system，默认装到 ~/.proxyctl"
+  fi
+fi
+
+# 已安装版本：先快照，再覆盖。快照交给 proxyctl snapshot，不自己实现。
+EXISTING=0
+if [ -f "$PREFIX/proxyctl" ]; then
+  EXISTING=1
+  CUR_VER=""
+  if [ -f "$PREFIX/VERSION" ]; then CUR_VER="$(head -1 "$PREFIX/VERSION" | tr -d '[:space:]')"; fi
+  ok "检测到已安装版本 ${CUR_VER:-未知}：$PREFIX"
+  if [ "$DRY_RUN" = 1 ]; then
+    info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl snapshot create"
+  else
+    info "升级前快照当前版本…"
+    if "$PYTHON_BIN" "$PREFIX/proxyctl" snapshot create; then
+      ok "已快照（回滚：bash $SELF --rollback）"
+    else
+      warn "快照失败：升级后无法自动回滚（仍继续安装）"
+    fi
+  fi
+else
+  ok "全新安装（$PREFIX 不存在或为空）"
+fi
+
+# 目录权限预检：早点报错，别拷到一半才失败
+if [ "$DRY_RUN" = 0 ]; then
+  if [ -d "$PREFIX" ]; then
+    [ -w "$PREFIX" ] || die "没有写权限：$PREFIX" \
+        "换目录：bash $SELF --prefix ~/somewhere   或加 sudo（--system）"
+  else
+    PARENT="$(dirname "$PREFIX")"
+    [ -d "$PARENT" ] || die "上级目录不存在：$PARENT" "先创建它，或换 --prefix"
+    [ -w "$PARENT" ] || die "没有写权限：$PARENT" \
+        "换目录：bash $SELF --prefix ~/somewhere   或加 sudo（--system）"
+  fi
+  if [ -d "$BIN_DIR" ]; then
+    [ -w "$BIN_DIR" ] || warn "$BIN_DIR 不可写，命令包装脚本会装失败（之后可手动加 PATH）"
+  fi
+fi
+
+step "复制文件"
+
+# 要装的相对路径清单：有 MANIFEST 就按 files 来（发布包的权威清单），
+# 没有就按仓库布局兜底。两种都不会碰 nodes.json / subs.json / runtime/ / backups/。
+pkg_files() {
+  if [ "$MANIFEST_OK" = 1 ]; then
+    printf '%s\n' "$MF_RAW" | while IFS="$(printf '\t')" read -r k v; do
+      if [ "$k" = "file" ] && [ -n "$v" ]; then printf '%s\n' "$v"; fi
+    done
+    return 0
+  fi
+  for f in proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py \
+           monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
+    if [ -f "$PKG_ROOT/$f" ]; then printf '%s\n' "$f"; fi
+  done
+  if [ -f "$PKG_ROOT/bin/sing-box" ]; then printf '%s\n' "bin/sing-box"; fi
+  for f in "$PKG_ROOT"/assets/srss/*.srs; do
+    if [ -f "$f" ]; then printf '%s\n' "assets/srss/$(basename "$f")"; fi
+  done
+  for f in "$PKG_ROOT"/launchd/*.plist "$PKG_ROOT"/launchd/install.sh; do
+    if [ -f "$f" ]; then printf '%s\n' "launchd/$(basename "$f")"; fi
+  done
+  for f in "$PKG_ROOT"/systemd/*.service "$PKG_ROOT"/systemd/*.timer "$PKG_ROOT"/systemd/install.sh; do
+    if [ -f "$f" ]; then printf '%s\n' "systemd/$(basename "$f")"; fi
+  done
+  return 0
+}
+
+FILE_LIST="$(pkg_files)"
+[ -n "$FILE_LIST" ] || die "包里没有可安装的文件（${PKG_ROOT}）"
+
+n_files=0
+for rel in $FILE_LIST; do
+  src="$PKG_ROOT/$rel"
+  dst="$PREFIX/$rel"
+  [ -f "$src" ] || die "包里缺少文件：$rel" "安装包不完整，重新下载"
+  n_files=$((n_files + 1))
+  if [ "$DRY_RUN" = 1 ]; then
+    continue
+  fi
+  mkdir -p "$(dirname "$dst")"
+  cp -f "$src" "$dst"
+  # 可执行位跟着源文件走：proxyctl / bin/sing-box / *.sh 都是 755
+  if [ -x "$src" ]; then chmod 755 "$dst"; else chmod 644 "$dst"; fi
+done
+if [ "$DRY_RUN" = 1 ]; then
+  info "[dry-run] 复制 $n_files 个文件 → $PREFIX"
+else
+  ok "已复制 $n_files 个文件 → $PREFIX"
+fi
+
+# MANIFEST.json 自己不在 files 里（自引用哈希不可能），单独装 ——
+# proxyctl update 之后要读它判断版本，install.sh 下次也要读。
+if [ "$MANIFEST_OK" = 1 ]; then
+  act "安装 MANIFEST.json" cp -f "$PKG_ROOT/MANIFEST.json" "$PREFIX/MANIFEST.json"
+fi
+# VERSION 在 files 清单里，上面的复制循环已经装过了。
+# 只有「直接从仓库装、没有 MANIFEST 也没有 VERSION」的开发模式才需要兜底写一个。
+if [ ! -f "$PKG_ROOT/VERSION" ] && [ "$DRY_RUN" = 0 ] && [ -n "$PKG_VER" ]; then
+  printf '%s\n' "$PKG_VER" > "$PREFIX/VERSION"
+fi
+
+step "初始化运行时目录"
+
+if [ "$DRY_RUN" = 1 ]; then
+  info "[dry-run] mkdir -p $PREFIX/runtime   (chmod 700)"
+  info "[dry-run] mkdir -p $PREFIX/.snapshots"
+  info "[dry-run] mkdir -p $PREFIX/assets/srss"
+else
+  mkdir -p "$PREFIX/runtime" "$PREFIX/.snapshots" "$PREFIX/assets/srss"
+  # runtime/ 里有 config.json（含全部节点密码/uuid 明文）、日志、pid，必须 700
+  chmod 700 "$PREFIX/runtime"
+  ok "runtime/ 就绪（0700）"
+fi
+
+# 数据文件：只在不存在时写最小骨架，绝不覆盖 —— 里面是用户攒的节点
+if [ "$DRY_RUN" = 1 ]; then
+  info "[dry-run] nodes.json / subs.json 不存在则写最小骨架（不覆盖已有）"
+else
+  if [ -f "$PREFIX/nodes.json" ]; then
+    ok "保留已有 nodes.json（不覆盖）"
+  else
+    "$PYTHON_BIN" - "$PREFIX/nodes.json" <<'PY'
+import json, sys
+cfg = {"core": {"path": "bin/sing-box"}, "nodes": [], "active": ""}
+open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+PY
+    chmod 600 "$PREFIX/nodes.json"
+    ok "已生成最小 nodes.json（接着跑 proxyctl import 或 proxyctl sub add 导入节点）"
+  fi
+  if [ -f "$PREFIX/subs.json" ]; then
+    ok "保留已有 subs.json（不覆盖）"
+  else
+    printf '{\n  "subscriptions": []\n}\n' > "$PREFIX/subs.json"
+    chmod 600 "$PREFIX/subs.json"
+    ok "已生成最小 subs.json"
+  fi
+fi
+
+step "安装命令"
+
+WRAPPER="$BIN_DIR/$PKG_NAME"
+if [ "$DRY_RUN" = 1 ]; then
+  info "[dry-run] 写包装脚本 $WRAPPER → exec $PYTHON_BIN $PREFIX/proxyctl"
+else
+  mkdir -p "$BIN_DIR"
+  # 用 3 行包装脚本而不是软链：软链依赖 shebang 里的 `env python3`，
+  # 用户 PATH 里的 python3 可能不是我们检测到的那个（pyenv/asdf 很常见）。
+  # 包装脚本写死探测到的绝对路径，行为可预测。
+  cat > "$WRAPPER.tmp.$$" <<EOF
+#!/bin/sh
+exec "$PYTHON_BIN" "$PREFIX/proxyctl" "\$@"
+EOF
+  chmod 755 "$WRAPPER.tmp.$$"
+  mv -f "$WRAPPER.tmp.$$" "$WRAPPER"
+  ok "命令已就绪：$WRAPPER"
+fi
+
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    warn "$BIN_DIR 不在 PATH 里，新开终端后直接敲 proxyctl 会找不到"
+    info "加到 shell 配置（~/.zshrc 或 ~/.bashrc）：export PATH=\"$BIN_DIR:\$PATH\""
+    ;;
+esac
+
+step "生成配置与体检"
+
+run_proxyctl() { "$PYTHON_BIN" "$PREFIX/proxyctl" "$@"; }
+
+if [ "$DRY_RUN" = 1 ]; then
+  info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl gen"
+  info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl doctor"
+else
+  printf '\n'
+  if run_proxyctl gen; then
+    ok "配置已生成"
+  else
+    warn "配置生成失败（通常是还没有节点，导入后再跑 proxyctl gen）"
+  fi
+  printf '\n'
+  if run_proxyctl doctor; then
+    ok "体检完成"
+  else
+    warn "体检发现问题（不影响安装，按提示修：proxyctl doctor --fix）"
+  fi
+fi
+
+step "安装定时任务"
+
+# dry-run 时文件还没拷到 $PREFIX，存在性检查要看包内目录，否则会误报"不装定时任务"
+CHECK_ROOT="$PREFIX"
+[ "$DRY_RUN" = 1 ] && CHECK_ROOT="$PKG_ROOT"
+
+if [ "$NO_SERVICES" = 1 ]; then
+  info "跳过定时任务（--no-services）"
+elif [ "$INIT_SYS" = "launchd" ] && [ -f "$CHECK_ROOT/launchd/install.sh" ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    info "[dry-run] bash $PREFIX/launchd/install.sh install"
+  else
+    if bash "$PREFIX/launchd/install.sh" install; then
+      ok "launchd 任务已加载（看门狗/监控/刷新/自动更新/开机自救）"
+    else
+      warn "launchd 任务安装失败：手动跑 bash $PREFIX/launchd/install.sh install"
+    fi
+  fi
+elif [ "$INIT_SYS" = "systemd" ] && [ -f "$CHECK_ROOT/systemd/install.sh" ]; then
+  if [ "$DRY_RUN" = 1 ]; then
+    info "[dry-run] bash $PREFIX/systemd/install.sh install"
+  else
+    if bash "$PREFIX/systemd/install.sh" install; then
+      ok "systemd --user 任务已启用（看门狗/监控/刷新/自动更新/开机自救）"
+    else
+      warn "systemd 任务启用失败：手动跑 bash $PREFIX/systemd/install.sh install"
+      info "SSH/无登录会话的机器需要先：sudo loginctl enable-linger $USER"
+    fi
+  fi
+else
+  warn "本机初始化系统为 ${INIT_SYS}，不装定时任务（自动更新/看门狗需手动 cron）"
+fi
+
+# =========================================================================== 完成
+printf '\n'
+printf '%s=== 完成 ===%s\n' "$C_DIM" "$C_R"
+if [ "$DRY_RUN" = 1 ]; then
+  info "dry-run 结束：没有写入任何文件。去掉 --dry-run 就会装到 $PREFIX"
+  printf '\n'
+  exit 0
+fi
+ok "$PKG_NAME $PKG_VER 已安装到 $PREFIX"
+printf '\n'
+if [ "$EXISTING" = 1 ]; then
+  info "升级完成。出问题回滚：bash $SELF --rollback"
+fi
+info "下一步："
+info "  proxyctl import        # 从 v2rayN 导入节点"
+info "  proxyctl sub add <url> # 或者加一条订阅"
+info "  proxyctl up            # 启动（TUN 需要 sudo）"
+info "  proxyctl doctor        # 体检"
+printf '\n'
