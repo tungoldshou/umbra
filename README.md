@@ -4,7 +4,7 @@ macOS 上的自建轻量代理客户端：sing-box 内核的前端，Python 单�
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.1.3（`./proxyctl -V`）
+- 版本：0.2.0（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -140,6 +140,26 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+- **0.2.0**（2026-10-23）：新命令 + 规则加固。
+  - `proxyctl explain <域名>`：解释域名命中哪条规则、走代理还是直连。与真实配置共用
+    同一份 `build_rules()`（从 `render_config` 抽出来的），不会因为两处维护而走样。
+  - `proxyctl allow / deny <域名>`：一键改显式分流名单，两个名单**互斥**——同名同时出现在
+    两处时 proxy 规则在前，会让「加直连」看起来生效其实没有。`--restart` 立即生效。
+  - `proxyctl route [list|rm|clear]`：查看 / 清理显式名单。
+  - `proxyctl stats`：实时流量、活动连接、按出口分布 + 采样历史（延迟、累计流量、区间变化）。
+    `--sample` 采样落盘（0600）、`--json` 机读、`--reset` 清空。新增 launchd 任务每 5 分钟采一次。
+  - `proxyctl doctor --fix`：自动修可修项（规则集缺失、DNS 没指向 TUN、config/日志权限、
+    clash api 裸奔、系统代理备份残留）。每项独立执行，一个失败不影响其余。
+  - `status / list / test / doctor / stats` 支持 `--json`（`doctor --json` 只吐一个 JSON，不混过程行）。
+  - **hijack-dns 限定 53 端口、mDNS(5353)/LLMNR(5355) 改为直连**：原来没有端口限制，
+    凡 sniff 判成 dns 的流量都被交给 DNS 模块解包，非标准报文会刷出
+    `bad question name: dns: bad rdata`（实测 267 条）。定位过程见 [TUN.md](TUN.md)。
+  - 开机自启统一为一套机制：`proxyctl agent install` 改用 `launchd/` 模板 + 现代
+    `launchctl bootstrap`，TUN 模式下非 root 会明确放弃而不是静默降级成系统代理。
+  - `subcmd.py` / `refresh-free-nodes.py`：测试端口按 pid 派生（原来两个脚本都用 11908/11913，
+    同时跑会互踢）；临时内核改为轮询等端口就绪（原来固定 `sleep 2.5`，慢机器会 401）。
+  - 新增 `.github/workflows/test.yml`：语法检查、回归测试、凭据泄漏检查、plist 校验。
 
 - **0.1.3**（2026-10-23）：安全与健壮性补丁。
   - `runtime/config.json` 改为 0600 原子写（原来 0644，同机其他用户可读全部节点凭据）。
