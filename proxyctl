@@ -25,6 +25,10 @@
   proxyctl doctor                体检（DNS 加密、TUN/DNS 接管、config 权限、API 鉴权、规则集、日志真实报错）
   proxyctl rules update          更新 geosite/geoip/广告规则集（.srs 下架时回退 geo db 导出）
   proxyctl log [-f] [-e|--errors]    看日志；--errors 按类别聚合本次运行的报错（区分噪音）
+  proxyctl explain <域名>...         解释域名命中哪条规则、走代理还是直连
+  proxyctl allow <域名>...           让域名走代理（--restart 立即生效）
+  proxyctl deny <域名>...            让域名直连（--restart 立即生效）
+  proxyctl route [list|rm|clear]     查看/清理显式分流名单
   proxyctl agent install|uninstall|status   开机自启（与 launchd/ 模板同一套机制）
   proxyctl sub add <url> --name X     订阅管理（拉取→去重→实测→按延迟排序）
   proxyctl sub update --all            更新全部订阅（--no-restart 只写配置）
@@ -519,44 +523,15 @@ def enabled_nodes(cfg):
     return [n for n in cfg["nodes"] if not n.get("disabled")]
 
 
-def render_config(cfg):
+def build_rules(cfg, tun_on, rs):
+    """构造 route.rules。顺序即优先级，explain 命令复用同一份，避免两处走样。"""
     c = cfg["client"]
-    nodes = enabled_nodes(cfg)
-    if not cfg["nodes"]:
-        die("nodes.json 里没有节点，先跑 proxyctl import 或手工添加")
-    if not nodes:
-        die("所有节点都被停用了（proxyctl enable <name>）")
-    for n in nodes:
-        p = validate_node(n)
-        if p:
-            die(f"节点 {n.get('name')} 配置不完整：{'、'.join(p)}")
-    tags = [n["name"] for n in nodes]
-    active = active_node(cfg)
-    if active["name"] not in tags:
-        active = nodes[0]
-    outbounds = [{"type": "selector", "tag": "proxy", "outbounds": tags,
-                  "default": active["name"], "interrupt_exist_connections": False}]
-    outbounds += [render_outbound(n) for n in nodes]
-    outbounds.append({"type": "direct", "tag": "direct"})
-
-    inbounds = [{"type": "mixed", "tag": "mixed", "listen": c["listen"],
-                 "listen_port": eff_port(cfg)}]
-    tun_on = bool(c.get("tun", {}).get("enabled"))
-    if tun_on:
-        # v6 地址必须一起给：只配 v4 时 sing-box 不会加 v6 默认路由，本机有公网 v6 就会裸奔
-        inbounds.append({"type": "tun", "tag": "tun", "interface_name": "utun9",
-                         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-                         "auto_route": True, "strict_route": True,
-                         "stack": "mixed", "mtu": 9000})
-
     rules = [
         {"action": "sniff"},
         {"protocol": ["dns"], "action": "hijack-dns"},
         {"outbound": "direct", "clash_mode": "Direct"},
         {"outbound": "proxy", "clash_mode": "Global"},
     ]
-    rs_defs = rule_set_defs(cfg)
-    rs = [d["tag"] for d in rs_defs]
     if c.get("proxy_domains"):
         rules.append({"outbound": "proxy", "domain": list(c["proxy_domains"]),
                       "domain_suffix": [f".{d}" for d in c["proxy_domains"]]})
@@ -593,6 +568,42 @@ def render_config(cfg):
         rules.append({"outbound": "direct", "rule_set": ["geoip-cn"]})
     if "geosite-cn" in rs:
         rules.append({"outbound": "direct", "rule_set": ["geosite-cn"]})
+
+    return rules
+
+
+def render_config(cfg):
+    c = cfg["client"]
+    nodes = enabled_nodes(cfg)
+    if not cfg["nodes"]:
+        die("nodes.json 里没有节点，先跑 proxyctl import 或手工添加")
+    if not nodes:
+        die("所有节点都被停用了（proxyctl enable <name>）")
+    for n in nodes:
+        p = validate_node(n)
+        if p:
+            die(f"节点 {n.get('name')} 配置不完整：{'、'.join(p)}")
+    tags = [n["name"] for n in nodes]
+    active = active_node(cfg)
+    if active["name"] not in tags:
+        active = nodes[0]
+    outbounds = [{"type": "selector", "tag": "proxy", "outbounds": tags,
+                  "default": active["name"], "interrupt_exist_connections": False}]
+    outbounds += [render_outbound(n) for n in nodes]
+    outbounds.append({"type": "direct", "tag": "direct"})
+
+    inbounds = [{"type": "mixed", "tag": "mixed", "listen": c["listen"],
+                 "listen_port": eff_port(cfg)}]
+    tun_on = bool(c.get("tun", {}).get("enabled"))
+    if tun_on:
+        # v6 地址必须一起给：只配 v4 时 sing-box 不会加 v6 默认路由，本机有公网 v6 就会裸奔
+        inbounds.append({"type": "tun", "tag": "tun", "interface_name": "utun9",
+                         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                         "auto_route": True, "strict_route": True,
+                         "stack": "mixed", "mtu": 9000})
+
+    rs_defs = rule_set_defs(cfg)
+    rules = build_rules(cfg, tun_on, [d["tag"] for d in rs_defs])
 
     route = {
         "default_domain_resolver": {"server": "direct"},
@@ -1722,6 +1733,239 @@ def cmd_rules(args):
     info("规则集更新完成；跑 proxyctl gen 重新生成配置，重启内核后生效")
 
 
+# --------------------------------------------------------------------------- 分流名单
+
+def _norm_domain(d):
+    """统一成裸域名：去掉 scheme、路径、端口、前导点，小写。"""
+    d = (d or "").strip().lower()
+    d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
+    d = d.split("/")[0].split("?")[0]
+    d = d.rsplit("@", 1)[-1]
+    if ":" in d:
+        d = d.rsplit(":", 1)[0]
+    return d.strip(".")
+
+
+def _apply_domain_change(cfg, domains, to_proxy):
+    """把域名写进 proxy_domains 或 direct_domains，并保证两处不并存。
+
+    同一个域名同时出现在两个名单里时，proxy 规则在前、direct 规则在后，
+    结果是"看起来加了直连、实际还是走代理"。所以这里互斥处理。
+    """
+    c = cfg["client"]
+    proxy = [x for x in (c.get("proxy_domains") or [])]
+    direct = [x for x in (c.get("direct_domains") or [])]
+    changed = []
+    for d in domains:
+        if to_proxy:
+            if d not in proxy:
+                proxy.append(d)
+                changed.append(d)
+            if d in direct:
+                direct.remove(d)
+        else:
+            if d not in direct:
+                direct.append(d)
+                changed.append(d)
+            if d in proxy:
+                proxy.remove(d)
+    c["proxy_domains"] = proxy
+    c["direct_domains"] = direct
+    return changed
+
+
+def cmd_allow(args):
+    """让域名走代理（与 deny 互斥）。"""
+    cfg = load_cfg()
+    domains = [d for d in (_norm_domain(x) for x in args.domain) if d]
+    if not domains:
+        die("没有有效域名")
+    changed = _apply_domain_change(cfg, domains, to_proxy=True)
+    if not changed:
+        info("这些域名已经走代理了，无需改动")
+        return
+    save_cfg(cfg)
+    for d in changed:
+        ok(f"走代理：{d}")
+    _after_domain_change(args, cfg)
+
+
+def cmd_deny(args):
+    """让域名直连（与 allow 互斥）。"""
+    cfg = load_cfg()
+    domains = [d for d in (_norm_domain(x) for x in args.domain) if d]
+    if not domains:
+        die("没有有效域名")
+    changed = _apply_domain_change(cfg, domains, to_proxy=False)
+    if not changed:
+        info("这些域名已经直连了，无需改动")
+        return
+    save_cfg(cfg)
+    for d in changed:
+        ok(f"直连：{d}")
+    _after_domain_change(args, cfg)
+
+
+def cmd_route(args):
+    """查看/清空显式分流名单。"""
+    cfg = load_cfg()
+    c = cfg["client"]
+    if args.action == "clear":
+        c["proxy_domains"] = []
+        c["direct_domains"] = []
+        save_cfg(cfg)
+        ok("已清空显式分流名单")
+        _after_domain_change(args, cfg)
+        return
+    if args.action == "rm":
+        domains = [d for d in (_norm_domain(x) for x in (args.domain or [])) if d]
+        removed = []
+        for key in ("proxy_domains", "direct_domains"):
+            keep = []
+            for x in (c.get(key) or []):
+                (removed.append(x) if x in domains else keep.append(x))
+            c[key] = keep
+        if not removed:
+            info("名单里没有这些域名")
+            return
+        save_cfg(cfg)
+        for d in removed:
+            ok(f"已移除：{d}")
+        _after_domain_change(args, cfg)
+        return
+    out(f"\n{C_OK}走代理{C_R}（proxy_domains）：")
+    for d in (c.get("proxy_domains") or []):
+        out(f"  {d}")
+    if not c.get("proxy_domains"):
+        info("  （空）")
+    out(f"\n{C_OK}直连{C_R}（direct_domains）：")
+    for d in (c.get("direct_domains") or []):
+        out(f"  {d}")
+    if not c.get("direct_domains"):
+        info("  （空）")
+
+
+def _after_domain_change(args, cfg):
+    """改完名单后：默认重新生成配置，内核在跑就问一句要不要重启。"""
+    if getattr(args, "no_gen", False):
+        return
+    try:
+        write_config(cfg)
+        ok("配置已重新生成")
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001
+        warn(f"重新生成配置失败：{e}")
+        return
+    if not running_pid():
+        info("内核没在跑，下次 proxyctl up 生效")
+        return
+    if getattr(args, "restart", False):
+        stop_core(quiet=True)
+        sysproxy_off(quiet=True)
+        time.sleep(0.5)
+        cmd_up(argparse.Namespace(port=None, api_port=None, node=None, tun=False,
+                                  sysproxy=False, no_sysproxy=False, no_test=True))
+        return
+    warn("配置已更新，但内核还在用旧规则：跑 proxyctl restart 生效")
+
+
+# --------------------------------------------------------------------------- explain
+
+def _match_rule_set(tag, domain, cache):
+    """用 sing-box 自带的 rule-set match 判断域名是否命中某个规则集。
+
+    有输出即命中（`match rules.[0]: ...`），无输出即不命中；命令本身总是 rc=0，
+    所以只能靠 stdout 判断。找不到 .srs 时返回 None（未知），不当作不命中。
+    """
+    key = (tag, domain.lower().rstrip("."))
+    if key in cache:
+        return cache[key]
+    path = ASSETS / "srss" / f"{tag}.srs"
+    if not path.exists():
+        cache[key] = None
+        return None
+    rc, o = sh([str(core_path(load_cfg())), "rule-set", "match", "-f", "binary",
+                str(path), domain], timeout=15)
+    hit = rc == 0 and "match rules." in (o or "")
+    cache[key] = hit
+    return hit
+
+
+def _domain_hit(rule, domain):
+    """domain / domain_suffix / domain_keyword / domain_regex 四类匹配。"""
+    dom = domain.lower().rstrip(".")
+    for d in rule.get("domain", []) or []:
+        if dom == d.lower().rstrip("."):
+            return f"domain={d}"
+    for d in rule.get("domain_suffix", []) or []:
+        s = d.lower().rstrip(".")
+        # sing-box 的 domain_suffix 既匹配 a.com 也匹配 x.a.com
+        if dom == s.lstrip(".") or dom.endswith(s if s.startswith(".") else "." + s):
+            return f"domain_suffix={d}"
+    for d in rule.get("domain_keyword", []) or []:
+        if d.lower() in dom:
+            return f"domain_keyword={d}"
+    for d in rule.get("domain_regex", []) or []:
+        try:
+            if re.search(d, dom):
+                return f"domain_regex={d}"
+        except re.error:
+            continue
+    return ""
+
+
+def cmd_explain(args):
+    """解释一个域名会命中哪条规则、走哪个出口。
+
+    只做「域名层」解释：ip_cidr / geoip 这类要看解析结果，这里不猜。
+    """
+    cfg = load_cfg()
+    domains = args.domain
+    tun_on = bool(cfg["client"].get("tun", {}).get("enabled"))
+    rs_defs = rule_set_defs(cfg)
+    rules = build_rules(cfg, tun_on, [d["tag"] for d in rs_defs])
+    cur = active_node(cfg)
+    exit_desc = f"{cur['name']} ({cur['type']} {cur['server']}:{cur['port']})"
+    cache = {}
+    for domain in domains:
+        out(f"\n=== {domain} ===")
+        decided = False
+        for idx, r in enumerate(rules):
+            why = _domain_hit(r, domain)
+            if not why and r.get("rule_set"):
+                for tag in r["rule_set"]:
+                    if _match_rule_set(tag, domain, cache):
+                        why = f"rule_set={tag}"
+                        break
+            if not why:
+                continue
+            act = r.get("action")
+            ob = r.get("outbound")
+            if act == "reject":
+                verdict = f"{C_R}拒绝（广告/多播/ipv6 拦截）{C_R}"
+            elif act == "hijack-dns":
+                verdict = "DNS 劫持到内核"
+            elif act == "sniff":
+                verdict = "仅嗅探（不决定出口）"
+            elif ob == "proxy":
+                verdict = f"{C_OK}走代理{C_R} → {exit_desc}"
+            elif ob == "direct":
+                verdict = f"{C_OK}直连{C_R}（不走代理）"
+            else:
+                verdict = str(act or ob)
+            if act == "sniff":
+                # sniff 对每个域名都命中，只作为上下文提一下，不当作最终判定
+                info(f"  规则 #{idx}: 嗅探协议（所有流量都会经过）")
+                continue
+            out(f"  命中规则 #{idx}：{why}")
+            out(f"  判定：{verdict}")
+            decided = True
+            break
+        if not decided:
+            out(f"  没有命中任何域名规则 → 走 {C_OK}默认 final{C_R} → {exit_desc}")
+
+
 def cmd_log(args):
     if not LOG_PATH.exists():
         die("没有日志")
@@ -2145,6 +2389,29 @@ def build_parser():
     sp = sub.add_parser("dns", help="系统 DNS 指向 TUN / 还原（TUN 模式下排障用）")
     sp.add_argument("state", nargs="?", choices=["on", "off", "state"], default="state")
     sp.set_defaults(func=cmd_dns)
+
+    sp = sub.add_parser("allow", help="让域名走代理（写入 proxy_domains）")
+    sp.add_argument("domain", nargs="+")
+    sp.add_argument("--no-gen", action="store_true", help="只改名单，不重新生成配置")
+    sp.add_argument("--restart", action="store_true", help="改完立即重启内核生效")
+    sp.set_defaults(func=cmd_allow)
+
+    sp = sub.add_parser("deny", help="让域名直连（写入 direct_domains）")
+    sp.add_argument("domain", nargs="+")
+    sp.add_argument("--no-gen", action="store_true", help="只改名单，不重新生成配置")
+    sp.add_argument("--restart", action="store_true", help="改完立即重启内核生效")
+    sp.set_defaults(func=cmd_deny)
+
+    sp = sub.add_parser("route", help="查看/清理显式分流名单")
+    sp.add_argument("action", nargs="?", default="list", choices=["list", "rm", "clear"])
+    sp.add_argument("domain", nargs="*")
+    sp.add_argument("--no-gen", action="store_true")
+    sp.add_argument("--restart", action="store_true")
+    sp.set_defaults(func=cmd_route)
+
+    sp = sub.add_parser("explain", help="解释域名会走哪条规则/哪个出口")
+    sp.add_argument("domain", nargs="+", help="一个或多个域名，例如 www.google.com baidu.com")
+    sp.set_defaults(func=cmd_explain)
 
     sp = sub.add_parser("log", help="查看日志")
     sp.add_argument("-f", "--follow", action="store_true")

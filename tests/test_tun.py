@@ -587,6 +587,50 @@ check(merged["client"]["tun"]["enabled"] is True, "用户显式写的值生效")
 check(merged["client"]["ad_block"] is True, "同级其他默认值不受影响")
 
 
+print("\n[F21] build_rules 抽取后与 explain 共用同一份规则")
+calls = isolate()
+cfg = pc.load_cfg()
+tun_on = bool(cfg["client"].get("tun", {}).get("enabled"))
+rs_defs = pc.rule_set_defs(cfg)
+rules = pc.build_rules(cfg, tun_on, [d["tag"] for d in rs_defs])
+check(isinstance(rules, list) and len(rules) >= 8, "build_rules 返回规则列表")
+check(rules[0].get("action") == "sniff", "第一条是 sniff")
+check(rules[1].get("action") == "hijack-dns", "第二条劫持 DNS")
+tags = [r["outbound"] for r in rules if "outbound" in r]
+check("direct" in tags and "proxy" in tags, "直连与代理规则都存在")
+# 显式直连名单必须排在 reject 之前（否则用户放行的域名会被广告规则误杀）
+direct_i = next(i for i, r in enumerate(rules) if r.get("outbound") == "direct" and r.get("domain_suffix"))
+reject_i = next(i for i, r in enumerate(rules) if r.get("action") == "reject")
+check(direct_i < reject_i, "显式直连名单排在 reject 之前")
+# 域名匹配辅助函数
+check(pc._domain_hit({"domain_suffix": [".opencode.ai"]}, "api.opencode.ai") != "", "domain_suffix 匹配子域")
+check(pc._domain_hit({"domain": ["opencode.ai"]}, "opencode.ai") != "", "domain 精确匹配")
+check(pc._domain_hit({"domain_suffix": [".opencode.ai"]}, "notopencode.ai") == "", "domain_suffix 不误伤后缀相同的其他域")
+
+
+print("\n[F22] allow/deny 分流名单：互斥、去重、规范化")
+calls = isolate()
+cfg = pc.load_cfg()
+changed = pc._apply_domain_change(cfg, ["example.com"], to_proxy=False)
+check(changed == ["example.com"], "deny 新域名会被记录")
+check("example.com" in cfg["client"]["direct_domains"], "写进 direct_domains")
+check("example.com" not in cfg["client"]["proxy_domains"], "不同时在 proxy_domains")
+# 再 allow：必须从 direct 里移走，否则 proxy 规则在前、direct 在后，看起来加了却没生效
+changed2 = pc._apply_domain_change(cfg, ["example.com"], to_proxy=True)
+check(changed2 == ["example.com"], "allow 会记录变更")
+check("example.com" in cfg["client"]["proxy_domains"], "写进 proxy_domains")
+check("example.com" not in cfg["client"]["direct_domains"], "allow 后从 direct_domains 移除（互斥）")
+# 重复添加不产生重复项
+pc._apply_domain_change(cfg, ["example.com"], to_proxy=True)
+check(cfg["client"]["proxy_domains"].count("example.com") == 1, "重复 allow 不会产生重复项")
+# 规范化
+check(pc._norm_domain("  HTTPS://Example.COM:443/path?q=1  ") == "example.com", "去掉 scheme/端口/路径并小写")
+check(pc._norm_domain(".foo.bar.") == "foo.bar", "去掉前导与结尾的点")
+check(pc._norm_domain("user@host.tld") == "host.tld", "去掉 user@ 前缀")
+
+
+
+
 
 
 # ---------------------------------------------------------------- rules update
