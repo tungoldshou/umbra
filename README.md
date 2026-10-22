@@ -4,7 +4,7 @@ macOS 上的自建轻量代理客户端：sing-box 内核的前端，Python 单�
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.1.2（`./proxyctl -V`）
+- 版本：0.1.3（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -15,8 +15,9 @@ cd ~/Projects/proxyctl
 
 ./proxyctl status            # 当前状态（内核、出口节点、TUN、系统代理）
 ./proxyctl list              # 节点列表
-./proxyctl doctor            # 体检：DNS 加密、端口、规则集、日志报错
+./proxyctl doctor            # 体检：DNS 加密、TUN/DNS 接管、权限、API 鉴权、规则集、日志报错
 ./proxyctl log -f            # 跟踪内核日志
+./proxyctl log --errors      # 把本次运行的报错按类别聚合（区分真实报错 / 网络切换噪音）
 
 sudo ./proxyctl up --tun     # TUN 全局接管（需要 root；会自动关系统代理、DNS 指向 TUN）
 sudo ./proxyctl down         # 停止（会自动还原 DNS 与系统代理）
@@ -50,7 +51,8 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl test [node...]` | 延迟测试（走 clash API） |
 | `proxyctl speed [--parallel 4]` | 单连接 / 多并发下载测速 |
 | `proxyctl tune [node]` | 实测 hysteria2 的 up/down_mbps 最优值并写回 nodes.json |
-| `proxyctl doctor` | 体检 |
+| `proxyctl doctor` | 体检：内核/DNS 加密/配置/规则集/端口/系统代理 + TUN 接管、系统 DNS、config.json 权限、clash api 鉴权、日志真实报错（有真实问题才算失败） |
+| `proxyctl log [--errors]` | 看日志；`--errors` 把本次运行的报错按类别聚合，并区分「网络切换噪音」 |
 | `proxyctl rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出） |
 | `proxyctl dns state / on / off` | 系统 DNS 指向 TUN / 还原（TUN 排障用） |
 | `proxyctl repair` | TUN 没跑但 DNS 仍指向 TUN 时自救（登录时自动跑） |
@@ -125,10 +127,26 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `monitor-vps.local.json` 含 VPS 地址、SSH 端口和 trafficStats secret，同样排除；仓库只放
   `monitor-vps.local.example.json` 占位示例，首次使用复制成 `.local.json` 并 `chmod 600`。
 - `runtime/` 内有生成的 config、日志、DNS 备份，同样不入库。
+  `runtime/config.json` 含全部节点密码/uuid 明文，由 `write_config` 以 **0600** 原子创建；
+  `runtime/api_secret`（0600）是 clash api 的 Bearer token，`doctor` 会检查两者是否泄漏。
+- clash api 默认**需要鉴权**（`experimental.clash_api.secret`，取自 `runtime/api_secret`）：
+  只绑 `127.0.0.1` 不足以防同机进程和浏览器 DNS rebinding 读写代理状态。
+  `proxyctl` 自己的 `api_get/api_put`、`subcmd.py` 的实测实例、`refresh-free-nodes.py` 都会自动带 token。
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
 
+- **0.1.3**（2026-10-23）：安全与健壮性补丁。
+  - `runtime/config.json` 改为 0600 原子写（原来 0644，同机其他用户可读全部节点凭据）。
+  - clash api 增加 `secret` 鉴权（token 存 `runtime/api_secret`，0600），临时实测实例同步带 token。
+  - 系统代理改为**真还原**：`sysproxy on` 首次接管前备份 web/secure/socks 三类 + bypass，
+    `sysproxy off` 按网卡逐项还原（原来只写备份不读，用户原有代理配置会永久丢失）；还原失败的网卡保留备份并提示重试。
+  - `doctor` 补 4 项检查（TUN 是否真接管、系统 DNS 是否指向 TUN、`config.json` 权限、clash api 是否裸奔），
+    并且**日志真实报错现在计入待处理项**（原来 80 条报错后仍打印「体检通过」）。
+  - 新增 `proxyctl log --errors`：按类别聚合本次运行的报错，自动区分「网络切换噪音」
+    （network unreachable / no route to internet / missing default interface 等内核自愈项）与真实报错。
+  - 内核日志改为**按天归档** `runtime/sing-box-YYYY-MM-DD.log`，保留最近 7 份（原来 >5MB 才覆盖成单个 `.log.1`，
+    实际等于不轮转，日志涨到 4MB/近 2 万条 ERROR）。
 - **0.1.2**（2026-10-22）：`monitor-vps.py` 的 VPS 地址、SSH 端口与 trafficStats secret 从源码移到
   `monitor-vps.local.json`（不入库，可用 `PROXYCTL_VPS_*` / `PROXYCTL_STATS_*` 环境变量覆盖），
   仓库只留 `.example.json` 占位；缺配置时给出明确提示而不是拼出无效 SSH 命令。

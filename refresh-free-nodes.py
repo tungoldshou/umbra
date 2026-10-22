@@ -29,6 +29,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SB = os.path.join(HERE, "bin", "sing-box")
 NODES = os.path.join(HERE, "nodes.json")
 FREE_DIR = os.path.join(HERE, "free-nodes")
+RUNTIME = os.path.join(HERE, "runtime")
+API_SECRET_PATH = os.path.join(RUNTIME, "api_secret")
 TEST_PORT, TEST_API = 11908, 11913
 
 REPOS = [
@@ -42,6 +44,25 @@ REPOS = [
 
 def log(*a):
     print(*a, flush=True)
+
+
+def api_secret():
+    """与 proxyctl 共用同一个 secret（runtime/api_secret）；没有就生成一个。"""
+    try:
+        s = open(API_SECRET_PATH).read().strip()
+        if s:
+            return s
+    except OSError:
+        pass
+    import secrets as _secrets
+    s = _secrets.token_urlsafe(24)
+    os.makedirs(RUNTIME, exist_ok=True)
+    fd = os.open(API_SECRET_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, s.encode())
+    finally:
+        os.close(fd)
+    return s
 
 
 # --------------------------------------------------------------------------- 抓取
@@ -207,6 +228,7 @@ def run_tests(out, meta, limit=None):
         return []
     tags = [o["tag"] for o in cand]
     by_tag = {o["tag"]: o for o in cand}
+    secret = api_secret()
     cfg = {
         "log": {"level": "error"},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
@@ -214,10 +236,16 @@ def run_tests(out, meta, limit=None):
         "outbounds": ([{"type": "selector", "tag": "proxy", "outbounds": tags, "default": tags[0]}]
                       + [by_tag[t] for t in tags] + [{"type": "direct", "tag": "direct"}]),
         "route": {"final": "proxy", "default_domain_resolver": {"server": "local"}},
-        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{TEST_API}"}},
+        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{TEST_API}",
+                                       "secret": secret}},
     }
     tmp = "/tmp/refresh-free-nodes.json"
-    json.dump(cfg, open(tmp, "w"), ensure_ascii=False)
+    # 临时配置里有节点密码/uuid 明文：0600 写入，用完删掉
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(cfg, ensure_ascii=False).encode())
+    finally:
+        os.close(fd)
     proc = subprocess.Popen([SB, "run", "-c", tmp], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     time.sleep(2.5)
@@ -227,7 +255,8 @@ def run_tests(out, meta, limit=None):
         req = urllib.request.Request(
             f"http://127.0.0.1:{TEST_API}/proxies/proxy",
             data=json.dumps({"name": tag}).encode(),
-            headers={"Content-Type": "application/json"}, method="PUT")
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {secret}"}, method="PUT")
         try:
             urllib.request.urlopen(req, timeout=4).read()
             return True
@@ -251,6 +280,10 @@ def run_tests(out, meta, limit=None):
             ok.append(meta_by_tag[tag])
     finally:
         proc.kill()
+        try:
+            os.unlink(tmp)      # 里面是节点凭据，别留在 /tmp
+        except OSError:
+            pass
     return ok
 
 

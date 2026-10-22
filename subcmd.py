@@ -355,6 +355,9 @@ def probe_outbounds(ctx, out, meta, limit=None, timeout=8):
     if not cand:
         return [], 0
     tags = [m["tag"] for _o, m in cand]
+    # 临时实例的 clash api 必须带 secret：主配置已经设了 secret，
+    # ctx.api_put() 默认会读同一个 secret 文件加 Authorization 头，这里保持一致。
+    secret = ctx.api_secret()
     cfg = {
         "log": {"level": "error"},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
@@ -364,10 +367,11 @@ def probe_outbounds(ctx, out, meta, limit=None, timeout=8):
                       + [by_tag[t] for t in tags]
                       + [{"type": "direct", "tag": "direct"}]),
         "route": {"final": "proxy", "default_domain_resolver": {"server": "local"}},
-        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{TEST_API}"}},
+        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{TEST_API}",
+                                       "secret": secret}},
     }
     tmp = Path(ctx.RUNTIME) / "sub-test.json"
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False))
+    ctx.secure_write(tmp, json.dumps(cfg, ensure_ascii=False), 0o600)  # 含节点凭据
     proc = subprocess.Popen([str(ctx.core_path()), "run", "-c", str(tmp)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(2.5)

@@ -22,9 +22,9 @@
   proxyctl test [node...]        延迟测试（clash api）
   proxyctl speed [--parallel 4]  单连接/多并发下载测速
   proxyctl tune [node]           自动寻找最佳 hysteria2 带宽声明并写回
-  proxyctl doctor                体检（引导 DNS、端口、规则集、系统代理、日志报错）
+  proxyctl doctor                体检（DNS 加密、TUN/DNS 接管、config 权限、API 鉴权、规则集、日志真实报错）
   proxyctl rules update          更新 geosite/geoip/广告规则集（.srs 下架时回退 geo db 导出）
-  proxyctl log [-f]
+  proxyctl log [-f] [-e|--errors]    看日志；--errors 按类别聚合本次运行的报错（区分噪音）
   proxyctl agent install|uninstall|status   开机自启（launchd）
   proxyctl sub add <url> --name X     订阅管理（拉取→去重→实测→按延迟排序）
   proxyctl sub update --all            更新全部订阅（--no-restart 只写配置）
@@ -32,10 +32,12 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -48,15 +50,17 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
 CFG_PATH = ROOT / "nodes.json"
 PID_PATH = RUNTIME / "sing-box.pid"
 LOG_PATH = RUNTIME / "sing-box.log"
+LOG_KEEP = 7                     # 按天归档，保留最近 7 份
 OVERRIDE_PATH = RUNTIME / "overrides.json"
 SYSPROXY_STATE = RUNTIME / "sysproxy_backup.json"
+API_SECRET_PATH = RUNTIME / "api_secret"
 AGENT_LABEL = "com.local.proxyctl"
 AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 V2RAYN_HOME = Path.home() / "Library" / "Application Support" / "v2rayN"
@@ -150,6 +154,47 @@ def load_cfg(create=False):
 def save_cfg(cfg):
     CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
     os.chmod(CFG_PATH, 0o600)
+
+
+def secure_write(path, text, mode=0o600):
+    """写文件并强制收紧权限。
+
+    必须先 chmod 再写入（或用 0600 新建）：否则在 umask 022 下，
+    文件从创建到 chmod 之间有一个可被其他用户读到的窗口期。
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, text.encode())
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, mode)   # 已存在的文件 open 不会改 mode，显式收一次
+    except OSError:
+        pass
+    return path
+
+
+def api_secret(create=True):
+    """clash api 的 bearer secret。
+
+    没有 secret 时，本机任何进程（以及浏览器 DNS rebinding 场景）都能
+    通过 127.0.0.1:<api> 读取实时连接目标、甚至切换节点。
+    """
+    try:
+        s = API_SECRET_PATH.read_text().strip()
+        if s:
+            return s
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    if not create:
+        return ""
+    s = secrets.token_urlsafe(24)
+    secure_write(API_SECRET_PATH, s + "\n", 0o600)
+    return s
 
 
 def overrides():
@@ -531,7 +576,11 @@ def render_config(cfg):
         "route": route,
         "experimental": {
             "cache_file": {"enabled": True, "path": str(RUNTIME / "cache.db")},
-            "clash_api": {"external_controller": f"{c['listen']}:{eff_api_port(cfg)}"},
+            "clash_api": {
+                "external_controller": f"{c['listen']}:{eff_api_port(cfg)}",
+                # 绑定 127.0.0.1 不足以防护：同机进程与 DNS rebinding 都能打到它
+                "secret": api_secret(),
+            },
         },
     }
     return conf
@@ -548,7 +597,9 @@ def core_path(cfg=None):
 def write_config(cfg, path=None):
     path = Path(path or (RUNTIME / "config.json"))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(render_config(cfg), ensure_ascii=False, indent=2) + "\n")
+    # 配置里有全部节点的密码/uuid 明文，必须 0600：
+    # nodes.json 特意 chmod 了 0600，但 config.json 泄漏的是同一批凭据。
+    secure_write(path, json.dumps(render_config(cfg), ensure_ascii=False, indent=2) + "\n", 0o600)
     return path
 
 
@@ -615,20 +666,119 @@ def running_pid():
     return pid
 
 
-def api_get(path, api_port=None, timeout=4):
+def api_headers(secret=None):
+    h = {"Accept": "application/json"}
+    s = secret if secret is not None else api_secret(create=False)
+    if s:
+        h["Authorization"] = f"Bearer {s}"
+    return h
+
+
+def api_get(path, api_port=None, timeout=4, secret=None):
     url = f"http://127.0.0.1:{api_port or eff_api_port()}{path}"
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    req = urllib.request.Request(url, headers=api_headers(secret))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode() or "{}")
 
 
-def api_put(path, payload, api_port=None, timeout=6):
+def api_put(path, payload, api_port=None, timeout=6, secret=None):
     url = f"http://127.0.0.1:{api_port or eff_api_port()}{path}"
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=data, method="PUT",
-                                headers={"Content-Type": "application/json"})
+    headers = api_headers(secret)
+    headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method="PUT", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read().decode()
+
+
+def log_archives():
+    """按日期归档的历史日志，新的在前。"""
+    return sorted(RUNTIME.glob("sing-box-*.log"), reverse=True)
+
+
+def rotate_log():
+    """按天归档日志并只保留最近 LOG_KEEP 份。
+
+    旧实现是「超过 5MB 才改名成 sing-box.log.1」——单份日志会连续写满整个月，
+    而且 .log.1 下次就被覆盖。改成按日期归档：跨天（或单日超过 20MB）就把当前
+    日志改名成 sing-box-YYYY-MM-DD.log，再按份数裁剪。
+    """
+    if not LOG_PATH.exists() or LOG_PATH.stat().st_size == 0:
+        return
+    st = LOG_PATH.stat()
+    day = datetime.date.fromtimestamp(st.st_mtime).isoformat()
+    if day == datetime.date.today().isoformat() and st.st_size < 20_000_000:
+        return
+    target = RUNTIME / f"sing-box-{day}.log"
+    n = 1
+    while target.exists():
+        target = RUNTIME / f"sing-box-{day}.{n}.log"
+        n += 1
+    try:
+        LOG_PATH.replace(target)
+    except OSError:
+        return
+    for old in log_archives()[LOG_KEEP:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def _strip_log_line(line):
+    """去掉 ANSI 颜色码、时间戳前缀与 trace id，便于同类错误聚合。"""
+    line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+    line = re.sub(r"^\+?\d{4} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s*", "", line)
+    line = re.sub(r"^(ERROR|FATAL)\s+", "", line)
+    line = re.sub(r"^\[[^\]]*\]\s*", "", line)
+    return line.strip()
+
+
+def _log_signature(line):
+    """把 IP、端口、域名、耗时等易变部分归一，得到「错误类别」。"""
+    s = _strip_log_line(line)
+    s = re.sub(r"\[[0-9a-fA-F:]+\]:\d+", "[addr]", s)      # [v6]:port
+    s = re.sub(r"\d+\.\d+\.\d+\.\d+:\d+", "addr", s)        # v4:port
+    s = re.sub(r"\d+\.\d+\.\d+\.\d+", "addr", s)
+    # 域名逐条不同，但错误性质相同，归一成一类（否则 90 个域名 = 90 类噪音）
+    s = re.sub(r"\b(?:[a-zA-Z0-9_-]+\.)+[a-zA-Z]{2,}\b", "host", s)
+    s = re.sub(r"\b\d+(\.\d+)?(ms|s|m)\b", "dur", s)
+    s = re.sub(r"\b\d+\b", "n", s)
+    return s[:160]
+
+
+# 瞬态网络噪音：拔线 / 换 Wi-Fi / 睡眠唤醒时内核必然打印，自己会恢复。
+# 把它们算进「待处理项」会让 doctor 永远报警，真实告警反而被淹掉。
+# 这里只放「本地网络层瞬时失败」；超时 / 连接被拒 / ENOBUFS / DNS 解析畸形包
+# 都可能是节点挂了或配置回归，必须留作真实报错。
+_LOG_NOISE = (
+    "network is unreachable",
+    "no route to internet",
+    "missing default interface",
+    "can't assign requested address",
+    "no route to host",
+)
+
+
+def _log_is_noise(sig):
+    return any(n in sig for n in _LOG_NOISE)
+
+
+def log_errors(limit=4000):
+    """当前这次运行（上次 up 之后）的错误，按类别聚合。返回 [(count, sig, noise)]。"""
+    if not LOG_PATH.exists():
+        return []
+    lines = LOG_PATH.read_text(errors="ignore").splitlines()
+    marks = [i for i, l in enumerate(lines) if l.startswith("--- proxyctl up")]
+    tail = lines[(marks[-1] if marks else 0):][-limit:]
+    counts = {}
+    for line in tail:
+        if not re.search(r"(ERROR|FATAL)", re.sub(r"\x1b\[[0-9;]*m", "", line)):
+            continue
+        sig = _log_signature(line)
+        counts[sig] = counts.get(sig, 0) + 1
+    return [(n, sig, _log_is_noise(sig)) for sig, n in
+            sorted(counts.items(), key=lambda kv: -kv[1])]
 
 
 def start_core(cfg, quiet=False):
@@ -640,8 +790,7 @@ def start_core(cfg, quiet=False):
     if rc != 0:
         die(f"配置校验失败：\n{o}")
     RUNTIME.mkdir(parents=True, exist_ok=True)
-    if LOG_PATH.exists() and LOG_PATH.stat().st_size > 5_000_000:  # 简单轮转
-        LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
+    rotate_log()
     with open(LOG_PATH, "a") as f:
         f.write(f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
     logf = open(LOG_PATH, "ab")
@@ -712,28 +861,77 @@ def network_services():
     return [l for l in lines if l and not l.startswith("*")]
 
 
+def _parse_proxy_block(text):
+    """解析 `networksetup -getwebproxy` 类输出。"""
+    enabled = "Enabled: Yes" in (text or "")
+    server = port = ""
+    m = re.search(r"Server:\s*(\S+)", text or "")
+    if m:
+        server = m.group(1)
+    m = re.search(r"Port:\s*(\d+)", text or "")
+    if m:
+        port = m.group(1)
+    return {"enabled": enabled, "server": server, "port": port}
+
+
+def _parse_bypass(text):
+    vals = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or "aren't any" in line or "There aren" in line:
+            continue
+        vals.append(line)
+    return vals
+
+
 def sysproxy_state():
+    """采集每个网卡的三类代理 + 绕过列表（还原时需要完整信息）。"""
     st = {}
     for s in network_services():
-        rc, o = sh(["networksetup", "-getwebproxy", s], timeout=10)
-        enabled = "Enabled: Yes" in o
-        server = port = ""
-        m = re.search(r"Server:\s*(\S+)", o)
-        if m:
-            server = m.group(1)
-        m = re.search(r"Port:\s*(\d+)", o)
-        if m:
-            port = m.group(1)
-        st[s] = {"enabled": enabled, "server": server, "port": port}
+        web = _parse_proxy_block(sh(["networksetup", "-getwebproxy", s], timeout=10)[1])
+        secure = _parse_proxy_block(sh(["networksetup", "-getsecurewebproxy", s], timeout=10)[1])
+        socks = _parse_proxy_block(sh(["networksetup", "-getsocksfirewallproxy", s], timeout=10)[1])
+        bypass = _parse_bypass(sh(["networksetup", "-getproxybypassdomains", s], timeout=10)[1])
+        # enabled/server/port 是 web 代理的摘要，保持旧字段名以兼容 status/doctor 的读取
+        st[s] = {"enabled": web["enabled"], "server": web["server"], "port": web["port"],
+                 "web": web, "secure": secure, "socks": socks, "bypass": bypass}
     return st
+
+
+def sysproxy_backup_load():
+    """读回开机前采集的系统代理状态；老格式（只有 enabled/server/port）也认。"""
+    if not SYSPROXY_STATE.exists():
+        return None
+    try:
+        state = json.loads(SYSPROXY_STATE.read_text())
+    except Exception:
+        return None
+    return state if isinstance(state, dict) else None
+
+
+def _restore_one(s, want, kind):
+    """按备份还原单个网卡的某一类代理。kind ∈ web / secure / socks。"""
+    if not want:
+        return True
+    if want.get("enabled") and want.get("server") and want.get("port"):
+        flag = {"web": "-setwebproxy", "secure": "-setsecurewebproxy",
+                "socks": "-setsocksfirewallproxy"}[kind]
+        rc, _ = sh(["networksetup", flag, s, want["server"], str(want["port"])], timeout=15)
+        return rc == 0
+    flag = {"web": "-setwebproxystate", "secure": "-setsecurewebproxystate",
+            "socks": "-setsocksfirewallproxystate"}[kind]
+    rc, _ = sh(["networksetup", flag, s, "off"], timeout=15)
+    return rc == 0
 
 
 def sysproxy_on(cfg):
     c = cfg["client"]
     port = str(eff_port(cfg))
-    state = sysproxy_state()
     if not SYSPROXY_STATE.exists():
-        SYSPROXY_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        # 只在第一次接管前采集：后续 on 不能覆盖成"已经指向我们"的假原始状态
+        state = sysproxy_state()
+        SYSPROXY_STATE.parent.mkdir(parents=True, exist_ok=True)
+        SYSPROXY_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
     for s in network_services():
         sh(["networksetup", "-setwebproxy", s, c["listen"], port], timeout=15)
         sh(["networksetup", "-setsecurewebproxy", s, c["listen"], port], timeout=15)
@@ -744,12 +942,51 @@ def sysproxy_on(cfg):
 
 
 def sysproxy_off(quiet=False):
+    """关闭系统代理。有备份时按备份还原（用户原有的代理配置不能丢）。"""
+    state = sysproxy_backup_load()
+    if state is None:
+        # 没有备份 = 不是我们开的（或已还原过）。保守地只关掉，不去猜用户原来是什么
+        for s in network_services():
+            sh(["networksetup", "-setwebproxystate", s, "off"], timeout=15)
+            sh(["networksetup", "-setsecurewebproxystate", s, "off"], timeout=15)
+            sh(["networksetup", "-setsocksfirewallproxystate", s, "off"], timeout=15)
+        if not quiet:
+            ok("系统代理已关闭")
+        return
+
+    failed = []
     for s in network_services():
-        sh(["networksetup", "-setwebproxystate", s, "off"], timeout=15)
-        sh(["networksetup", "-setsecurewebproxystate", s, "off"], timeout=15)
-        sh(["networksetup", "-setsocksfirewallproxystate", s, "off"], timeout=15)
+        want = state.get(s) or {}
+        # 老格式：只有顶层 enabled/server/port，按 web 处理
+        if "web" not in want and ("enabled" in want or "server" in want):
+            want = {"web": {"enabled": want.get("enabled", False),
+                            "server": want.get("server", ""),
+                            "port": want.get("port", "")}}
+        ok_web = _restore_one(s, want.get("web"), "web")
+        ok_sec = _restore_one(s, want.get("secure"), "secure")
+        ok_socks = _restore_one(s, want.get("socks"), "socks")
+        bypass = want.get("bypass")
+        if bypass is not None:
+            rc, _ = sh(["networksetup", "-setproxybypassdomains", s] + (list(bypass) or ["Empty"]),
+                       timeout=15)
+            ok_bypass = rc == 0
+        else:
+            ok_bypass = True
+        if not (ok_web and ok_sec and ok_socks and ok_bypass):
+            failed.append(s)
+
+    if failed:
+        # 保留备份：删了就永久丢失用户原有的代理配置（网卡改名/禁用时会设置失败）
+        warn(f"系统代理未完全还原：{', '.join(failed)}（备份保留在 {SYSPROXY_STATE}）")
+        if not quiet:
+            info(f"稍后可重试：{Path(__file__).name} sysproxy off")
+        return
+    try:
+        SYSPROXY_STATE.unlink(missing_ok=True)
+    except OSError:
+        pass
     if not quiet:
-        ok("系统代理已关闭")
+        ok("系统代理已还原到接管前的状态")
 
 
 # --------------------------------------------------------------------------- TUN / DNS 防泄漏
@@ -1264,6 +1501,45 @@ def cmd_doctor(args):
             warn(f"系统代理指向别处：{', '.join(on)} → {tgt['server']}:{tgt['port']}（期望 {c['listen']}:{port}）")
     else:
         info("系统代理未开启")
+    # --- 以下四项以前只有 status 查、doctor 不查，用户跑 doctor 会误以为体检完整 ---
+    if tun_configured(cfg):
+        if utun_ready():
+            ok("TUN 已接管（utun9 有 v6 地址）")
+        elif pid:
+            err("配置要求 TUN 但 utun9 没起来 —— 流量可能绕过内核泄漏")
+            problems += 1
+        else:
+            info("TUN 已配置但内核未运行")
+        if pid:
+            bad = dns_misconfigured(cfg)
+            if bad:
+                err(f"系统 DNS 没指向 TUN（{', '.join(bad)}）—— 查询会走路由器/运营商，泄漏")
+                problems += 1
+            else:
+                ok(f"系统 DNS 全部指向 TUN（{tun_dns_addr(cfg)}）")
+    cfgp = RUNTIME / "config.json"
+    if cfgp.exists():
+        mode = cfgp.stat().st_mode & 0o777
+        if mode & 0o077:
+            err(f"{cfgp.name} 权限是 {mode:03o}（含全部节点密码/uuid 明文，应为 600）—— 跑 proxyctl gen 修复")
+            problems += 1
+        else:
+            ok(f"{cfgp.name} 权限 {mode:03o}")
+    if pid and port_open(api):
+        try:
+            # 不带 secret 直接问：能通就说明 api 裸奔（同机任意进程可切节点）
+            urllib.request.urlopen(f"http://127.0.0.1:{api}/version", timeout=3).read()
+            err(f"clash api（{api}）无需鉴权即可访问 —— 本机任意进程/网页可读写代理状态")
+            problems += 1
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                ok(f"clash api 需要鉴权（{api}）")
+            else:
+                warn(f"clash api 返回 {e.code}（{api}）")
+        except Exception:
+            warn(f"clash api 不可达（{api}）")
+    if SYSPROXY_STATE.exists():
+        warn(f"存在系统代理备份 {SYSPROXY_STATE.name}：接管前的设置还没还原（proxyctl sysproxy off 会还原）")
     dom = [n["server"] for n in cfg["nodes"] if not is_ip(n["server"])]
     if dom:
         try:
@@ -1282,14 +1558,19 @@ def cmd_doctor(args):
             warn(f"引导 DoH 查询失败：{e}")
             problems += 1
     if LOG_PATH.exists():
-        alllines = LOG_PATH.read_text(errors="ignore").splitlines()
-        marks = [i for i, l in enumerate(alllines) if l.startswith("--- proxyctl up")]
-        tail = alllines[(marks[-1] if marks else 0):][-80:]
-        bad = [l for l in tail if re.search(r"(ERROR|FATAL)", l)]
-        if bad:
-            warn(f"日志最近有 {len(bad)} 条报错，最后一条：\n    {bad[-1][:200]}")
+        groups = log_errors()
+        real = [(n, s) for n, s, noise in groups if not noise]
+        noise_n = sum(n for n, _s, noise in groups if noise)
+        if real:
+            top = real[0]
+            err(f"日志本次运行有 {sum(n for n, _s in real)} 条真实报错（{len(real)} 类），最多的一类：\n"
+                f"    {top[0]}× {top[1][:160]}\n"
+                f"    {C_DIM}完整分类：{Path(__file__).name} log --errors{C_R}")
+            problems += 1
         else:
-            ok("日志近期无 ERROR/FATAL")
+            ok("日志本次运行无真实报错")
+        if noise_n:
+            info(f"另有 {noise_n} 条网络切换噪音（network unreachable / 无默认路由 等，内核自愈，不计入待处理）")
     out()
     if problems:
         warn(f"发现 {problems} 个待处理项")
@@ -1394,6 +1675,23 @@ def cmd_rules(args):
 def cmd_log(args):
     if not LOG_PATH.exists():
         die("没有日志")
+    if getattr(args, "errors", False):
+        groups = log_errors()
+        if not groups:
+            ok("本次运行没有报错")
+            return
+        real = [(n, s) for n, s, noise in groups if not noise]
+        noise = [(n, s) for n, s, noise in groups if noise]
+        out(f"{C_DIM}本次运行（上次 up 之后）报错分类{C_R}")
+        for n, s in real:
+            out(f"  {C_ERR}{n:>5}×{C_R} {s}")
+        if noise:
+            out(f"\n{C_DIM}网络切换噪音（内核自愈，可忽略）{C_R}")
+            for n, s in noise:
+                out(f"  {C_DIM}{n:>5}× {s}{C_R}")
+        if real:
+            out(f"\n{C_DIM}真实报错 {sum(n for n, _ in real)} 条 / {len(real)} 类；噪音 {sum(n for n, _ in noise)} 条{C_R}")
+        return
     if args.follow:
         os.execvp("tail", ["tail", "-n", str(args.lines), "-f", str(LOG_PATH)])
     lines = LOG_PATH.read_text(errors="ignore").splitlines()
@@ -1767,6 +2065,7 @@ def build_parser():
     sp = sub.add_parser("log", help="查看日志")
     sp.add_argument("-f", "--follow", action="store_true")
     sp.add_argument("-n", "--lines", type=int, default=40)
+    sp.add_argument("-e", "--errors", action="store_true", help="按类别聚合本次运行的报错")
     sp.set_defaults(func=cmd_log)
 
     sp = sub.add_parser("agent", help="开机自启（launchd）")

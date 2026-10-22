@@ -26,6 +26,9 @@ REAL_NODES = (ROOT / "nodes.json").read_text()
 FAILS = []
 # 有些用例要测 dns_override_on/off 本身，不能把它们桩掉
 REAL_DNS_ON, REAL_DNS_OFF = pc.dns_override_on, pc.dns_override_off
+REAL_SYSPROXY_ON = pc.sysproxy_on
+REAL_SYSPROXY_STATE = pc.sysproxy_state
+REAL_SYSPROXY_OFF = pc.sysproxy_off
 REAL_RUNNING_PID = pc.running_pid
 
 
@@ -37,7 +40,8 @@ def check(cond, msg):
         FAILS.append(msg)
 
 
-def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True):
+def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True,
+            sysproxies=None, stub_sysproxy=True):
     """隔离到临时目录，把所有外部副作用换成桩。返回 calls 列表。"""
     tmp = pathlib.Path(tempfile.mkdtemp())
     pc.CFG_PATH = tmp / "nodes.json"
@@ -46,6 +50,9 @@ def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True):
     pc.PID_PATH = tmp / "sing-box.pid"
     pc.OVERRIDE_PATH = tmp / "overrides.json"
     pc.DNS_STATE = tmp / "dns_backup.json"
+    pc.LOG_PATH = tmp / "sing-box.log"
+    pc.SYSPROXY_STATE = tmp / "sysproxy_backup.json"
+    pc.API_SECRET_PATH = tmp / "api_secret"
     pc.running_pid = lambda: None
     pc.listener_pids = lambda p: []
     pc.network_services = lambda: list(services)
@@ -56,8 +63,11 @@ def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True):
     calls = []
     pc.start_core = lambda cfg, quiet=False: calls.append("start_core")
     pc.stop_core = lambda quiet=False, clear_active=True: calls.append("stop_core")
-    pc.sysproxy_on = lambda cfg: calls.append("sysproxy_on")
-    pc.sysproxy_off = lambda quiet=False: calls.append("sysproxy_off")
+    if stub_sysproxy:
+        pc.sysproxy_on = lambda cfg: calls.append("sysproxy_on")
+        pc.sysproxy_off = lambda quiet=False: calls.append("sysproxy_off")
+    else:
+        pc.sysproxy_on, pc.sysproxy_off = REAL_SYSPROXY_ON, REAL_SYSPROXY_OFF
     if stub_dns:
         pc.dns_override_on = lambda cfg: calls.append("dns_override_on")
         pc.dns_override_off = lambda quiet=False: calls.append("dns_override_off")
@@ -67,6 +77,23 @@ def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True):
     # networksetup 桩：记录调用，可注入"当前 DNS"和"设置失败的服务"
     pc._dns_now = dict(dns or {})
     pc._dns_fail = set()
+    # 系统代理现状：{服务: {"web": {...}, "secure": {...}, "socks": {...}, "bypass": [...]}}
+    pc._sp_now = {
+        s: {k: (list(v) if isinstance(v, list) else dict(v)) for k, v in d.items()}
+        for s, d in (sysproxies or {}).items()
+    }
+    for s in services:
+        pc._sp_now.setdefault(s, {
+            "web": {"enabled": False, "server": "", "port": ""},
+            "secure": {"enabled": False, "server": "", "port": ""},
+            "socks": {"enabled": False, "server": "", "port": ""},
+            "bypass": [],
+        })
+    pc._sp_fail = set()
+
+    def proxy_block(p):
+        return (f"Enabled: {'Yes' if p['enabled'] else 'No'}\n"
+                f"Server: {p['server']}\nPort: {p['port']}\n")
 
     def fake_sh(cmd, **kw):
         calls.append(list(cmd))
@@ -80,6 +107,31 @@ def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True):
                 if svc in pc._dns_fail:
                     return (4, "")
                 pc._dns_now[svc] = [x for x in cmd[3:] if x != "Empty"]
+                return (0, "")
+            gets = {"-getwebproxy": "web", "-getsecurewebproxy": "secure",
+                    "-getsocksfirewallproxy": "socks"}
+            if flag in gets:
+                return (0, proxy_block(pc._sp_now[svc][gets[flag]]))
+            if flag == "-getproxybypassdomains":
+                return (0, "\n".join(pc._sp_now[svc]["bypass"] or []) + "\n")
+            sets = {"-setwebproxy": "web", "-setsecurewebproxy": "secure",
+                    "-setsocksfirewallproxy": "socks"}
+            if flag in sets:
+                if svc in pc._sp_fail:
+                    return (6, "")
+                pc._sp_now[svc][sets[flag]] = {"enabled": True, "server": cmd[3], "port": cmd[4]}
+                return (0, "")
+            states = {"-setwebproxystate": "web", "-setsecurewebproxystate": "secure",
+                      "-setsocksfirewallproxystate": "socks"}
+            if flag in states:
+                if svc in pc._sp_fail:
+                    return (6, "")
+                pc._sp_now[svc][states[flag]]["enabled"] = cmd[3] == "on"
+                return (0, "")
+            if flag == "-setproxybypassdomains":
+                if svc in pc._sp_fail:
+                    return (6, "")
+                pc._sp_now[svc]["bypass"] = [x for x in cmd[3:] if x != "Empty"]
                 return (0, "")
         return (0, "")
 
@@ -365,6 +417,103 @@ set_tun(True)
 pc.utun_ready = lambda iface="utun9": False
 pc.cmd_repair(pc.build_parser().parse_args(["repair"]))
 check(pc._dns_now.get("Wi-Fi") == [], "TUN 缺失 → DNS 已还原")
+
+# ---------------------------------------------------------------- F11/F13: sysproxy 备份与还原
+print("\n[F11] sysproxy on 采集备份、off 按备份还原三类代理 + bypass")
+ORIG = {"Wi-Fi": {"web": {"enabled": True, "server": "192.168.1.9", "port": "8080"},
+                  "secure": {"enabled": False, "server": "", "port": ""},
+                  "socks": {"enabled": False, "server": "", "port": ""},
+                  "bypass": ["*.corp.example"]}}
+calls = isolate(services=("Wi-Fi", "Belkin USB-C LAN"), sysproxies=ORIG, stub_sysproxy=False)
+cfg = pc.load_cfg()
+REAL_SYSPROXY_ON(cfg)
+check(pc._sp_now["Wi-Fi"]["web"]["server"] == "127.0.0.1", "on 后 Wi-Fi web 指向本机")
+check(pc._sp_now["Wi-Fi"]["web"]["port"] == str(pc.eff_port(cfg)), "on 后端口是 mixed_port")
+backup = json.loads(pc.SYSPROXY_STATE.read_text())
+check(backup["Wi-Fi"]["web"]["server"] == "192.168.1.9", "备份记下的是接管前的代理，不是我们刚设的")
+REAL_SYSPROXY_ON(cfg)                       # 二次 on
+backup = json.loads(pc.SYSPROXY_STATE.read_text())
+check(backup["Wi-Fi"]["web"]["server"] == "192.168.1.9", "二次 on 不覆盖备份")
+REAL_SYSPROXY_OFF()
+check(pc._sp_now["Wi-Fi"]["web"] == {"enabled": True, "server": "192.168.1.9", "port": "8080"},
+      "off 还原成接管前的 web 代理")
+check(pc._sp_now["Wi-Fi"]["bypass"] == ["*.corp.example"], "off 还原 bypass 列表")
+check(not pc.SYSPROXY_STATE.exists(), "全部还原成功才删除备份")
+
+print("\n[F13] sysproxy 还原失败必须保留备份；无备份时只关不猜")
+calls = isolate(services=("Wi-Fi", "Belkin USB-C LAN"), sysproxies=ORIG, stub_sysproxy=False)
+cfg = pc.load_cfg()
+REAL_SYSPROXY_ON(cfg)
+pc._sp_fail = {"Wi-Fi"}
+REAL_SYSPROXY_OFF()
+check(pc.SYSPROXY_STATE.exists(), "有网卡还原失败 → 备份保留")
+pc._sp_fail = set()
+REAL_SYSPROXY_OFF()
+check(not pc.SYSPROXY_STATE.exists(), "重试成功后删除备份")
+calls = isolate(services=("Wi-Fi",), stub_sysproxy=False)      # 没有备份
+pc._sp_now["Wi-Fi"]["web"] = {"enabled": True, "server": "10.0.0.1", "port": "3128"}
+REAL_SYSPROXY_OFF()
+check(pc._sp_now["Wi-Fi"]["web"]["enabled"] is False, "无备份时只关闭，不写死到猜出来的服务器")
+
+# ---------------------------------------------------------------- F14: 日志按天归档
+print("\n[F14] 日志按天归档，只保留 LOG_KEEP 份")
+calls = isolate()
+pc.LOG_PATH.write_text("fresh\n")
+pc.rotate_log()
+check(pc.LOG_PATH.exists(), "当天且体积很小 → 不轮转")
+os.utime(pc.LOG_PATH, (1700000000, 1700000000))                # 2023-11-15
+pc.rotate_log()
+check((pc.RUNTIME / "sing-box-2023-11-15.log").exists(), "跨天 → 归档成 sing-box-YYYY-MM-DD.log")
+check(not pc.LOG_PATH.exists(), "归档后当前日志让位（下次 up 重新创建）")
+for i in range(10):
+    (pc.RUNTIME / f"sing-box-2020-01-{i + 1:02d}.log").write_text("x\n")
+pc.LOG_PATH.write_text("old\n")
+os.utime(pc.LOG_PATH, (1700000000, 1700000000))
+pc.rotate_log()
+check(len(pc.log_archives()) == pc.LOG_KEEP, f"归档裁剪到 LOG_KEEP={pc.LOG_KEEP} 份")
+check((pc.RUNTIME / "sing-box-2023-11-15.1.log").exists(), "同日重复归档不覆盖已有文件")
+
+# ---------------------------------------------------------------- F15: 报错聚合
+print("\n[F15] log_errors 区分噪音与真实报错，且只统计本次运行")
+calls = isolate()
+NOISE = ("+0800 2026-10-23 04:09:56 \x1b[31mERROR\x1b[0m [trace 1.2s] "
+         "outbound/direct[direct]: dial tcp 1.2.3.4:443: connect: network is unreachable")
+REAL = ("+0800 2026-10-23 04:10:01 \x1b[31mERROR\x1b[0m [trace 2.4s] "
+        "router: process DNS packet: unpack request: bad question name: dns: bad rdata")
+OLD = ("+0800 2026-10-22 22:00:00 \x1b[31mERROR\x1b[0m [trace 9s] "
+       "old run error: something happened")
+pc.LOG_PATH.write_text("\n".join([OLD, "--- proxyctl up 2026-10-23 04:00:00 ---",
+                                  NOISE, NOISE, REAL]) + "\n")
+groups = pc.log_errors()
+noise_g = [g for g in groups if g[2]]
+real_g = [g for g in groups if not g[2]]
+check(len(groups) == 2, "本次运行的两类错误各自聚合（上次运行的旧报错不计入）")
+check(len(noise_g) == 1 and noise_g[0][0] == 2, "network is unreachable 归为噪音，计数 2")
+check(len(real_g) == 1 and real_g[0][0] == 1, "bad rdata 归为真实报错")
+d1 = pc._log_signature("ERROR dns: exchange failed for a.example.com. IN A: context deadline exceeded")
+d2 = pc._log_signature("ERROR dns: exchange failed for b.other.net. IN A: context deadline exceeded")
+check(d1 == d2, "不同域名的同类错误归一成一类")
+check(pc._log_is_noise(pc._log_signature(NOISE)), "噪音识别命中")
+check(not pc._log_is_noise(pc._log_signature(REAL)), "畸形 DNS 包不算噪音（可能是配置回归）")
+
+# ---------------------------------------------------------------- F16/F17: 权限与 secret
+print("\n[F16] write_config 产物必须是 0600（含全部节点凭据）")
+calls = isolate()
+out = pc.write_config(pc.load_cfg())
+check(stat.S_IMODE(out.stat().st_mode) == 0o600, "config.json 权限 0600")
+check("secret" in json.loads(out.read_text())["experimental"]["clash_api"], "config 里带 clash api secret")
+
+print("\n[F17] api_secret 幂等、0600、并自动用于 API 鉴权")
+calls = isolate()
+check("Authorization" not in pc.api_headers(), "还没生成 secret 时不带 Authorization 头")
+s1 = pc.api_secret()
+check(len(s1) >= 24, "生成了足够长的 secret")
+check(stat.S_IMODE(pc.API_SECRET_PATH.stat().st_mode) == 0o600, "api_secret 文件权限 0600")
+check(pc.api_secret() == s1, "再次调用返回同一个 secret（幂等）")
+check(pc.api_headers(s1).get("Authorization") == f"Bearer {s1}", "api_headers 带上 Bearer token")
+check(pc.api_headers().get("Authorization") == f"Bearer {s1}", "不传参时自动读取已保存的 secret")
+check("Authorization" not in pc.api_headers(""), "显式传空串时不带 Authorization 头")
+check(pc.api_secret(create=False) == s1, "create=False 时只读不新建")
 
 # ---------------------------------------------------------------- rules update
 print("\n[rules] 直链已下架 → 回退 geo db 导出；gfw 不凭空生成")
