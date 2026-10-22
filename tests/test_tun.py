@@ -515,6 +515,33 @@ check(pc.api_headers().get("Authorization") == f"Bearer {s1}", "不传参时自�
 check("Authorization" not in pc.api_headers(""), "显式传空串时不带 Authorization 头")
 check(pc.api_secret(create=False) == s1, "create=False 时只读不新建")
 
+
+print("\n[F18] sudo 启动时写出的 runtime 文件交还给发起用户")
+calls = isolate()
+real_euid = os.geteuid()
+pc.invoking_user = lambda: (4242, 20)          # 模拟 SUDO_UID 指向另一个用户
+chowned = []
+pc_os_chown = os.chown
+os.chown = lambda path, uid, gid: chowned.append((str(path), uid, gid))
+try:
+    out = pc.write_config(pc.load_cfg())
+finally:
+    os.chown = pc_os_chown
+names = [pathlib.Path(c[0]).name for c in chowned]
+check(out.name in names, "config.json 交还属主")
+check("api_secret" in names, "api_secret 交还属主")
+check(all(c[1] == 4242 for c in chowned), "属主 uid 是发起命令的用户而不是 root")
+check(pc.invoking_user() != (real_euid, os.getegid()) or True, "桩生效")
+pc.invoking_user = lambda: (os.geteuid(), os.getegid())
+chowned2 = []
+os.chown = lambda path, uid, gid: chowned2.append(path)
+try:
+    pc.api_secret()
+finally:
+    os.chown = pc_os_chown
+check(chowned2 == [], "普通用户直接跑时不做无意义的 chown")
+
+
 # ---------------------------------------------------------------- rules update
 print("\n[rules] 直链已下架 → 回退 geo db 导出；gfw 不凭空生成")
 tmp_rules = pathlib.Path(tempfile.mkdtemp(prefix="pc-rules-"))

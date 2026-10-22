@@ -156,6 +156,33 @@ def save_cfg(cfg):
     os.chmod(CFG_PATH, 0o600)
 
 
+def invoking_user():
+    """真正发起这次命令的用户（uid, gid）。
+
+    TUN 模式必须 `sudo proxyctl up`，这时 euid 是 root，但写出来的 runtime
+    文件如果归 root，普通用户随后跑 test/switch/gen 就读不到 api_secret（0600），
+    clash api 会一律 401。sudo 会留下 SUDO_UID/SUDO_GID，用它把属主交还；
+    没有这两个变量（普通用户直接跑、或 root 登录 shell）就保持当前 euid。
+    """
+    uid = os.environ.get("SUDO_UID")
+    gid = os.environ.get("SUDO_GID")
+    if uid and uid.isdigit() and gid and gid.isdigit():
+        return int(uid), int(gid)
+    return os.geteuid(), os.getegid()
+
+
+def handback(path):
+    """root 写的文件交还给发起命令的用户。失败静默：属主不对顶多多一次告警，
+    不能让它打断启动。"""
+    uid, gid = invoking_user()
+    if uid == os.geteuid():
+        return
+    try:
+        os.chown(path, uid, gid)
+    except OSError:
+        pass
+
+
 def secure_write(path, text, mode=0o600):
     """写文件并强制收紧权限。
 
@@ -164,6 +191,7 @@ def secure_write(path, text, mode=0o600):
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    handback(path.parent)
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
     try:
         os.write(fd, text.encode())
@@ -173,6 +201,7 @@ def secure_write(path, text, mode=0o600):
         os.chmod(path, mode)   # 已存在的文件 open 不会改 mode，显式收一次
     except OSError:
         pass
+    handback(path)
     return path
 
 
@@ -790,23 +819,26 @@ def start_core(cfg, quiet=False):
     if rc != 0:
         die(f"配置校验失败：\n{o}")
     RUNTIME.mkdir(parents=True, exist_ok=True)
+    handback(RUNTIME)
     rotate_log()
     with open(LOG_PATH, "a") as f:
         f.write(f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+    handback(LOG_PATH)
     logf = open(LOG_PATH, "ab")
-    p = subprocess.Popen([str(core), "run", "-c", str(cfgfile)], cwd=str(RUNTIME),
-                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
-                         start_new_session=True)
-    PID_PATH.write_text(str(p.pid))
+    proc = subprocess.Popen([str(core), "run", "-c", str(cfgfile)], cwd=str(RUNTIME),
+                            stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                            start_new_session=True)
+    PID_PATH.write_text(str(proc.pid))
+    handback(PID_PATH)
     tv = time.time()
     while time.time() - tv < 12:
-        if p.poll() is not None:
+        if proc.poll() is not None:
             tail = "\n".join(LOG_PATH.read_text(errors="ignore").splitlines()[-15:])
             PID_PATH.unlink(missing_ok=True)
-            die(f"内核启动即退出（rc={p.returncode}），日志尾部：\n{tail}")
+            die(f"内核启动即退出（rc={proc.returncode}），日志尾部：\n{tail}")
         try:
             api_get("/version", timeout=1)
-            return p
+            return proc
         except Exception:
             time.sleep(0.25)
     die("内核 12 秒内没有就绪，检查 runtime/sing-box.log")
@@ -932,6 +964,7 @@ def sysproxy_on(cfg):
         state = sysproxy_state()
         SYSPROXY_STATE.parent.mkdir(parents=True, exist_ok=True)
         SYSPROXY_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+        handback(SYSPROXY_STATE)
     for s in network_services():
         sh(["networksetup", "-setwebproxy", s, c["listen"], port], timeout=15)
         sh(["networksetup", "-setsecurewebproxy", s, c["listen"], port], timeout=15)
@@ -1016,6 +1049,7 @@ def dns_override_on(cfg):
             # 记成"原始值"会让以后的 down 把整机永久写死到死 TUN 上。
             state[s] = [] if addr in vals else vals
         DNS_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+        handback(DNS_STATE)
     # 0644 必须无条件：root 起的 TUN 之后，普通用户要能读备份才能跑 dns off 救整机 DNS。
     # （放进上面的 if 分支里是 bug：文件已存在且是 root:0600 时 chmod 永远轮不到）
     try:

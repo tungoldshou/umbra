@@ -147,6 +147,8 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
     （network unreachable / no route to internet / missing default interface 等内核自愈项）与真实报错。
   - 内核日志改为**按天归档** `runtime/sing-box-YYYY-MM-DD.log`，保留最近 7 份（原来 >5MB 才覆盖成单个 `.log.1`，
     实际等于不轮转，日志涨到 4MB/近 2 万条 ERROR）。
+  - `sudo proxyctl up --tun` 写出的 `runtime/` 文件（`api_secret`、`config.json`、pid、日志、DNS/系统代理备份）
+    按 `SUDO_UID` 交还属主：否则这些 0600 文件归 root，普通用户随后跑 `test`/`switch` 读不到 token，clash api 一律 401。
 - **0.1.2**（2026-10-22）：`monitor-vps.py` 的 VPS 地址、SSH 端口与 trafficStats secret 从源码移到
   `monitor-vps.local.json`（不入库，可用 `PROXYCTL_VPS_*` / `PROXYCTL_STATS_*` 环境变量覆盖），
   仓库只留 `.example.json` 占位；缺配置时给出明确提示而不是拼出无效 SSH 命令。
