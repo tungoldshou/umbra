@@ -30,6 +30,30 @@ HEALTH_TARGETS = ["https://www.gstatic.com/generate_204",
 REFRESH_MIN_GAP = 6 * 3600  # 自动刷新最短间隔
 
 
+def mixed_port():
+    """代理端口：overrides.json（up --port 写的）优先，其次 nodes.json，最后 10808。
+
+    以前这里硬编码 10808，用 `proxyctl up --port 10818` 改过端口之后，
+    看门狗会一直探测一个没人监听的端口，然后判定"全挂了"乱切节点。
+    """
+    port = None
+    try:
+        with open(os.path.join(RUNTIME, "overrides.json"), encoding="utf-8") as f:
+            port = json.load(f).get("mixed_port")
+    except (OSError, ValueError):
+        pass
+    if not port:
+        try:
+            with open(NODES, encoding="utf-8") as f:
+                port = (json.load(f).get("client") or {}).get("mixed_port")
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        return int(port or 10808)
+    except (TypeError, ValueError):
+        return 10808
+
+
 def log(msg, quiet=False):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}"
     os.makedirs(RUNTIME, exist_ok=True)
@@ -95,11 +119,12 @@ def core_running():
 
 
 def health(attempts=2, timeout=8):
-    """经 10808 打两个探测地址；任一成功即认为当前节点可用。"""
+    """经本机混合端口打两个探测地址；任一成功即认为当前节点可用。"""
+    proxy = f"http://127.0.0.1:{mixed_port()}"
     for t in HEALTH_TARGETS:
         for _ in range(attempts):
             rc, out = run([CURL, "-s", "-o", "/dev/null", "-m", str(timeout),
-                           "-x", "http://127.0.0.1:10808", "-w", "%{http_code}", t],
+                           "-x", proxy, "-w", "%{http_code}", t],
                           timeout=timeout + 4)
             if rc == 0 and out.strip() in ("204", "200"):
                 return True, t

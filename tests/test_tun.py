@@ -30,6 +30,7 @@ REAL_SYSPROXY_ON = pc.sysproxy_on
 REAL_SYSPROXY_STATE = pc.sysproxy_state
 REAL_SYSPROXY_OFF = pc.sysproxy_off
 REAL_RUNNING_PID = pc.running_pid
+REAL_START_CORE = pc.start_core
 
 
 def check(cond, msg):
@@ -540,6 +541,52 @@ try:
 finally:
     os.chown = pc_os_chown
 check(chowned2 == [], "普通用户直接跑时不做无意义的 chown")
+
+
+print("\n[F19] 日志与配置的落盘安全")
+calls = isolate()
+pc.save_cfg(pc.load_cfg())
+check(stat.S_IMODE(pc.CFG_PATH.stat().st_mode) == 0o600, "save_cfg 产物 0600")
+check(not pc.CFG_PATH.with_suffix(".json.tmp").exists(), "save_cfg 不残留临时文件")
+pc.LOG_PATH.write_text("old\n")
+os.chmod(pc.LOG_PATH, 0o644)
+real_sh = pc.sh
+pc.sh = lambda cmd, **kw: (0, "")      # sing-box check 通过
+real_popen = pc.subprocess.Popen
+
+
+class FakeProc:
+    pid = 4242
+    returncode = 1
+
+    def poll(self):
+        return 1
+
+
+pc.subprocess.Popen = lambda *a, **kw: FakeProc()
+try:
+    try:
+        REAL_START_CORE(pc.load_cfg())     # isolate 把 start_core 桩掉了，这里必须用真的
+    except SystemExit:
+        pass          # 桩进程立刻退出 → start_core die，这里只关心落盘权限
+finally:
+    pc.subprocess.Popen = real_popen
+    pc.sh = real_sh
+check(stat.S_IMODE(pc.LOG_PATH.stat().st_mode) == 0o600, "内核日志 0600（日志含访问过的域名）")
+
+
+print("\n[F20] 配置深合并：嵌套的 client.tun 不能把默认值整个替换掉")
+calls = isolate()
+cfg = pc.load_cfg()
+cfg["client"]["tun"] = {"enabled": True}      # 用户只写一个键
+pc.save_cfg(cfg)
+merged = pc.load_cfg()
+check(merged["client"]["tun"].get("dns_addr") == "172.19.0.2", "深合并保留 tun.dns_addr 默认值")
+check(merged["client"]["tun"].get("block_ipv6") is True, "深合并保留 tun.block_ipv6 默认值")
+check(merged["client"]["tun"]["enabled"] is True, "用户显式写的值生效")
+check(merged["client"]["ad_block"] is True, "同级其他默认值不受影响")
+
+
 
 
 # ---------------------------------------------------------------- rules update

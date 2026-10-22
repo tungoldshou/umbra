@@ -143,17 +143,23 @@ def load_cfg(create=False):
         save_cfg(DEFAULT_CFG)
     cfg = json.loads(CFG_PATH.read_text())
     base = json.loads(json.dumps(DEFAULT_CFG))  # deep copy
-    base.update({k: v for k, v in cfg.items() if k not in ("client", "core")})
-    for sec in ("client", "core"):
-        merged = dict(base.get(sec, {}))
-        merged.update(cfg.get(sec, {}))
-        base[sec] = merged
+
+    def merge(dst, src):
+        for k, v in src.items():
+            if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                merge(dst[k], v)
+            else:
+                dst[k] = v
+
+    merge(base, cfg)
     return base
 
 
 def save_cfg(cfg):
-    CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-    os.chmod(CFG_PATH, 0o600)
+    # nodes.json 里有全部节点凭据：写一半崩掉就会毁掉整个配置，所以先写临时文件再原子替换
+    tmp = CFG_PATH.with_suffix(".json.tmp")
+    secure_write(tmp, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
+    os.replace(tmp, CFG_PATH)
 
 
 def invoking_user():
@@ -821,10 +827,13 @@ def start_core(cfg, quiet=False):
     RUNTIME.mkdir(parents=True, exist_ok=True)
     handback(RUNTIME)
     rotate_log()
-    with open(LOG_PATH, "a") as f:
-        f.write(f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+    # 0600：日志里有 "exchange failed for <域名>" 这类行，等于访问记录。
+    # 同机其他用户能读 0644 的日志 = 能看你访问了哪些站点。
+    logf = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    os.write(logf, f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+    os.fchmod(logf, 0o600)   # 老日志是 0644，open 不改 mode，显式收一次
     handback(LOG_PATH)
-    logf = open(LOG_PATH, "ab")
+    logf = os.fdopen(logf, "ab")
     proc = subprocess.Popen([str(core), "run", "-c", str(cfgfile)], cwd=str(RUNTIME),
                             stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
                             start_new_session=True)
@@ -849,9 +858,8 @@ def stop_core(quiet=False, clear_active=True):
     if not pid:
         # 兜底：有端口监听但不是我们的 pid
         pids = listener_pids(eff_port())
-        others = [x for x in pids]
-        if others:
-            warn(f"端口 {eff_port()} 被别的进程占用（pid {others}），不是本工具的实例，未处理")
+        if pids:
+            warn(f"端口 {eff_port()} 被别的进程占用（pid {pids}），不是本工具的实例，未处理")
         if not quiet:
             info("内核未在运行")
     else:
@@ -1131,7 +1139,10 @@ def utun_ready(iface="utun9"):
 # --------------------------------------------------------------------------- 导入 / 显示
 
 V2RAYN_TYPES = {1: "vmess", 2: "shadowsocks", 3: "socks", 4: "vless", 5: "trojan",
-                6: "wireguard", 7: "hysteria2", 8: "tuic", 11: "http", 12: "socks"}
+                7: "hysteria2", 8: "tuic", 11: "http", 12: "socks"}
+# 6 = wireguard：render_outbound 不支持。以前映射进来了，导入时显示成功，
+# 等到 gen/up 才 die("不支持的类型 wireguard")，那时用户已经以为导入成功了。
+V2RAYN_UNSUPPORTED = {6: "wireguard"}
 
 
 def cmd_import(args):
@@ -1146,7 +1157,9 @@ def cmd_import(args):
     for r in rows:
         t = V2RAYN_TYPES.get(r["ConfigType"])
         if not t:
-            warn(f"跳过不支持的类型 ConfigType={r['ConfigType']} ({r['Address']})")
+            why = V2RAYN_UNSUPPORTED.get(r["ConfigType"])
+            detail = f"（{why} 暂不支持，sing-box 侧还没实现）" if why else ""
+            warn(f"跳过不支持的类型 ConfigType={r['ConfigType']}{detail} ({r['Address']})")
             skipped += 1
             continue
         name = (r["Remarks"] or "").strip() or f"{r['Address'].split('.')[0]}-{t}"
@@ -1272,8 +1285,10 @@ def delay_test(name, api=None, timeout=6):
     try:
         d = api_get(f"/proxies/{urllib.parse.quote(name)}/delay?{q}", api_port=api, timeout=timeout + 3)
         return d.get("delay")
-    except Exception as e:
-        return None if "timed out" in str(e).lower() else None
+    except Exception:
+        # 超时 / 节点挂了 / api 拒绝，对调用方都是"这个节点当前不通"，一律 None。
+        # 想区分就去看 proxyctl log，别在返回值里塞两种 None。
+        return None
 
 
 def cmd_test(args):

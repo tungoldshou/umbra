@@ -66,13 +66,39 @@ STATS_SECRET = str(_conf("stats_secret", "PROXYCTL_STATS_SECRET", ""))
 STATS_URL = str(_conf("stats_url", "PROXYCTL_STATS_URL", "http://127.0.0.1:9999/traffic"))
 CONFIGURED = bool(VPS_HOST and STATS_SECRET)
 
-PROXY = "http://127.0.0.1:10808"          # 本机 sing-box 混合端口
+
+
+def mixed_port():
+    """代理端口：overrides.json（up --port 写的）优先，其次 nodes.json，最后 10808。
+
+    以前这里硬编码 10808，`proxyctl up --port 10818` 之后测速会全部超时，
+    看起来像"节点全挂了"，实际是端口不对。
+    """
+    port = None
+    try:
+        with open(os.path.join(BASE, "runtime", "overrides.json"), encoding="utf-8") as f:
+            port = json.load(f).get("mixed_port")
+    except (OSError, ValueError):
+        pass
+    if not port:
+        try:
+            with open(NODES_FILE, encoding="utf-8") as f:
+                port = (json.load(f).get("client") or {}).get("mixed_port")
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        return int(port or 10808)
+    except (TypeError, ValueError):
+        return 10808
+
+
 LATENCY_URL = "https://www.gstatic.com/generate_204"
 LATENCY_WARN_MS = 3000
 
 STATE_FILE = os.path.join(BASE, "runtime", "monitor-state.json")
 LOG_FILE = os.path.join(BASE, "runtime", "monitor.log")
 NODES_FILE = os.path.join(BASE, "nodes.json")
+PROXY = f"http://127.0.0.1:{mixed_port()}"   # 本机 sing-box 混合端口
 
 DEFAULT_QUOTA_GB = 2000                   # 未知套餐时的保守值，用 --set-quota 覆盖
 WARN_RATIO = 0.80

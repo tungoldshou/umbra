@@ -149,6 +149,12 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
     实际等于不轮转，日志涨到 4MB/近 2 万条 ERROR）。
   - `sudo proxyctl up --tun` 写出的 `runtime/` 文件（`api_secret`、`config.json`、pid、日志、DNS/系统代理备份）
     按 `SUDO_UID` 交还属主：否则这些 0600 文件归 root，普通用户随后跑 `test`/`switch` 读不到 token，clash api 一律 401。
+  - 内核日志改为 0600：日志里的 `exchange failed for <域名>` 等于访问记录，0644 时同机其他用户能读。
+  - `nodes.json` 改为「写临时文件 + 原子替换」，写一半崩溃不再毁掉含全部节点凭据的配置。
+  - `watchdog.py` / `monitor-vps.py` 不再硬编码 10808，改为读 `runtime/overrides.json` → `nodes.json` → 默认值
+    （用 `up --port` 改过端口后，看门狗原来会一直探测没人监听的端口、误判全挂并乱切节点）。
+  - `load_cfg` 改为深合并：嵌套的 `client.tun` 只写 `{"enabled": true}` 时不再把 `dns_addr` / `block_ipv6` 默认值抹掉。
+  - 导入 wireguard 节点时明确提示「暂不支持」并跳过（原来导入成功，等 `gen`/`up` 才崩）。
 - **0.1.2**（2026-10-22）：`monitor-vps.py` 的 VPS 地址、SSH 端口与 trafficStats secret 从源码移到
   `monitor-vps.local.json`（不入库，可用 `PROXYCTL_VPS_*` / `PROXYCTL_STATS_*` 环境变量覆盖），
   仓库只留 `.example.json` 占位；缺配置时给出明确提示而不是拼出无效 SSH 命令。
