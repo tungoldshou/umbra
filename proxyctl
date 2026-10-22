@@ -26,6 +26,7 @@
   proxyctl rules update          更新 geosite/geoip/广告规则集（.srs 下架时回退 geo db 导出）
   proxyctl log [-f] [-e|--errors]    看日志；--errors 按类别聚合本次运行的报错（区分噪音）
   proxyctl explain <域名>...         解释域名命中哪条规则、走代理还是直连
+  proxyctl stats [--sample] [--json] 流量与延迟历史（--sample 采一次样）
   proxyctl allow <域名>...           让域名走代理（--restart 立即生效）
   proxyctl deny <域名>...            让域名直连（--restart 立即生效）
   proxyctl route [list|rm|clear]     查看/清理显式分流名单
@@ -1733,6 +1734,138 @@ def cmd_rules(args):
     info("规则集更新完成；跑 proxyctl gen 重新生成配置，重启内核后生效")
 
 
+# --------------------------------------------------------------------------- stats
+
+STATS_PATH = RUNTIME / "stats.json"
+STATS_KEEP = 288          # 5 分钟一次采样 → 保留 24 小时
+
+
+def _fmt_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+
+
+def stats_load():
+    try:
+        return json.loads(STATS_PATH.read_text())
+    except (OSError, ValueError):
+        return {"samples": []}
+
+
+def stats_save(data):
+    data["samples"] = (data.get("samples") or [])[-STATS_KEEP:]
+    try:
+        secure_write(STATS_PATH, json.dumps(data, ensure_ascii=False, indent=2), 0o600)
+    except OSError:
+        pass
+
+
+def stats_sample():
+    """从 clash api 取一次累计流量与当前节点延迟，追加一条采样。
+
+    用 /connections 而不是 /traffic：/traffic 是 SSE 长连接，读一次会挂住。
+    """
+    data = stats_load()
+    sample = {"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds")}
+    try:
+        secret = api_secret(create=False)
+        conn = api_get("/connections", timeout=4, secret=secret)
+        sample["down"] = int(conn.get("downloadTotal") or 0)
+        sample["up"] = int(conn.get("uploadTotal") or 0)
+        sample["conns"] = len(conn.get("connections") or [])
+        try:
+            proxies = api_get("/proxies", timeout=4, secret=secret).get("proxies") or {}
+            cur = (proxies.get("proxy") or {}).get("now") or ""
+            sample["node"] = cur
+            hist = (proxies.get(cur) or {}).get("history") or []
+            if hist:
+                sample["delay"] = int(hist[-1].get("delay") or 0)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001
+        # 内核没跑时也留一条空采样，好让 stats 能看出"这段时间是停的"
+        sample["down"] = None
+    data.setdefault("samples", []).append(sample)
+    stats_save(data)
+    return sample
+
+
+def cmd_stats(args):
+    cfg = load_cfg()
+    if args.reset:
+        try:
+            STATS_PATH.unlink()
+        except OSError:
+            pass
+        ok("已清空采样历史")
+        return
+    if args.sample:
+        s = stats_sample()
+        ok(f"已采样：{s.get('node') or '-'}  延迟 {s.get('delay') or '-'} ms")
+        if args.sample == 1:
+            return
+    data = stats_load()
+    samples = data.get("samples") or []
+    if args.json:
+        out(json.dumps({"samples": samples[-args.limit:]}, ensure_ascii=False, indent=2))
+        return
+    if not samples:
+        info("还没有采样数据。跑 proxyctl stats --sample 采一次，"
+             "或让 launchd 的 monitor 定期采样（proxyctl stats --sample 可挂到 cron）")
+        if not running_pid():
+            return
+    # 实时部分
+    if running_pid():
+        try:
+            secret = api_secret(create=False)
+            conn = api_get("/connections", timeout=4, secret=secret)
+            out(f"\n{C_OK}实时{C_R}")
+            out(f"  累计下行 {_fmt_bytes(conn.get('downloadTotal'))}   "
+                f"累计上行 {_fmt_bytes(conn.get('uploadTotal'))}   "
+                f"活动连接 {len(conn.get('connections') or [])}")
+            by_node = {}
+            for c in (conn.get("connections") or []):
+                chain = (c.get("chains") or ["?"])[0]
+                d = by_node.setdefault(chain, {"n": 0, "hosts": set()})
+                d["n"] += 1
+                host = (c.get("metadata") or {}).get("host") \
+                    or (c.get("metadata") or {}).get("destinationIP") or ""
+                if host:
+                    d["hosts"].add(host)
+            if by_node:
+                out("\n  按出口分布：")
+                for name, d in sorted(by_node.items(), key=lambda kv: -kv[1]["n"]):
+                    hosts = "、".join(sorted(d["hosts"])[:4])
+                    out(f"    {name:<12} {d['n']:>3} 条  {hosts}")
+        except Exception as e:  # noqa: BLE001
+            warn(f"读不到 clash api：{e}")
+    # 历史采样
+    if samples:
+        shown = samples[-args.limit:]
+        out(f"\n{C_OK}采样历史{C_R}（最近 {len(shown)} 条，共 {len(samples)} 条）")
+        out(f"  {'时间':<20} {'节点':<12} {'延迟':>7}  {'累计下行':>10}  {'累计上行':>10}  连接")
+        for s in shown:
+            at = (s.get("at") or "")[:19].replace("T", " ")
+            delay = f"{s['delay']} ms" if s.get("delay") else "-"
+            out(f"  {at:<20} {(s.get('node') or '-'):<12} {delay:>7}  "
+                f"{_fmt_bytes(s.get('down')):>10}  {_fmt_bytes(s.get('up')):>10}  "
+                f"{s.get('conns', '-')}")
+        # 变化量
+        if len(shown) >= 2 and shown[0].get("down") is not None:
+            d0, d1 = shown[0], shown[-1]
+            if d1.get("down") is not None:
+                down_delta = (d1["down"] or 0) - (d0["down"] or 0)
+                up_delta = (d1["up"] or 0) - (d0["up"] or 0)
+                delays = [x["delay"] for x in shown if x.get("delay")]
+                out(f"\n  区间变化：下行 {_fmt_bytes(down_delta)}  上行 {_fmt_bytes(up_delta)}")
+                if delays:
+                    out(f"  延迟：最低 {min(delays)} ms  最高 {max(delays)} ms  "
+                        f"平均 {sum(delays)//len(delays)} ms")
+
+
 # --------------------------------------------------------------------------- 分流名单
 
 def _norm_domain(d):
@@ -2389,6 +2522,14 @@ def build_parser():
     sp = sub.add_parser("dns", help="系统 DNS 指向 TUN / 还原（TUN 模式下排障用）")
     sp.add_argument("state", nargs="?", choices=["on", "off", "state"], default="state")
     sp.set_defaults(func=cmd_dns)
+
+    sp = sub.add_parser("stats", help="流量与延迟历史")
+    sp.add_argument("-n", "--limit", type=int, default=20, help="显示最近 N 条采样")
+    sp.add_argument("--sample", nargs="?", type=int, const=1, default=0,
+                    help="采一次样并写入历史（可重复 N 次）")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.add_argument("--reset", action="store_true", help="清空采样历史")
+    sp.set_defaults(func=cmd_stats)
 
     sp = sub.add_parser("allow", help="让域名走代理（写入 proxy_domains）")
     sp.add_argument("domain", nargs="+")

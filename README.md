@@ -53,6 +53,11 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl tune [node]` | 实测 hysteria2 的 up/down_mbps 最优值并写回 nodes.json |
 | `proxyctl doctor` | 体检：内核/DNS 加密/配置/规则集/端口/系统代理 + TUN 接管、系统 DNS、config.json 权限、clash api 鉴权、日志真实报错（有真实问题才算失败） |
 | `proxyctl log [--errors]` | 看日志；`--errors` 把本次运行的报错按类别聚合，并区分「网络切换噪音」 |
+| `proxyctl stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
+| `proxyctl explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
+| `proxyctl allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥，`--restart` 立即生效） |
+| `proxyctl route [list\|rm\|clear]` | 查看 / 清理显式分流名单 |
+| `proxyctl agent install` | 开机自启（与 `launchd/` 模板同一套机制；TUN 模式需 root，不会静默降级） |
 | `proxyctl rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出） |
 | `proxyctl dns state / on / off` | 系统 DNS 指向 TUN / 还原（TUN 排障用） |
 | `proxyctl repair` | TUN 没跑但 DNS 仍指向 TUN 时自救（登录时自动跑） |

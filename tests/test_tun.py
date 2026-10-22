@@ -629,6 +629,29 @@ check(pc._norm_domain(".foo.bar.") == "foo.bar", "去掉前导与结尾的点")
 check(pc._norm_domain("user@host.tld") == "host.tld", "去掉 user@ 前缀")
 
 
+print("\n[F23] stats 采样：历史裁剪、字节格式化、内核没跑时也留痕")
+calls = isolate()
+pc.STATS_PATH = pc.RUNTIME / "stats.json"
+check(pc._fmt_bytes(0) == "0 B", "0 字节")
+check(pc._fmt_bytes(1024) == "1.0 KB", "1024 → 1.0 KB")
+check(pc._fmt_bytes(1536) == "1.5 KB", "1536 → 1.5 KB")
+check(pc._fmt_bytes(1024 ** 3) == "1.0 GB", "1 GiB → 1.0 GB")
+# 裁剪：超过 STATS_KEEP 只保留最后 N 条
+data = {"samples": [{"at": f"t{i}", "down": i} for i in range(pc.STATS_KEEP + 50)]}
+pc.stats_save(data)
+kept = pc.stats_load()["samples"]
+check(len(kept) == pc.STATS_KEEP, "采样历史裁剪到 STATS_KEEP 条")
+check(kept[-1]["down"] == pc.STATS_KEEP + 49, "裁剪保留的是最新的")
+check(stat.S_IMODE(pc.STATS_PATH.stat().st_mode) == 0o600, "stats.json 0600")
+# 内核没跑：采样不炸，且记下 down=None 表示这段时间是停的
+pc.running_pid = lambda: None
+pc.api_secret = lambda create=True: ""
+sample = pc.stats_sample()
+check(sample.get("down") is None, "内核没跑时采样记为 None（能看出停机区间）")
+check("at" in sample, "采样带时间戳")
+
+
+
 
 
 
