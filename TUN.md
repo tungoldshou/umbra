@@ -1,0 +1,112 @@
+# TUN 全局接管 + DNS 防泄漏（2026-10-22 起）
+
+## 现在是什么状态
+
+所有流量（不只浏览器）走 **TUN 接口 utun9**，DNS 全部指向 TUN 内的 `172.19.0.2`，
+由 sing-box 的 `hijack-dns` 接管后经代理用 Cloudflare DoH 解析 ⇒ 运营商和路由器都看不到查询。
+
+- TUN 内核必须以 **root** 运行（建虚拟网卡要权限），所以 `up`/`down` 要 `sudo`。
+- TUN 模式下**系统代理是关闭的**（两套一起开会绕开 TUN 的 DNS 劫持）。
+- 封掉全部 IPv6 出站（本机原生 IPv6 本来就不通，不封只会让 CN 站的 AAAA 卡 5 秒）。
+
+## 日常命令
+
+```sh
+sudo proxyctl up --tun     # 开：全局接管 + DNS 指向 TUN
+sudo proxyctl down         # 关：还原 DNS → 停内核 → 清 TUN 标记
+proxyctl status            # 看状态（普通用户即可）
+proxyctl dns state         # 每张网卡的 DNS 现状
+sudo proxyctl dns off      # 只救 DNS（TUN 异常时的急救）
+proxyctl repair            # 自动判断：TUN 没跑却把 DNS 指过去就还原（登录时自动跑）
+```
+
+`proxyctl switch` / `proxyctl sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题），
+配置写入后需要 `sudo proxyctl up --tun` 才生效。
+
+## 重启之后
+
+`networksetup` 改的 DNS 是持久化的，root 内核不是开机自启的。所以重启后：
+
+1. 登录时 `com.zc.proxyctl.repair`（`RunAtLoad`）自动检查：TUN 没跑就把 DNS 还原成系统默认
+   → 机器至少能正常上网；
+2. 看门狗 2 小时内也会做同样的事，并弹窗提示手动执行 `sudo proxyctl up --tun`；
+3. 想恢复代理：`sudo proxyctl up --tun`。
+
+**不会**出现"重启后整机无法解析域名"的黑屏状态——这正是 `repair` 存在的理由。
+
+## 为什么 DNS 用 172.19.0.2 而不是 172.19.0.1
+
+`172.19.0.1/30` 是 utun9 自己的地址，内核把它当本地投递，包永远到不了 sing-box；
+`172.19.0.2` 才走 on-link 路由进 TUN 被 `hijack-dns` 接管。
+
+## DNS 层屏蔽 AAAA（2026-10-22 18:20 加）
+
+```py
+{"action": "predefined", "rcode": "NOERROR", "query_type": [28]}   # 28 = AAAA
+```
+
+TUN 模式下节点（VPS）**没有 IPv6 出口**。浏览器拿到 AAAA 记录后会优先连 IPv6，
+握手被 VPS 的 `dial tcp6 ... network is unreachable` 打回，页面直接白屏 / ERR_CONNECTION_RESET。
+在 DNS 层直接回答「本站无 AAAA」，应用从一开始就只走 IPv4，干净且无 5s 重试。
+
+用 `NOERROR` 空应答而不是 `NXDOMAIN`——后者会让部分应用把整个域名判成不存在。
+
+只影响 TUN + `block_ipv6` 的组合；非 TUN 模式照常返回 AAAA。
+
+## DNS 分流：国内走国内 DNS，被墙走远程 DNS（2026-10-22 19:42 加）
+
+以前 DNS 只有两条路：节点域名用 bootstrap、其余全部 `final: remote`（Cloudflare DoH 经代理）。
+结果是**所有域名都用海外 DNS 解析**，包括纯国内站。
+
+两个真实故障都出在这里：
+
+1. **Google 系域名拿到污染 IP**。`geosite-cn` 误收了 104 条 Google 域名（`fonts.googleapis.com`、
+   `gstatic.com`、`dl.google.com`、`update.googleapis.com`…），路由层把它们判成国内直连；
+   而 DNS 层国内站又该用国内 DNS——两边一凑，Google 域名被国内 DNS 解析成污染 IP
+   （实测 `www.google.com → 157.240.7.20`，那是 Facebook 的网段），直连过去必然超时。
+2. **国内站拿到海外 CDN 节点**。Cloudflare 给的 IP 离本机很远，直连过去反而慢：
+   实测千川 7.6s、compass 6.8s。改用国内 DNS 后拿到本省电信节点，降到 0.2–0.4s。
+
+现在的 DNS 规则顺序（`render_dns()`）：
+
+```py
+{"server": "remote", "domain": [...], "domain_suffix": [...]}   # proxy_domains 强制远程
+{"server": "remote", "rule_set": ["geosite-gfw"]}               # 被墙域名 → 远程 DNS
+{"server": "direct", "domain": [...], "domain_suffix": [...]}   # direct_domains 强制国内
+{"server": "direct", "rule_set": ["geosite-cn"]}                # 国内域名 → 国内 DNS
+```
+
+`geosite-gfw` 必须排在 `geosite-cn` 之前：Google 系那 104 条域名同时被两个规则集收录，
+gfw 先判才能拿远程 DNS。路由层同理，`geosite-gfw → proxy` 也要排在 `geoip-cn`/`geosite-cn` 之前。
+
+两个规则集有 30 条后缀重叠（`ldplayer.net`、`hiwifi.com`、`vpser.net`、`wujie.net` 等冷门域名），
+gfw 优先后这批域名改走代理。实测都能连上（部分站点本身已停止服务，与规则无关）。
+
+关键 CN 站不受影响：`www.baidu.com` / `www.qq.com` / `www.taobao.com` / `www.163.com` /
+`www.jd.com` / `www.bilibili.com` 的 gfw 命中均为 False。
+
+## 为什么规则顺序不能乱
+
+```py
+{"ip_version": 6, "action": "reject"}     # 必须在 geoip-cn / geosite-cn 之前
+```
+
+放后面的话，CN 站的 AAAA 会先命中 `geoip-cn → direct`，再挂在 IPv6 拨号超时上（实测 5s 卡顿，
+日志刷 `dial tcp [2404:...]: i/o timeout`）。移到前面后 CN 站 0.1–0.3s，v6 直连 5ms 内被拒。
+
+## 回归测试
+
+```sh
+python3 tests/test_tun.py
+```
+
+覆盖：DNS 备份权限、备份防投毒、还原失败保留备份、`dns on` 校验返回值、
+启动失败不落盘、utun9 未建立时回滚、down 顺序、非 root 不动状态、
+TUN 下禁止开系统代理、pid 复用误判、规则顺序、DNS 分流（gfw 远程 DNS 在 cn 之前、
+proxy_domains 走远程）、路由优先级（gfw proxy 在 geoip-cn/geosite-cn 之前）、`repair` 两条分支。
+
+## 已知边界
+
+- 多播规则（`224.0.0.0/4`、`ff00::/8`）实际不命中——sing-box 不装多播路由，AirDrop/mDNS 走 en0 本来就正常。
+- 新插网卡 / 新 Wi-Fi 的 DNS 会回落到 DHCP，看门狗会在 2 小时内复查并重新强制。
+- 卸载要按顺序：`sudo proxyctl down`（还原 DNS）→ 再删 launchd 项。先删守护进程会让 DNS 停在死 TUN 上。

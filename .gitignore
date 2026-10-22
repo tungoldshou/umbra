@@ -1,0 +1,23 @@
+# 运行时状态：日志、pid、缓存、生成的 config、DNS/系统代理备份
+runtime/
+
+# 私有数据：节点凭据（0600）与订阅，绝不入库
+nodes.json
+nodes.json.bak*
+subs.json
+free-nodes/
+
+# 内核二进制，体积大；用 proxyctl setup 从 v2rayN 目录复制
+bin/
+
+# 规则集，用 proxyctl rules update 生成
+assets/srss/
+
+# 本机备份文件（*.bak、*.bak.<tag>）
+backups/
+*.bak*
+
+# Python / 系统杂项
+__pycache__/
+*.py[cod]
+.DS_Store

@@ -1,0 +1,1719 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""proxyctl — 自建轻量代理客户端（sing-box 前端，零依赖）
+
+设计原则
+  1. 配置即代码：节点与客户端设置全部放在 nodes.json（0600），没有数据库、没有 GUI 状态。
+  2. 内核直管：自己拉 sing-box，进程/端口/系统代理/日志全由本工具负责。
+  3. 引导 DNS 必须加密（DoH/DoT），禁止明文公共 DNS —— 这是本机踩过的坑。
+  4. 热切换：所有节点挂在 sing-box selector 上，switch 不需要重启内核。
+  5. 自动调参：hysteria2 的 up/down_mbps 决定服务端 Brutal 发送速率，声明过高会把吞吐打崩，
+     `proxyctl tune` 实测后用最优值写回 nodes.json。
+
+常用命令
+  proxyctl setup                 初始化（复制内核/规则集，生成配置）
+  proxyctl import               从 v2rayN 导入节点（只读 guiNDB.db）
+  proxyctl list / status         查看节点 / 运行状态
+  proxyctl up [--node us]        启动（默认开系统代理）
+  proxyctl down / restart
+  sudo proxyctl up --tun         TUN 全局接管（需要 root）：自动关系统代理、系统 DNS 指到 TUN 内，杜绝泄漏
+  sudo proxyctl down             TUN 内核以 root 运行，停止需要 sudo（会自动还原 DNS 与系统代理）
+  proxyctl switch us             热切换节点
+  proxyctl test [node...]        延迟测试（clash api）
+  proxyctl speed [--parallel 4]  单连接/多并发下载测速
+  proxyctl tune [node]           自动寻找最佳 hysteria2 带宽声明并写回
+  proxyctl doctor                体检（引导 DNS、端口、规则集、系统代理、日志报错）
+  proxyctl rules update          更新 geosite/geoip 规则集
+  proxyctl log [-f]
+  proxyctl agent install|uninstall|status   开机自启（launchd）
+  proxyctl sub add <url> --name X     订阅管理（拉取→去重→实测→按延迟排序）
+  proxyctl sub update --all            更新全部订阅（--no-restart 只写配置）
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.1.0"
+ROOT = Path(__file__).resolve().parent
+RUNTIME = ROOT / "runtime"
+ASSETS = ROOT / "assets"
+CFG_PATH = ROOT / "nodes.json"
+PID_PATH = RUNTIME / "sing-box.pid"
+LOG_PATH = RUNTIME / "sing-box.log"
+OVERRIDE_PATH = RUNTIME / "overrides.json"
+SYSPROXY_STATE = RUNTIME / "sysproxy_backup.json"
+AGENT_LABEL = "com.local.proxyctl"
+AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
+V2RAYN_HOME = Path.home() / "Library" / "Application Support" / "v2rayN"
+
+C_OK, C_WARN, C_ERR, C_DIM, C_R = "\033[32m", "\033[33m", "\033[31m", "\033[2m", "\033[0m"
+if not sys.stdout.isatty():
+    C_OK = C_WARN = C_ERR = C_DIM = C_R = ""
+
+
+def out(msg=""):
+    print(msg, flush=True)
+
+
+def ok(msg):
+    out(f"{C_OK}✔{C_R} {msg}")
+
+
+def warn(msg):
+    out(f"{C_WARN}!{C_R} {msg}")
+
+
+def err(msg):
+    out(f"{C_ERR}✘{C_R} {msg}")
+
+
+def info(msg):
+    out(f"{C_DIM}·{C_R} {msg}")
+
+
+def die(msg, code=1):
+    err(msg)
+    sys.exit(code)
+
+
+def sh(cmd, timeout=30, check=False):
+    """跑一条命令，返回 (rc, stdout+stderr)。"""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return 127, f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"timeout: {' '.join(cmd)}"
+    o = (p.stdout or "") + (p.stderr or "")
+    if check and p.returncode != 0:
+        die(f"命令失败({p.returncode}): {' '.join(cmd)}\n{o.strip()}")
+    return p.returncode, o.strip()
+
+
+# --------------------------------------------------------------------------- 配置
+
+DEFAULT_CFG = {
+    "core": {"path": "bin/sing-box", "source": str(V2RAYN_HOME / "bin/sing_box/sing-box")},
+    "client": {
+        "mixed_port": 10808,
+        "api_port": 10813,
+        "listen": "127.0.0.1",
+        "system_proxy": True,
+        "bypass": ["localhost", "127.0.0.1", "::1", "*.local", "10.0.0.0/8",
+                   "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"],
+        "bootstrap_dns": "https://doh.pub/dns-query",
+        "direct_dns": "https://dns.alidns.com/dns-query",
+        "remote_dns": "https://cloudflare-dns.com/dns-query",
+        "log_level": "warn",
+        "cn_direct": True,
+        "block_quic": True,
+        "direct_domains": ["opencode.ai", "z.ai", "zcode-ai.com", "bigmodel.cn", "chatglm.site"],
+        "proxy_domains": ["googleapis.cn", "gstatic.com"],
+        "tun": {"enabled": False, "dns_addr": "172.19.0.2", "block_ipv6": True},
+    },
+    "nodes": [],
+    "active": "",
+}
+
+
+def load_cfg(create=False):
+    if not CFG_PATH.exists():
+        if not create:
+            die(f"配置文件不存在：{CFG_PATH}\n先跑：proxyctl setup")
+        save_cfg(DEFAULT_CFG)
+    cfg = json.loads(CFG_PATH.read_text())
+    base = json.loads(json.dumps(DEFAULT_CFG))  # deep copy
+    base.update({k: v for k, v in cfg.items() if k not in ("client", "core")})
+    for sec in ("client", "core"):
+        merged = dict(base.get(sec, {}))
+        merged.update(cfg.get(sec, {}))
+        base[sec] = merged
+    return base
+
+
+def save_cfg(cfg):
+    CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
+    os.chmod(CFG_PATH, 0o600)
+
+
+def overrides():
+    if OVERRIDE_PATH.exists():
+        try:
+            return json.loads(OVERRIDE_PATH.read_text())
+        except Exception:
+            return {}
+    return {}
+
+
+def eff_port(cfg=None):
+    cfg = cfg or load_cfg()
+    return int(overrides().get("mixed_port", cfg["client"]["mixed_port"]))
+
+
+def eff_api_port(cfg=None):
+    cfg = cfg or load_cfg()
+    return int(overrides().get("api_port", cfg["client"]["api_port"]))
+
+
+def node_by_name(cfg, name):
+    for n in cfg["nodes"]:
+        if n["name"] == name:
+            return n
+    return None
+
+
+def active_node(cfg):
+    name = overrides().get("active") or cfg.get("active")
+    n = node_by_name(cfg, name) if name else None
+    return n or (cfg["nodes"][0] if cfg["nodes"] else None)
+
+
+def is_ip(s):
+    try:
+        ipaddress.ip_address(str(s))
+        return True
+    except ValueError:
+        return False
+
+
+def is_ipv6(s):
+    try:
+        return ipaddress.ip_address(str(s)).version == 6
+    except ValueError:
+        return False
+
+
+def validate_node(n):
+    problems = []
+    if not n.get("name"):
+        problems.append("缺少 name")
+    if not n.get("server"):
+        problems.append("缺少 server")
+    if not n.get("port"):
+        problems.append("缺少 port")
+    t = n.get("type")
+    if t == "hysteria2" and not n.get("password"):
+        problems.append("hysteria2 缺少 password")
+    if t == "vless" and not n.get("uuid"):
+        problems.append("vless 缺少 uuid")
+    if t == "trojan" and not n.get("password"):
+        problems.append("trojan 缺少 password")
+    if t in ("shadowsocks", "ss") and not n.get("password"):
+        problems.append("shadowsocks 缺少 password")
+    if t == "vmess" and not n.get("uuid"):
+        problems.append("vmess 缺少 uuid")
+    return problems
+
+
+# --------------------------------------------------------------------------- 渲染 sing-box 配置
+
+def render_outbound(n):
+    t = n.get("type")
+    tag = n["name"]
+    common = {"type": t, "tag": tag, "server": n["server"], "server_port": int(n["port"])}
+    if t == "hysteria2":
+        o = dict(common)
+        o["password"] = n["password"]
+        o["tls"] = {"enabled": True, "server_name": n.get("sni") or "", "insecure": bool(n.get("insecure"))}
+        if n.get("up_mbps"):
+            o["up_mbps"] = int(n["up_mbps"])
+        if n.get("down_mbps"):
+            o["down_mbps"] = int(n["down_mbps"])
+        if n.get("obfs"):
+            o["obfs"] = {"type": n["obfs"], "password": n.get("obfs_password") or ""}
+        if n.get("hop_interval"):
+            o["hop_interval"] = f"{n['hop_interval']}s"
+        if n.get("server_ports"):
+            o["server_ports"] = n["server_ports"]
+        if n.get("realm"):
+            o["realm"] = {"enabled": True, "server_url": n["realm"]}
+        return o
+    if t == "vless":
+        o = dict(common)
+        o["uuid"] = n["uuid"]
+        if n.get("flow"):
+            o["flow"] = n["flow"]
+        tls = {"enabled": True, "server_name": n.get("sni") or n["server"],
+               "insecure": bool(n.get("insecure"))}
+        if n.get("fingerprint"):
+            tls["utls"] = {"enabled": True, "fingerprint": n["fingerprint"]}
+        if n.get("public_key"):  # REALITY
+            tls["reality"] = {"enabled": True, "public_key": n["public_key"],
+                              "short_id": n.get("short_id") or ""}
+        o["tls"] = tls
+        if n.get("transport") == "ws":
+            o["transport"] = {"type": "ws", "path": n.get("path") or "/",
+                              "headers": {"Host": n["sni"]} if n.get("sni") else {}}
+        elif n.get("transport") == "grpc":
+            o["transport"] = {"type": "grpc", "service_name": n.get("path") or ""}
+        return o
+    if t == "trojan":
+        o = dict(common)
+        o["password"] = n["password"]
+        o["tls"] = {"enabled": True, "server_name": n.get("sni") or n["server"],
+                    "insecure": bool(n.get("insecure"))}
+        if n.get("transport") == "ws":
+            o["transport"] = {"type": "ws", "path": n.get("path") or "/",
+                              "headers": {"Host": n["sni"]} if n.get("sni") else {}}
+        return o
+    if t == "shadowsocks":
+        o = dict(common)
+        o["method"] = n.get("method", "2022-blake3-aes-128-gcm")
+        o["password"] = n["password"]
+        return o
+    if t == "vmess":
+        o = dict(common)
+        o["uuid"] = n["uuid"]
+        o["security"] = n.get("security", "auto")
+        o["alter_id"] = int(n.get("alter_id", 0))
+        if n.get("tls"):
+            o["tls"] = {"enabled": True, "server_name": n.get("sni") or n["server"],
+                        "insecure": bool(n.get("insecure"))}
+        if n.get("transport") == "ws":
+            o["transport"] = {"type": "ws", "path": n.get("path") or "/",
+                              "headers": {"Host": n["sni"]} if n.get("sni") else {}}
+        return o
+    if t == "tuic":
+        o = dict(common)
+        o["uuid"] = n["uuid"]
+        o["password"] = n.get("password") or n["uuid"]
+        if n.get("congestion_control"):
+            o["congestion_control"] = n["congestion_control"]
+        o["tls"] = {"enabled": True, "server_name": n.get("sni") or n["server"],
+                    "insecure": bool(n.get("insecure"))}
+        return o
+    if t in ("socks", "http"):
+        o = dict(common)
+        if n.get("username"):
+            o["username"] = n["username"]
+            o["password"] = n.get("password") or ""
+        return o
+    die(f"节点 {tag}: 不支持的类型 {t}")
+
+
+def hosts_entries(cfg):
+    """DoH 提供方域名 → IP，用于引导解析（sing-box 的 hosts 型 DNS server）。"""
+    m = {
+        "doh.pub": ["1.12.12.12", "120.53.53.53"],
+        "dot.pub": ["1.12.12.12", "120.53.53.53"],
+        "dns.alidns.com": ["223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1"],
+        "cloudflare-dns.com": ["104.16.248.249", "104.16.249.249"],
+        "one.one.one.one": ["1.1.1.1", "1.0.0.1"],
+        "dns.google": ["8.8.8.8", "8.8.4.4"],
+        "dns.quad9.net": ["9.9.9.9", "149.112.112.112"],
+    }
+    for url in (cfg["client"]["bootstrap_dns"], cfg["client"]["direct_dns"], cfg["client"]["remote_dns"]):
+        h = urllib.parse.urlparse(url).hostname
+        if h and is_ip(h):
+            m.setdefault(h, [h])
+    tun = cfg["client"].get("tun") or {}
+    if tun.get("enabled") and tun.get("block_ipv6", True):
+        # 节点没有 v6 出口：DoH 引导地址只留 v4，免得先去拨 AAAA 再超时
+        m = {k: [ip for ip in v if not is_ipv6(ip)] or v for k, v in m.items()}
+    return m
+
+
+def dns_server_from_url(url, tag, domain_resolver="hosts", detour=None):
+    u = urllib.parse.urlparse(url)
+    if u.scheme in ("https", "h3", "quic"):
+        s = {"type": "https", "tag": tag, "server": u.hostname, "domain_resolver": domain_resolver}
+        if u.path:
+            s["path"] = u.path
+        if u.scheme == "h3":
+            s["type"] = "h3"
+        if detour:
+            s["detour"] = detour
+        return s
+    if u.scheme == "tls":
+        s = {"type": "tls", "tag": tag, "server": u.hostname, "domain_resolver": domain_resolver}
+        if u.port:
+            s["server_port"] = u.port
+        if detour:
+            s["detour"] = detour
+        return s
+    if u.scheme in ("udp", "tcp") or is_ip(url):
+        s = {"type": u.scheme if u.scheme in ("udp", "tcp") else "udp",
+             "tag": tag, "server": (u.hostname or url)}
+        if u.port:
+            s["server_port"] = u.port
+        if detour:
+            s["detour"] = detour
+        return s
+    die(f"无法识别的 DNS 地址：{url}")
+
+
+def render_dns(cfg, nodes):
+    c = cfg["client"]
+    servers = [
+        dns_server_from_url(c["bootstrap_dns"], "bootstrap"),
+        dns_server_from_url(c["remote_dns"], "remote", detour="proxy"),
+        dns_server_from_url(c["direct_dns"], "direct"),
+        {"type": "hosts", "tag": "hosts", "predefined": hosts_entries(cfg)},
+    ]
+    rs = {d["tag"] for d in rule_set_defs(cfg)}
+    rules = []
+    tun = c.get("tun", {})
+    if tun.get("enabled") and tun.get("block_ipv6", True):
+        # TUN 模式下本机没有可用的 IPv6 出口（native v6 不可用 + TUN 内 v6 一律拒绝），
+        # 但浏览器拿到 AAAA 记录后会优先连 IPv6，握手被拒后表现为「网页打不开」。
+        # 直接在 DNS 层回答「无 AAAA」，让所有应用从一开始就只走 IPv4。
+        rules.append({"action": "predefined", "rcode": "NOERROR",
+                      "query_type": [28]})
+    node_domains = sorted({n["server"] for n in nodes if not is_ip(n["server"])})
+    if node_domains:
+        rules.append({"server": "bootstrap", "domain": node_domains})
+    rules.append({"server": "hosts", "ip_accept_any": True})
+    rules.append({"action": "predefined", "rcode": "NOTIMP", "query_type": [64, 65]})
+    for d in c.get("proxy_domains") or []:
+        # 强制走代理的域名必须用远程 DNS 解析。国内 DNS 对 Google 系返回的是污染 IP
+        # （实测 www.google.com → 157.240.7.20，那是 Facebook 的网段），
+        # 解析一旦被污染，后面路由规则再想走代理也只能往污染 IP 上连。
+        rules.append({"server": "remote", "domain": [d], "domain_suffix": [f".{d}"]})
+    if "geosite-gfw" in rs:
+        # 被墙域名一律走远程 DNS，且必须排在 geosite-cn 之前：
+        # Google 系域名被 geosite-cn 误收（104 条），落到国内 DNS 会拿到污染 IP。
+        rules.append({"server": "remote", "rule_set": ["geosite-gfw"]})
+    for d in c.get("direct_domains") or []:
+        rules.append({"server": "direct", "domain": [d], "domain_suffix": [f".{d}"]})
+    if "geosite-cn" in rs:
+        # 国内域名用国内 DNS 解析：走 Cloudflare 会拿到海外 CDN 节点，直连过去反而慢
+        # （实测千川 7.6s、compass 6.8s；国内 DNS 给的是本省电信节点）
+        rules.append({"server": "direct", "rule_set": ["geosite-cn"]})
+    return {"servers": servers, "rules": rules, "final": "remote", "independent_cache": True}
+
+
+def rule_set_defs(cfg):
+    have = ASSETS / "srss"
+    want = []
+    if cfg["client"].get("cn_direct"):
+        # geosite-gfw 要排在 geosite-cn 之前参与匹配。两个列表有 30 条重叠后缀，
+        # 重叠的都是冷门域名（ldplayer.net、hiwifi.com、vpser.net 等）；
+        # 反过来 Google 系 104 条被 geosite-cn 误收才是真问题，必须让 gfw 先判。
+        want = ["geosite-private", "geosite-gfw", "geosite-cn", "geoip-cn"]
+    elif True:
+        want = ["geosite-private"]
+    defs = []
+    for tag in want:
+        p = have / f"{tag}.srs"
+        if p.exists():
+            defs.append({"tag": tag, "type": "local", "format": "binary", "path": str(p)})
+    return defs
+
+
+def enabled_nodes(cfg):
+    return [n for n in cfg["nodes"] if not n.get("disabled")]
+
+
+def render_config(cfg):
+    c = cfg["client"]
+    nodes = enabled_nodes(cfg)
+    if not cfg["nodes"]:
+        die("nodes.json 里没有节点，先跑 proxyctl import 或手工添加")
+    if not nodes:
+        die("所有节点都被停用了（proxyctl enable <name>）")
+    for n in nodes:
+        p = validate_node(n)
+        if p:
+            die(f"节点 {n.get('name')} 配置不完整：{'、'.join(p)}")
+    tags = [n["name"] for n in nodes]
+    active = active_node(cfg)
+    if active["name"] not in tags:
+        active = nodes[0]
+    outbounds = [{"type": "selector", "tag": "proxy", "outbounds": tags,
+                  "default": active["name"], "interrupt_exist_connections": False}]
+    outbounds += [render_outbound(n) for n in nodes]
+    outbounds.append({"type": "direct", "tag": "direct"})
+
+    inbounds = [{"type": "mixed", "tag": "mixed", "listen": c["listen"],
+                 "listen_port": eff_port(cfg)}]
+    tun_on = bool(c.get("tun", {}).get("enabled"))
+    if tun_on:
+        # v6 地址必须一起给：只配 v4 时 sing-box 不会加 v6 默认路由，本机有公网 v6 就会裸奔
+        inbounds.append({"type": "tun", "tag": "tun", "interface_name": "utun9",
+                         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                         "auto_route": True, "strict_route": True,
+                         "stack": "mixed", "mtu": 9000})
+
+    rules = [
+        {"action": "sniff"},
+        {"protocol": ["dns"], "action": "hijack-dns"},
+        {"outbound": "direct", "clash_mode": "Direct"},
+        {"outbound": "proxy", "clash_mode": "Global"},
+    ]
+    if c.get("proxy_domains"):
+        rules.append({"outbound": "proxy", "domain": list(c["proxy_domains"]),
+                      "domain_suffix": [f".{d}" for d in c["proxy_domains"]]})
+    if c.get("direct_domains"):
+        rules.append({"outbound": "direct", "domain": list(c["direct_domains"]),
+                      "domain_suffix": [f".{d}" for d in c["direct_domains"]]})
+    if c.get("block_quic"):
+        rules.append({"network": ["udp"], "port": [443], "action": "reject"})
+    rules.append({"outbound": "direct", "ip_is_private": True})
+    rs = [d["tag"] for d in rule_set_defs(cfg)]
+    if "geosite-private" in rs:
+        rules.append({"outbound": "direct", "rule_set": ["geosite-private"]})
+    if tun_on:
+        # 多播：实际进不了 utun9（sing-box 不安装 224/4、ff00::/8 路由，多播仍走 en0），
+        # 所以 AirDrop/投屏本来就正常。这条留着只是兜底：万一某版本装了多播路由，
+        # 也不会把 mDNS 塞进代理。命中与否都不影响现状。
+        rules.append({"ip_cidr": ["224.0.0.0/4", "ff00::/8"], "outbound": "direct"})
+    if tun_on and c.get("tun", {}).get("block_ipv6", True):
+        # 必须先于 geoip-cn/geosite-cn：否则 CN 站的 AAAA 先命中 direct，再挂在 v6 超时上（实测 5s）
+        rules.append({"ip_version": 6, "action": "reject"})
+    rules.append({"outbound": "direct", "ip_cidr": [
+        "223.5.5.5", "223.6.6.6", "119.29.29.29", "1.12.12.12", "120.53.53.53",
+        "180.76.76.76", "114.114.114.114", "114.114.115.115", "223.5.5.5/32"]})
+    rules.append({"outbound": "direct", "domain_suffix": [
+        ".alidns.com", ".doh.pub", ".dot.pub", ".360.cn", ".onedns.net"]})
+    if "geosite-gfw" in rs:
+        # 被墙域名走代理，必须排在 geoip-cn/geosite-cn 之前：这批域名被 geosite-cn 误收，
+        # 直连过去就是超时（实测 fonts.googleapis.com 5.28s、gstatic-cn.com 5.01s）。
+        rules.append({"outbound": "proxy", "rule_set": ["geosite-gfw"]})
+    if "geoip-cn" in rs:
+        rules.append({"outbound": "direct", "rule_set": ["geoip-cn"]})
+    if "geosite-cn" in rs:
+        rules.append({"outbound": "direct", "rule_set": ["geosite-cn"]})
+
+    route = {
+        "default_domain_resolver": {"server": "direct"},
+        "final": "proxy",
+        "rule_set": rule_set_defs(cfg),
+        "rules": rules,
+    }
+    if tun_on:
+        # 把出站套接字绑到物理网卡，否则内核自己的代理连接会被路由回 TUN（环路）
+        route["auto_detect_interface"] = True
+
+    conf = {
+        "log": {"level": c.get("log_level", "warn"), "timestamp": True},
+        "dns": render_dns(cfg, nodes),
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": route,
+        "experimental": {
+            "cache_file": {"enabled": True, "path": str(RUNTIME / "cache.db")},
+            "clash_api": {"external_controller": f"{c['listen']}:{eff_api_port(cfg)}"},
+        },
+    }
+    return conf
+
+
+def core_path(cfg=None):
+    cfg = cfg or load_cfg()
+    p = Path(cfg["core"]["path"])
+    if not p.is_absolute():
+        p = ROOT / p
+    return p
+
+
+def write_config(cfg, path=None):
+    path = Path(path or (RUNTIME / "config.json"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(render_config(cfg), ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+def check_config(cfg):
+    core = core_path(cfg)
+    if not core.exists():
+        return False, f"内核不存在：{core}（跑 proxyctl setup）"
+    path = write_config(cfg)
+    rc, o = sh([str(core), "check", "-c", str(path)], timeout=20)
+    return rc == 0, o
+
+
+# --------------------------------------------------------------------------- 进程管理
+
+def port_open(port, host="127.0.0.1", timeout=1.0):
+    """能不能连上（只验证「有人在听」，不看是谁）。"""
+    import socket as _s
+    try:
+        with _s.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def listener_pids(port):
+    """返回监听该端口的 pid 列表。
+
+    注意：非 root 用 lsof 看不到 root 进程的 socket，TUN 模式下内核以 root 运行，
+    这里会返回空——所以调用方不能把「空」当成「端口空闲」，要配合 running_pid()/port_open()。
+    """
+    rc, o = sh(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], timeout=10)
+    pids = [int(x) for x in o.split() if x.strip().isdigit()] if rc == 0 else []
+    if not pids:
+        rc1, o1 = sh(["sudo", "-n", "lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], timeout=10)
+        if rc1 == 0:
+            pids = [int(x) for x in o1.split() if x.strip().isdigit()]
+    return pids
+
+
+def pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True  # EPERM：进程活着但不是自己的（TUN 模式内核以 root 运行）
+    except (OSError, ValueError):
+        return False
+
+
+def running_pid():
+    if not PID_PATH.exists():
+        return None
+    try:
+        pid = int(PID_PATH.read_text().strip())
+    except ValueError:
+        return None
+    if not pid_alive(pid):
+        return None
+    # pid 复用防线：pid 文件可能是 root core 被 kill -9 后残留的，pid 被系统复用给别的进程
+    rc, o = sh(["ps", "-o", "comm=", "-p", str(pid)], timeout=5)
+    if rc == 0 and "sing-box" not in (o or ""):
+        PID_PATH.unlink(missing_ok=True)
+        return None
+    return pid
+
+
+def api_get(path, api_port=None, timeout=4):
+    url = f"http://127.0.0.1:{api_port or eff_api_port()}{path}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode() or "{}")
+
+
+def api_put(path, payload, api_port=None, timeout=6):
+    url = f"http://127.0.0.1:{api_port or eff_api_port()}{path}"
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method="PUT",
+                                headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read().decode()
+
+
+def start_core(cfg, quiet=False):
+    core = core_path(cfg)
+    if not core.exists():
+        die(f"内核不存在：{core}（跑 proxyctl setup）")
+    cfgfile = write_config(cfg)
+    rc, o = sh([str(core), "check", "-c", str(cfgfile)], timeout=20)
+    if rc != 0:
+        die(f"配置校验失败：\n{o}")
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    if LOG_PATH.exists() and LOG_PATH.stat().st_size > 5_000_000:  # 简单轮转
+        LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
+    with open(LOG_PATH, "a") as f:
+        f.write(f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+    logf = open(LOG_PATH, "ab")
+    p = subprocess.Popen([str(core), "run", "-c", str(cfgfile)], cwd=str(RUNTIME),
+                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                         start_new_session=True)
+    PID_PATH.write_text(str(p.pid))
+    tv = time.time()
+    while time.time() - tv < 12:
+        if p.poll() is not None:
+            tail = "\n".join(LOG_PATH.read_text(errors="ignore").splitlines()[-15:])
+            PID_PATH.unlink(missing_ok=True)
+            die(f"内核启动即退出（rc={p.returncode}），日志尾部：\n{tail}")
+        try:
+            api_get("/version", timeout=1)
+            return p
+        except Exception:
+            time.sleep(0.25)
+    die("内核 12 秒内没有就绪，检查 runtime/sing-box.log")
+
+
+def stop_core(quiet=False, clear_active=True):
+    pid = running_pid()
+    if not pid:
+        # 兜底：有端口监听但不是我们的 pid
+        pids = listener_pids(eff_port())
+        others = [x for x in pids]
+        if others:
+            warn(f"端口 {eff_port()} 被别的进程占用（pid {others}），不是本工具的实例，未处理")
+        if not quiet:
+            info("内核未在运行")
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except PermissionError:
+            # 先试免密 sudo（一般没有），不行就明确报告"未改动任何状态"再退出
+            rc, _ = sh(["sudo", "-n", "kill", "-TERM", str(pid)], timeout=10)
+            if rc != 0:
+                die(f"内核 pid {pid} 以 root 运行（TUN 模式），当前用户无权停止\n"
+                    f"  未改动任何状态；请用：sudo {Path(__file__).name} down")
+        for _ in range(24):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.25)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except PermissionError:
+                sh(["sudo", "-n", "kill", "-KILL", str(pid)], timeout=10)
+            time.sleep(0.3)
+        if not quiet:
+            ok(f"内核已停止（pid {pid}）")
+    PID_PATH.unlink(missing_ok=True)
+    if clear_active:
+        ov = overrides()
+        ov.pop("active", None)
+        OVERRIDE_PATH.write_text(json.dumps(ov))
+    return True
+
+
+# --------------------------------------------------------------------------- 系统代理
+
+def network_services():
+    rc, o = sh(["networksetup", "-listallnetworkservices"], timeout=15)
+    if rc != 0:
+        return []
+    lines = [l.strip() for l in o.splitlines()[1:]]
+    return [l for l in lines if l and not l.startswith("*")]
+
+
+def sysproxy_state():
+    st = {}
+    for s in network_services():
+        rc, o = sh(["networksetup", "-getwebproxy", s], timeout=10)
+        enabled = "Enabled: Yes" in o
+        server = port = ""
+        m = re.search(r"Server:\s*(\S+)", o)
+        if m:
+            server = m.group(1)
+        m = re.search(r"Port:\s*(\d+)", o)
+        if m:
+            port = m.group(1)
+        st[s] = {"enabled": enabled, "server": server, "port": port}
+    return st
+
+
+def sysproxy_on(cfg):
+    c = cfg["client"]
+    port = str(eff_port(cfg))
+    state = sysproxy_state()
+    if not SYSPROXY_STATE.exists():
+        SYSPROXY_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    for s in network_services():
+        sh(["networksetup", "-setwebproxy", s, c["listen"], port], timeout=15)
+        sh(["networksetup", "-setsecurewebproxy", s, c["listen"], port], timeout=15)
+        sh(["networksetup", "-setsocksfirewallproxy", s, c["listen"], port], timeout=15)
+        if c.get("bypass"):
+            sh(["networksetup", "-setproxybypassdomains", s] + list(c["bypass"]), timeout=15)
+    ok(f"系统代理已指向 {c['listen']}:{port}")
+
+
+def sysproxy_off(quiet=False):
+    for s in network_services():
+        sh(["networksetup", "-setwebproxystate", s, "off"], timeout=15)
+        sh(["networksetup", "-setsecurewebproxystate", s, "off"], timeout=15)
+        sh(["networksetup", "-setsocksfirewallproxystate", s, "off"], timeout=15)
+    if not quiet:
+        ok("系统代理已关闭")
+
+
+# --------------------------------------------------------------------------- TUN / DNS 防泄漏
+
+DNS_STATE = RUNTIME / "dns_backup.json"
+
+
+def tun_dns_addr(cfg):
+    """TUN 内 DNS 地址：必须落在 TUN 子网里、且不能是 TUN 接口自己的地址。
+
+    172.19.0.1/30 是 utun9 自己的地址，发给它的包被本机内核本地投递，sing-box 根本看不到；
+    172.19.0.2 才走 on-link 路由写进 TUN，被 hijack-dns 接管。
+    """
+    return cfg["client"].get("tun", {}).get("dns_addr") or "172.19.0.2"
+
+
+def dns_override_on(cfg):
+    """系统 DNS 指向 TUN：否则查询会走路由器/运营商（v4 路由器 + v6 RDNSS 双份泄漏）。"""
+    addr = tun_dns_addr(cfg)
+    if not DNS_STATE.exists():
+        state = {}
+        for s in network_services():
+            rc, o = sh(["networksetup", "-getdnsservers", s], timeout=10)
+            vals = [l.strip() for l in o.splitlines()
+                    if l.strip() and "aren't any DNS Servers" not in l]
+            # 防投毒：DNS 已经等于 TUN 地址说明它本就是虚的（备份丢了/上次没还原干净），
+            # 记成"原始值"会让以后的 down 把整机永久写死到死 TUN 上。
+            state[s] = [] if addr in vals else vals
+        DNS_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
+    # 0644 必须无条件：root 起的 TUN 之后，普通用户要能读备份才能跑 dns off 救整机 DNS。
+    # （放进上面的 if 分支里是 bug：文件已存在且是 root:0600 时 chmod 永远轮不到）
+    try:
+        os.chmod(DNS_STATE, 0o644)
+    except PermissionError:
+        pass  # 不是自己的文件（root 建的），不改也行，读权限够用
+    failed = []
+    for s in network_services():
+        rc, _ = sh(["networksetup", "-setdnsservers", s, addr], timeout=15)
+        if rc != 0:
+            failed.append(s)
+    if failed:
+        die(f"DNS 设置失败：{', '.join(failed)}\n"
+            f"  备份已保留在 {DNS_STATE}，修好后重试：sudo {Path(__file__).name} dns on")
+    ok(f"系统 DNS → TUN {addr}（查询由内核经代理 DoH 发出，不再泄漏给运营商）")
+
+
+def dns_override_off(quiet=False):
+    """还原系统 DNS。down 时必须调用，否则 TUN 一停整机解析全废。"""
+    if not DNS_STATE.exists():
+        # 没有备份 = 不是我们改的（或已被还原过）。绝不要用 "Empty" 去清别人的自定义 DNS
+        if not quiet:
+            info("系统 DNS 未被本工具改过，无需还原")
+        return
+    try:
+        os.chmod(DNS_STATE, 0o644)   # 历史上可能是 root:0600，先放开读权限
+    except (PermissionError, OSError):
+        pass
+    try:
+        state = json.loads(DNS_STATE.read_text())
+    except PermissionError:
+        die(f"读不到 DNS 备份 {DNS_STATE}（属主 root 且无法 chmod）\n"
+            f"  请用：sudo {Path(__file__).name} dns off")
+    except Exception:
+        state = {}
+    failed = []
+    for s in network_services():
+        servers = [x for x in (state.get(s) or []) if x]
+        rc, _ = sh(["networksetup", "-setdnsservers", s] + (servers or ["Empty"]), timeout=15)
+        if rc != 0:
+            failed.append(s)
+    if failed:
+        # 不能删备份：删了就永久丢失用户原有的自定义 DNS（网卡改名/禁用时 -setdnsservers 返回 4）
+        warn(f"DNS 未完全还原：{', '.join(failed)}（备份保留在 {DNS_STATE}）")
+        if not quiet:
+            info(f"稍后可重试：{Path(__file__).name} dns off")
+        return
+    try:
+        DNS_STATE.unlink(missing_ok=True)
+    except PermissionError:
+        pass  # 还原已生效，备份删不掉不影响正确性（下次 on 会覆盖）
+    if not quiet:
+        ok("系统 DNS 已还原")
+
+
+def dns_misconfigured(cfg):
+    """返回 DNS 没指向 TUN 的网卡列表（用于启动后自检）。"""
+    addr = tun_dns_addr(cfg)
+    bad = []
+    for s in network_services():
+        rc, o = sh(["networksetup", "-getdnsservers", s], timeout=10)
+        if addr not in (o or ""):
+            bad.append(s)
+    return bad
+
+
+def tun_configured(cfg):
+    return bool(cfg["client"].get("tun", {}).get("enabled"))
+
+
+def utun_ready(iface="utun9"):
+    """TUN 是否真的在跑：内核起了 + utun9 存在 + 有 v6 地址（v6 是防泄漏的关键）。"""
+    if not running_pid():
+        return False
+    rc, o = sh(["ifconfig", iface], timeout=5)
+    return rc == 0 and "fdfe:dcba:9876::1" in (o or "")
+
+
+# --------------------------------------------------------------------------- 导入 / 显示
+
+V2RAYN_TYPES = {1: "vmess", 2: "shadowsocks", 3: "socks", 4: "vless", 5: "trojan",
+                6: "wireguard", 7: "hysteria2", 8: "tuic", 11: "http", 12: "socks"}
+
+
+def cmd_import(args):
+    db = Path(args.db) if args.db else (V2RAYN_HOME / "guiConfigs/guiNDB.db")
+    if not db.exists():
+        die(f"找不到 v2rayN 数据库：{db}")
+    cfg = load_cfg(create=True)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    rows = con.execute("SELECT * FROM ProfileItem").fetchall()
+    added = skipped = 0
+    for r in rows:
+        t = V2RAYN_TYPES.get(r["ConfigType"])
+        if not t:
+            warn(f"跳过不支持的类型 ConfigType={r['ConfigType']} ({r['Address']})")
+            skipped += 1
+            continue
+        name = (r["Remarks"] or "").strip() or f"{r['Address'].split('.')[0]}-{t}"
+        if node_by_name(cfg, name):
+            info(f"已存在，跳过：{name}")
+            skipped += 1
+            continue
+        n = {"name": name, "type": t, "server": r["Address"], "port": int(r["Port"]),
+             "remark": f"imported from v2rayN ({r['Address']})"}
+        if t in ("vmess", "vless", "tuic"):
+            n["uuid"] = r["Id"]
+        else:
+            n["password"] = r["Id"]
+        if r["StreamSecurity"]:
+            n["sni"] = r["Sni"] or ""
+            n["insecure"] = bool(r["AllowInsecure"])
+        if r["Fingerprint"]:
+            n["fingerprint"] = r["Fingerprint"]
+        if r["PublicKey"]:
+            n["public_key"] = r["PublicKey"]
+            n["short_id"] = r["ShortId"] or ""
+        if r["Flow"]:
+            n["flow"] = r["Flow"]
+        if r["Network"] in ("ws", "grpc"):
+            n["transport"] = r["Network"]
+            n["path"] = r["Path"] or ""
+        elif t == "hysteria2" and r["Path"]:
+            n["obfs"] = "salamander"
+            n["obfs_password"] = r["Path"]
+        if t == "hysteria2":
+            n.setdefault("up_mbps", 50)
+            n.setdefault("down_mbps", 50)
+        cfg["nodes"].append(n)
+        ok(f"导入节点：{name} ({t} {r['Address']}:{r['Port']})")
+        added += 1
+    if not cfg.get("active") and cfg["nodes"]:
+        cfg["active"] = cfg["nodes"][0]["name"]
+    save_cfg(cfg)
+    out(f"\n导入 {added} 个，跳过 {skipped} 个。当前节点列表：")
+    cmd_list(args)
+
+
+def fmt_node(n, cfg, active):
+    mark = "▶" if n["name"] == active else ("x" if n.get("disabled") else " ")
+    bw = ""
+    if n.get("type") == "hysteria2":
+        bw = f"  {n.get('up_mbps', '-')}/{n.get('down_mbps', '-')} Mbps"
+    extra = []
+    if n.get("obfs"):
+        extra.append(f"obfs={n['obfs']}")
+    if n.get("public_key"):
+        extra.append("reality")
+    if n.get("tuned"):
+        extra.append(f"tuned@{n['tuned'].get('at', '')[:10]}")
+    return f" {mark} {n['name']:<12} {n.get('type'):<12} {n['server']}:{n['port']}{bw}  {' '.join(extra)}"
+
+
+def cmd_list(args):
+    cfg = load_cfg()
+    a = active_node(cfg)
+    if not cfg["nodes"]:
+        out("（没有节点，跑 proxyctl import 从 v2rayN 导入）")
+        return
+    out(f"节点（{len(cfg['nodes'])} 个，▶ = 当前）：")
+    for n in cfg["nodes"]:
+        out(fmt_node(n, cfg, a["name"] if a else ""))
+
+
+def cmd_show(args):
+    cfg = load_cfg()
+    n = node_by_name(cfg, args.node) or active_node(cfg)
+    if not n:
+        die("没有这个节点")
+    red = json.loads(json.dumps(n))
+    for k in ("password", "uuid", "obfs_password", "public_key"):
+        if k in red:
+            red[k] = f"<{len(str(red[k]))} chars>"
+    out(json.dumps(red, ensure_ascii=False, indent=2))
+
+
+def cmd_status(args):
+    cfg = load_cfg()
+    a = active_node(cfg)
+    pid = running_pid()
+    port, api = eff_port(cfg), eff_api_port(cfg)
+    out(f"{C_DIM}proxyctl {VERSION}{C_R}  内核 {core_path(cfg)}")
+    if pid:
+        ok(f"内核运行中 pid={pid}  代理端口 {port}  API {api}")
+    else:
+        warn("内核未运行（proxyctl up）")
+    if listener_pids(port):
+        pids = ",".join(str(x) for x in listener_pids(port))
+        info(f"端口 {port} 监听中 (pid {pids})")
+    if pid:
+        try:
+            v = api_get("/version")
+            info(f"内核版本 {v.get('version', '?')}")
+            cur = api_get("/proxies/proxy").get("now")
+            out(f"  当前出口：{C_OK}{cur}{C_R}"
+                + (f"  ({node_by_name(cfg, cur)['server']})" if node_by_name(cfg, cur) else ""))
+        except Exception as e:
+            warn(f"clash api 不可用：{e}")
+    st = sysproxy_state()
+    for s, v in st.items():
+        line = f"{s}: " + (f"{C_OK}开启{C_R} {v['server']}:{v['port']}" if v["enabled"] else "关闭")
+        out(f"  系统代理 {line}")
+    if tun_configured(cfg):
+        iface = utun_ready()
+        out(f"  TUN 模式：{'%s已接管%s (utun9, DNS %s)' % (C_OK, C_R, tun_dns_addr(cfg)) if iface else '%s已配置但未生效%s（内核没起来或不是 root）' % (C_WARN, C_R)}")
+        bad = dns_misconfigured(cfg)
+        out(f"  系统 DNS：{'%s全部指向 TUN%s' % (C_OK, C_R) if not bad else '%s这些网卡没走 TUN: %s%s' % (C_WARN, bad, C_R)}")
+
+
+# --------------------------------------------------------------------------- 测试
+
+def delay_test(name, api=None, timeout=6):
+    q = urllib.parse.urlencode({"timeout": timeout * 1000, "url": "https://www.gstatic.com/generate_204"})
+    try:
+        d = api_get(f"/proxies/{urllib.parse.quote(name)}/delay?{q}", api_port=api, timeout=timeout + 3)
+        return d.get("delay")
+    except Exception as e:
+        return None if "timed out" in str(e).lower() else None
+
+
+def cmd_test(args):
+    cfg = load_cfg()
+    if not running_pid():
+        die("内核未运行，先 proxyctl up")
+    names = args.nodes or [n["name"] for n in enabled_nodes(cfg)]
+    out("延迟测试（gstatic 204，经代理握手）：")
+    for nm in names:
+        t0 = time.time()
+        d = delay_test(nm)
+        if d:
+            out(f"  {C_OK}{nm:<12} {d:>5} ms{C_R}")
+        else:
+            out(f"  {C_ERR}{nm:<12} 失败/超时{C_R}  {C_DIM}({time.time()-t0:.1f}s){C_R}")
+
+
+def curl_speed(port, size=8_000_000, timeout=30):
+    url = f"https://speed.cloudflare.com/__down?bytes={size}"
+    cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{speed_download} %{http_code}",
+           "-x", f"http://127.0.0.1:{port}", "--max-time", str(timeout), url]
+    rc, o = sh(cmd, timeout=timeout + 5)
+    parts = o.split()
+    if len(parts) >= 2 and parts[1] == "200":
+        try:
+            return float(parts[0]) / 1e6, float(parts[0])
+        except ValueError:
+            pass
+    return 0.0, 0.0
+
+
+def cmd_speed(args):
+    cfg = load_cfg()
+    if not running_pid():
+        die("内核未运行，先 proxyctl up")
+    if args.node:
+        cmd_switch(argparse.Namespace(node=args.node, quiet=True))
+    cur = api_get("/proxies/proxy").get("now")
+    port = eff_port(cfg)
+    info(f"当前出口 {cur}，测试 {args.mb} MB × {args.parallel} 并发")
+    if args.parallel <= 1:
+        speeds = [curl_speed(port, args.mb * 1_000_000, args.timeout)[0] for _ in range(args.rounds)]
+        best = max(speeds)
+        out(f"  单连接：{C_OK}{best:.2f} MB/s{C_R}  （{', '.join(f'{s:.2f}' for s in speeds)} MB/s）")
+    else:
+        import random
+        import threading
+        results = []
+
+        def worker(i):
+            s, _ = curl_speed(port, args.mb * 1_000_000 + random.randint(1, 997), args.timeout)
+            results.append(s)
+
+        ths = [threading.Thread(target=worker, args=(i,)) for i in range(args.parallel)]
+        t0 = time.time()
+        [t.start() for t in ths]
+        [t.join() for t in ths]
+        el = time.time() - t0
+        tot = sum(results)
+        out(f"  {args.parallel} 并发合计：{C_OK}{tot:.2f} MB/s{C_R}  "
+            f"（单流均值 {tot/max(1,len(results)):.2f} MB/s，耗时 {el:.1f}s）")
+
+
+BENCH_LADDER = [1000, 300, 200, 100, 75, 50, 40, 30, 20, 10]
+
+
+def bench_config(cfg, node, up, down, port):
+    n = dict(node)
+    n["up_mbps"], n["down_mbps"] = up, down
+    n["name"] = "bench"
+    o = render_outbound(n)
+    return {
+        "log": {"level": "error", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"type": "https", "tag": "bootstrap", "server": urllib.parse.urlparse(cfg["client"]["bootstrap_dns"]).hostname,
+                 "path": urllib.parse.urlparse(cfg["client"]["bootstrap_dns"]).path or "/dns-query",
+                 "domain_resolver": "hosts"},
+                {"type": "hosts", "tag": "hosts", "predefined": hosts_entries(cfg)},
+            ],
+            "rules": [], "final": "bootstrap", "independent_cache": True,
+        },
+        "inbounds": [{"type": "mixed", "tag": "bench", "listen": "127.0.0.1", "listen_port": port}],
+        "outbounds": [o, {"type": "direct", "tag": "direct"}],
+        "route": {"default_domain_resolver": {"server": "bootstrap"}, "final": "bench",
+                  "rules": [{"action": "sniff"}, {"protocol": ["dns"], "action": "hijack-dns"}]},
+    }
+
+
+def wait_port(port, timeout=8):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def bench_once(cfg, node, up, down, port, size_mb=6, rounds=2):
+    core = core_path(cfg)
+    d = RUNTIME / "bench"
+    d.mkdir(parents=True, exist_ok=True)
+    cf = d / "config.json"
+    cf.write_text(json.dumps(bench_config(cfg, node, up, down, port), ensure_ascii=False, indent=2))
+    rc, o = sh([str(core), "check", "-c", str(cf)], timeout=15)
+    if rc != 0:
+        return None, o
+    logf = open(d / "bench.log", "ab")
+    p = subprocess.Popen([str(core), "run", "-c", str(cf)], cwd=str(d),
+                         stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        if not wait_port(port):
+            return None, "bench 实例未监听"
+        vals = [curl_speed(port, size_mb * 1_000_000, 25)[0] for _ in range(rounds)]
+        vals = sorted(vals)
+        return (vals[len(vals) // 2] if vals else 0.0), ""
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+def cmd_tune(args):
+    cfg = load_cfg()
+    node = node_by_name(cfg, args.node) if args.node else active_node(cfg)
+    if not node:
+        die("没有这个节点")
+    if node.get("type") != "hysteria2":
+        die("tune 目前只支持 hysteria2（Brutal 带宽声明才有这个问题）")
+    if running_pid():
+        warn("主实例在运行，测速期间会共用链路；建议先 proxyctl down")
+    port = eff_port(cfg) + 100
+    ladder = [1000, 200, 100, 75, 50, 40, 30, 20] if args.quick else BENCH_LADDER
+    out(f"自动调参 {node['name']}（{node['server']}）—— 每个档位单连接 {args.size} MB × {args.rounds} 次")
+    results = {}
+    zeros = 0
+    for v in ladder:
+        mb, e = bench_once(cfg, node, v, v, port, args.size, args.rounds)
+        if mb is None:
+            err(f"  {v:>5} Mbps  {e}")
+            zeros += 1
+        else:
+            results[v] = mb
+            bar = "█" * int(mb * 8)
+            out(f"  {v:>5} Mbps  {mb:5.2f} MB/s {C_DIM}{bar}{C_R}")
+            zeros = zeros + 1 if mb < 0.05 else 0
+        if zeros >= 2 and not results:
+            die("连续两次零吞吐，节点可能不可用，已中止（避免拖垮本机 UDP 状态）")
+    if not results:
+        die("没有测出任何有效数据")
+    best = max(results, key=lambda k: results[k])
+    out(f"\n最优声明：{C_OK}{best} Mbps{C_R}（{results[best]:.2f} MB/s）")
+    if args.dry_run:
+        info("--dry-run，未写回")
+        return
+    node["up_mbps"] = best
+    node["down_mbps"] = best
+    node["tuned"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "measured_mb_s": round(results[best], 2),
+                     "ladder": {str(k): round(v, 2) for k, v in results.items()}}
+    save_cfg(cfg)
+    ok(f"已写回 nodes.json：{node['name']} up/down_mbps = {best}")
+    info("提示：Brutal 按声明值发送，这是硬上限；线路变好后重跑 tune 即可")
+
+
+def cmd_repair(args):
+    """开机/异常后的 DNS 自救：TUN 没跑却把 DNS 指过去 = 整机解析全废。
+
+    场景：networksetup 的 DNS 设置是持久化的，但 root TUN 内核不是开机自启；
+    重启后 DNS 还指着 172.19.0.2，而 utun9 不存在 → 浏览器全部无法解析。
+    由 launchd 在登录时跑一次（普通用户即可，networksetup 不需要 root）。
+    """
+    cfg = load_cfg()
+    stuck = [s for s in network_services()
+             if tun_dns_addr(cfg) in (sh(["networksetup", "-getdnsservers", s], timeout=10)[1] or "")]
+    if not stuck:
+        out("DNS 正常，无需修复")
+        return
+    if utun_ready():
+        out(f"TUN 在运行，DNS 指向 TUN 是正确状态（{len(stuck)} 个网卡），不动")
+        return
+    warn(f"TUN 没运行但 DNS 指向 {tun_dns_addr(cfg)}（{len(stuck)} 个网卡）→ 正在还原，否则整机无法解析")
+    if DNS_STATE.exists():
+        dns_override_off(quiet=True)   # 有备份就按备份还原（保留用户原本的自定义 DNS）
+    else:
+        for s in network_services():    # 没备份（例如重装过）：只能退回系统默认
+            sh(["networksetup", "-setdnsservers", s, "Empty"], timeout=15)
+    ok("已还原 DNS")
+    if tun_configured(cfg):
+        info("TUN 模式仍开着；要恢复代理：sudo proxyctl up --tun")
+
+
+def cmd_doctor(args):
+    cfg = load_cfg()
+    problems = 0
+    out(f"{C_DIM}=== proxyctl doctor ==={C_R}")
+    core = core_path(cfg)
+    if core.exists():
+        rc, o = sh([str(core), "version"], timeout=10)
+        ok(f"内核 {o.splitlines()[0] if o else core}")
+    else:
+        err(f"内核缺失 {core}")
+        problems += 1
+    c = cfg["client"]
+    for label, url in (("bootstrap", c["bootstrap_dns"]), ("direct", c["direct_dns"]), ("remote", c["remote_dns"])):
+        scheme = urllib.parse.urlparse(url).scheme
+        if scheme in ("https", "h3", "tls", "quic"):
+            ok(f"{label} DNS 已加密：{url}")
+        else:
+            err(f"{label} DNS 是明文（{url}）—— 明文公共 DNS 会被污染，这是上次断网的原因")
+            problems += 1
+    rc, o = check_config(cfg)
+    if rc:
+        ok("生成的 sing-box 配置校验通过")
+    else:
+        err(f"配置校验失败：\n{o}")
+        problems += 1
+    rs = [d["tag"] for d in rule_set_defs(cfg)]
+    if c.get("cn_direct") and len(rs) < 3:
+        warn(f"规则集不全（只有 {rs}），国内直连会退化；跑 proxyctl rules update")
+    else:
+        ok(f"规则集：{', '.join(rs) or '无'}")
+    port, api = eff_port(cfg), eff_api_port(cfg)
+    pid = running_pid()
+    pl = listener_pids(port)
+    if pid and (pid in pl or (not pl and port_open(port))):
+        # 内核以 root 运行时，非 root 的 lsof 看不到它的 socket（pl 为空），
+        # 所以用「记录的 pid 活着 + 端口可连」认定为自建实例监听，避免误报空闲。
+        ok(f"端口 {port} 由本工具的实例监听（pid {pid}）")
+    elif pl:
+        rc2, o2 = sh(["ps", "-o", "comm=", "-p", str(pl[0])], timeout=5)
+        err(f"端口 {port} 被其他进程占用：pid {pl} {o2}")
+        problems += 1
+    elif port_open(port):
+        err(f"端口 {port} 有进程在监听，但不属于本工具（看不到 pid，可能是 root 进程）")
+        problems += 1
+    else:
+        info(f"端口 {port} 空闲")
+    if pl and pid != (pl[0] if pl else None):
+        rc3, o3 = sh(["pgrep", "-fl", "v2rayN"], timeout=5)
+        if o3:
+            warn(f"检测到 v2rayN 正在运行，和本工具会抢端口/系统代理：\n    {o3.replace(chr(10), chr(10) + '    ')}")
+            problems += 1
+    st = sysproxy_state()
+    on = [s for s, v in st.items() if v["enabled"]]
+    if on:
+        tgt = st[on[0]]
+        if tgt["port"] == str(port) and tgt["server"] == c["listen"]:
+            ok(f"系统代理指向本工具：{', '.join(on)} → {tgt['server']}:{tgt['port']}")
+        else:
+            warn(f"系统代理指向别处：{', '.join(on)} → {tgt['server']}:{tgt['port']}（期望 {c['listen']}:{port}）")
+    else:
+        info("系统代理未开启")
+    dom = [n["server"] for n in cfg["nodes"] if not is_ip(n["server"])]
+    if dom:
+        try:
+            q = urllib.parse.urlencode({"name": dom[0], "type": "A"})
+            req = urllib.request.Request(f"https://doh.pub/dns-query?{q}",
+                                         headers={"accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                d = json.loads(r.read().decode())
+            ans = [a.get("data") for a in d.get("Answer", []) if a.get("type") == 1]
+            if ans:
+                ok(f"引导 DoH 可解析节点域名：{dom[0]} → {', '.join(ans[:3])}")
+            else:
+                warn(f"引导 DoH 未返回 {dom[0]} 的 A 记录（status={d.get('Status')}）")
+                problems += 1
+        except Exception as e:
+            warn(f"引导 DoH 查询失败：{e}")
+            problems += 1
+    if LOG_PATH.exists():
+        alllines = LOG_PATH.read_text(errors="ignore").splitlines()
+        marks = [i for i, l in enumerate(alllines) if l.startswith("--- proxyctl up")]
+        tail = alllines[(marks[-1] if marks else 0):][-80:]
+        bad = [l for l in tail if re.search(r"(ERROR|FATAL)", l)]
+        if bad:
+            warn(f"日志最近有 {len(bad)} 条报错，最后一条：\n    {bad[-1][:200]}")
+        else:
+            ok("日志近期无 ERROR/FATAL")
+    out()
+    if problems:
+        warn(f"发现 {problems} 个待处理项")
+    else:
+        ok("体检通过")
+
+
+def cmd_rules(args):
+    if args.action != "update":
+        die("用法：proxyctl rules update")
+    cfg = load_cfg()
+    base = {"geosite-private": "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite-private.srs",
+            "geosite-cn": "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite-cn.srs",
+            "geoip-cn": "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip-cn.srs"}
+    proxy = f"http://127.0.0.1:{eff_port(cfg)}" if running_pid() else None
+    d = ASSETS / "srss"
+    d.mkdir(parents=True, exist_ok=True)
+    for tag, url in base.items():
+        tmp = d / f"{tag}.srs.new"
+        cmd = ["curl", "-sL", "--max-time", "60", "-o", str(tmp), url]
+        if proxy:
+            cmd[1:1] = ["-x", proxy]
+        rc, o = sh(cmd, timeout=70)
+        if rc == 0 and tmp.exists() and tmp.stat().st_size > 100 and tmp.read_bytes()[:3] == b"SRS":
+            tmp.replace(d / f"{tag}.srs")
+            ok(f"{tag}.srs 已更新（{tmp.stat().st_size if tmp.exists() else (d / f'{tag}.srs').stat().st_size} B）")
+        else:
+            tmp.unlink(missing_ok=True)
+            warn(f"{tag} 更新失败（rc={rc}）{'，先启动代理再试' if not proxy else ''}")
+
+
+def cmd_log(args):
+    if not LOG_PATH.exists():
+        die("没有日志")
+    if args.follow:
+        os.execvp("tail", ["tail", "-n", str(args.lines), "-f", str(LOG_PATH)])
+    lines = LOG_PATH.read_text(errors="ignore").splitlines()
+    out("\n".join(lines[-args.lines:]))
+
+
+# --------------------------------------------------------------------------- launchd 自启
+
+def cmd_agent(args):
+    if args.action == "install":
+        py = sys.executable or "/usr/bin/python3"
+        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{AGENT_LABEL}</string>
+  <key>ProgramArguments</key><array>
+    <string>{py}</string><string>{ROOT / 'proxyctl'}</string><string>up</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+  <key>StandardOutPath</key><string>{RUNTIME / 'agent.out.log'}</string>
+  <key>StandardErrorPath</key><string>{RUNTIME / 'agent.err.log'}</string>
+</dict></plist>
+"""
+        AGENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AGENT_PATH.write_text(plist)
+        sh(["launchctl", "unload", str(AGENT_PATH)], timeout=15)
+        rc, o = sh(["launchctl", "load", str(AGENT_PATH)], timeout=15)
+        ok(f"已安装开机自启：{AGENT_PATH}") if rc == 0 else warn(f"load 返回 {rc}: {o}")
+    elif args.action == "uninstall":
+        if AGENT_PATH.exists():
+            sh(["launchctl", "unload", str(AGENT_PATH)], timeout=15)
+            AGENT_PATH.unlink()
+            ok("已卸载开机自启")
+        else:
+            info("没有安装开机自启")
+    else:
+        rc, o = sh(["launchctl", "list"], timeout=15)
+        hit = [l for l in o.splitlines() if AGENT_LABEL in l]
+        out(hit[0] if hit else "未安装")
+
+
+# --------------------------------------------------------------------------- 生命周期命令
+
+def cmd_setup(args):
+    cfg = load_cfg(create=True)
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    core = core_path(cfg)
+    if not core.exists():
+        src = Path(cfg["core"]["source"])
+        if src.exists():
+            core.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, core)
+            os.chmod(core, 0o755)
+            ok(f"内核已复制：{core}")
+        else:
+            warn(f"找不到内核来源 {src}，请把 sing-box 放到 {core} 或改 nodes.json 的 core.path")
+    src_rs = V2RAYN_HOME / "bin/srss"
+    (ASSETS / "srss").mkdir(parents=True, exist_ok=True)
+    n = 0
+    if src_rs.exists():
+        for f in src_rs.glob("*.srs"):
+            dst = ASSETS / "srss" / f.name
+            if not dst.exists():
+                shutil.copy2(f, dst)
+                n += 1
+    ok(f"规则集已就绪（新复制 {n} 个）")
+    if not cfg["nodes"]:
+        info("还没有节点，接着跑：proxyctl import")
+    rc, o = check_config(cfg) if cfg["nodes"] else (True, "")
+    if cfg["nodes"]:
+        ok("配置生成并校验通过") if rc else err(f"配置校验失败：\n{o}")
+    out(f"\n下一步：\n  proxyctl import          # 从 v2rayN 导入节点\n  proxyctl up              # 启动并开启系统代理\n  proxyctl doctor          # 体检")
+
+
+def cmd_up(args):
+    cfg = load_cfg()
+    if not core_path(cfg).exists():
+        die(f"内核不存在：{core_path(cfg)}（跑 proxyctl setup）")
+    if running_pid():
+        die("已经在运行（proxyctl down / restart）")
+    ov = overrides()
+    if args.port:
+        ov["mixed_port"] = int(args.port)
+    if args.api_port:
+        ov["api_port"] = int(args.api_port)
+    if args.node:
+        if not node_by_name(cfg, args.node):
+            die(f"没有节点 {args.node}")
+        ov["active"] = args.node
+    OVERRIDE_PATH.write_text(json.dumps(ov))
+    port = eff_port(cfg)
+    pids = listener_pids(port)
+    if pids:
+        rc, o = sh(["ps", "-o", "comm=", "-p", str(pids[0])], timeout=5)
+        die(f"端口 {port} 已被占用：pid {pids} {o}\n"
+            f"  常见原因：v2rayN 在运行（退出它），或换端口 proxyctl up --port 10818")
+    want_tun = bool(args.tun) or tun_configured(cfg)
+    if want_tun and os.geteuid() != 0:
+        # 绝不静默降级成 mixed（那等于流量绕过 TUN 直接出去）
+        hint = ("  （当前已经是 TUN 模式；先 sudo proxyctl down 可回到系统代理模式）"
+                if tun_configured(cfg) else "  （或去掉 --tun，用系统代理模式：proxyctl up）")
+        die("TUN 模式需要 root：sudo proxyctl up --tun\n"
+            "  root 内核 + 系统 DNS 指向 TUN 才能做到无泄漏全局接管\n" + hint)
+    was_tun = tun_configured(cfg)
+    if args.tun:
+        cfg["client"].setdefault("tun", {})["enabled"] = True
+    try:
+        start_core(cfg)
+    except SystemExit:
+        # 启动失败绝不能在 nodes.json 里留下 tun.enabled=True：
+        # 否则下次普通用户 up 会走 TUN 分支被 die，mixed 模式再也起不来。
+        if args.tun and not was_tun:
+            cfg["client"]["tun"]["enabled"] = False
+            save_cfg(cfg)
+        raise
+    # start_core 成功了才落盘，避免"配置说 TUN、实际没跑"的悬挂态
+    if args.tun and not was_tun:
+        save_cfg(cfg)  # 持久化：之后 restart / switch / gen 仍然保持 TUN
+    ok(f"内核已启动：pid {running_pid()}  代理 {cfg['client']['listen']}:{port}  API {eff_api_port(cfg)}")
+    cur = active_node(cfg)
+    out(f"  出口节点：{C_OK}{cur['name']}{C_R}  ({cur['type']} {cur['server']}:{cur['port']})")
+    if tun_configured(cfg):
+        if not utun_ready():
+            # 最坏组合防线：系统代理关了、DNS 全指 TUN，但 TUN 没起来 → 解析全废 + 流量裸奔
+            dns_override_off(quiet=True)
+            stop_core(quiet=True)
+            cfg["client"]["tun"]["enabled"] = False
+            save_cfg(cfg)
+            die("TUN 接口未建立（utun9 不可用，可能被其他 VPN 占用）\n"
+                "  已回滚：DNS 已还原、系统代理未改、TUN 标记已清")
+        if args.sysproxy:
+            warn("TUN 模式下系统代理是多余的，已自动关闭")
+        sysproxy_off(quiet=True)
+        dns_override_on(cfg)
+        bad = dns_misconfigured(cfg)
+        if bad:
+            warn(f"这些网卡的 DNS 没指到 TUN：{bad}（TUN 下可能仍有本地解析）")
+        out(f"  TUN：{C_OK}utun9 全局接管{C_R}（系统代理已关，DNS 指向 {tun_dns_addr(cfg)}）")
+    else:
+        do_sysproxy = cfg["client"].get("system_proxy", True) and not args.no_sysproxy
+        if do_sysproxy:
+            sysproxy_on(cfg)
+    if not args.no_test:
+        d = delay_test(cur["name"])
+        (ok if d else warn)(f"连通性自测：{'%s ms' % d if d else '延迟测试失败，看 proxyctl log'}")
+
+
+def cmd_down(args):
+    # 先还原 DNS 再停内核：还原期间 hijack-dns 还活着，查询不会泄漏到运营商；
+    # 反过来（先停内核）从 SIGTERM 到 setdnsservers 之间所有解析都会失败。
+    cfg = load_cfg()
+    if tun_configured(cfg) and os.geteuid() != 0:
+        # 非 root 停不掉 root 内核：若先把 DNS 还原，内核还活着 → 反而制造 DNS 泄漏。
+        # 一律"未改动任何状态"退出。
+        die("TUN 模式的内核是 root 起的，需要 root 才能 down：sudo proxyctl down\n"
+            "  （已不做任何改动）")
+    dns_override_off()
+    if tun_configured(cfg):
+        # 先清标记再停内核：即使后面停内核失败（非 root），下次 up 也不会再被 TUN 分支拦住
+        cfg["client"].setdefault("tun", {})["enabled"] = False
+        save_cfg(cfg)
+        out("  已退出 TUN 模式（下次 up 只开系统代理；要 TUN 再 sudo up --tun）")
+    stop_core()
+    if not args.keep_sysproxy:
+        sysproxy_off()
+
+
+def cmd_restart(args):
+    stop_core(quiet=True)
+    sysproxy_off(quiet=True)
+    time.sleep(0.5)
+    cmd_up(args)
+
+
+def cmd_switch(args):
+    cfg = load_cfg()
+    n = node_by_name(cfg, args.node)
+    if not n:
+        die(f"没有节点 {args.node}（proxyctl list）")
+    if not running_pid():
+        die("内核未运行")
+    try:
+        api_put("/proxies/proxy", {"name": n["name"]})
+    except Exception as e:
+        die(f"切换失败：{e}")
+    now = api_get("/proxies/proxy").get("now")
+    if now != n["name"]:
+        die(f"切换未生效：当前仍是 {now}")
+    ov = overrides()
+    ov["active"] = n["name"]
+    OVERRIDE_PATH.write_text(json.dumps(ov))
+    cfg["active"] = n["name"]
+    save_cfg(cfg)
+    if not getattr(args, "quiet", False):
+        ok(f"已切到 {n['name']} ({n['server']})")
+        if not getattr(args, "no_test", False):
+            d = delay_test(n["name"])
+            (ok if d else warn)(f"延迟：{d} ms" if d else "延迟测试失败")
+
+
+def cmd_toggle(args, disabled):
+    cfg = load_cfg()
+    n = node_by_name(cfg, args.node)
+    if not n:
+        die(f"没有节点 {args.node}")
+    n["disabled"] = disabled
+    if disabled and cfg.get("active") == n["name"]:
+        rest = [x for x in enabled_nodes(cfg) if x["name"] != n["name"]]
+        cfg["active"] = rest[0]["name"] if rest else ""
+    save_cfg(cfg)
+    ok(f"{'已停用' if disabled else '已启用'} {n['name']}")
+
+
+def cmd_rm(args):
+    cfg = load_cfg()
+    n = node_by_name(cfg, args.node)
+    if not n:
+        die(f"没有节点 {args.node}")
+    if not args.yes:
+        die(f"确认删除 {n['name']}？加 --yes")
+    cfg["nodes"] = [x for x in cfg["nodes"] if x["name"] != n["name"]]
+    if cfg.get("active") == n["name"]:
+        cfg["active"] = cfg["nodes"][0]["name"] if cfg["nodes"] else ""
+    save_cfg(cfg)
+    ok(f"已删除 {n['name']}")
+
+
+def cmd_gen(args):
+    cfg = load_cfg()
+    p = write_config(cfg)
+    ok(f"配置已生成：{p}")
+    rc, o = check_config(cfg)
+    ok("sing-box check 通过") if rc else err(f"check 失败：\n{o}")
+
+
+def cmd_sysproxy(args):
+    cfg = load_cfg()
+    if args.state == "on":
+        if tun_configured(cfg):
+            die("TUN 模式不需要系统代理（流量已被 TUN 全局接管，开着只会绕开 TUN 的 DNS 劫持）\n"
+                "  要开系统代理：先 sudo proxyctl down")
+        sysproxy_on(cfg)
+    elif args.state == "off":
+        sysproxy_off()
+    else:
+        for s, v in sysproxy_state().items():
+            out(f"{s}: " + (f"开启 {v['server']}:{v['port']}" if v["enabled"] else "关闭"))
+
+
+def cmd_dns(args):
+    cfg = load_cfg()
+    if args.state == "on":
+        dns_override_on(cfg)
+    elif args.state == "off":
+        dns_override_off()
+    else:
+        addr = tun_dns_addr(cfg)
+        for s in network_services():
+            rc, o = sh(["networksetup", "-getdnsservers", s], timeout=10)
+            vals = [l.strip() for l in (o or "").splitlines()
+                    if l.strip() and "aren't any" not in l]
+            mark = f"{C_OK}→ TUN{C_R}" if addr in vals else f"{C_DIM}系统默认{C_R}"
+            out(f"  {s}: {', '.join(vals) or '（系统默认）'}  {mark}")
+
+
+def cmd_sub(args):
+    """订阅管理（实现在 subcmd.py，避免主文件继续膨胀）。"""
+    import subcmd
+    return subcmd.main(args, sys.modules[__name__])
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="proxyctl", description="自建轻量代理客户端（sing-box 前端）")
+    p.add_argument("-V", "--version", action="version", version=f"proxyctl {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("setup", help="初始化：复制内核/规则集").set_defaults(func=cmd_setup)
+
+    sp = sub.add_parser("import", help="从 v2rayN 导入节点")
+    sp.add_argument("--db", help="guiNDB.db 路径")
+    sp.set_defaults(func=cmd_import)
+
+    sub.add_parser("list", help="列出节点").set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("show", help="查看节点详情（脱敏）")
+    sp.add_argument("node", nargs="?")
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("up", help="启动内核")
+    sp.add_argument("--node", help="启动时选用的节点")
+    sp.add_argument("--port", type=int, help="覆盖代理端口")
+    sp.add_argument("--api-port", type=int, help="覆盖 clash api 端口")
+    sp.add_argument("--no-sysproxy", action="store_true", help="不改系统代理")
+    sp.add_argument("--sysproxy", action="store_true", help="TUN 模式下也强开系统代理")
+    sp.add_argument("--tun", action="store_true", help="启用 TUN（需要 root）")
+    sp.add_argument("--no-test", action="store_true", help="启动后不做延迟自测")
+    sp.set_defaults(func=cmd_up)
+
+    sp = sub.add_parser("down", help="停止内核")
+    sp.add_argument("--keep-sysproxy", action="store_true")
+    sp.set_defaults(func=cmd_down)
+
+    sp = sub.add_parser("restart", help="重启内核")
+    sp.add_argument("--node")
+    sp.add_argument("--port", type=int)
+    sp.add_argument("--api-port", type=int)
+    sp.add_argument("--no-sysproxy", action="store_true")
+    sp.add_argument("--sysproxy", action="store_true")
+    sp.add_argument("--tun", action="store_true")
+    sp.add_argument("--no-test", action="store_true")
+    sp.set_defaults(func=cmd_restart)
+
+    sub.add_parser("status", help="运行状态").set_defaults(func=cmd_status)
+
+    sub.add_parser("repair", help="TUN 没跑却把 DNS 指过去时自救（开机自动跑）").set_defaults(func=cmd_repair)
+
+    sp = sub.add_parser("switch", help="热切换节点")
+    sp.add_argument("node")
+    sp.add_argument("--no-test", action="store_true")
+    sp.set_defaults(func=cmd_switch)
+
+    sp = sub.add_parser("test", help="延迟测试")
+    sp.add_argument("nodes", nargs="*")
+    sp.set_defaults(func=cmd_test)
+
+    sp = sub.add_parser("speed", help="下载测速")
+    sp.add_argument("--node")
+    sp.add_argument("--mb", type=int, default=8, help="每流字节数(MB)")
+    sp.add_argument("--parallel", type=int, default=1)
+    sp.add_argument("--rounds", type=int, default=2)
+    sp.add_argument("--timeout", type=int, default=30)
+    sp.set_defaults(func=cmd_speed)
+
+    sp = sub.add_parser("tune", help="自动调参 hysteria2 带宽声明")
+    sp.add_argument("node", nargs="?")
+    sp.add_argument("--quick", action="store_true", help="只测 8 个档位")
+    sp.add_argument("--size", type=int, default=6, help="每次下载 MB")
+    sp.add_argument("--rounds", type=int, default=2)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_tune)
+
+    sub.add_parser("doctor", help="体检").set_defaults(func=cmd_doctor)
+    sp = sub.add_parser("disable", help="停用节点（不进 selector）")
+    sp.add_argument("node")
+    sp.set_defaults(func=lambda a: cmd_toggle(a, True))
+
+    sp = sub.add_parser("enable", help="启用节点")
+    sp.add_argument("node")
+    sp.set_defaults(func=lambda a: cmd_toggle(a, False))
+
+    sp = sub.add_parser("rm", help="删除节点")
+    sp.add_argument("node")
+    sp.add_argument("--yes", action="store_true")
+    sp.set_defaults(func=cmd_rm)
+
+    sub.add_parser("gen", help="生成 sing-box 配置").set_defaults(func=cmd_gen)
+
+    sp = sub.add_parser("rules", help="规则集管理")
+    sp.add_argument("action", choices=["update"])
+    sp.set_defaults(func=cmd_rules)
+
+    sp = sub.add_parser("sysproxy", help="系统代理开关")
+    sp.add_argument("state", nargs="?", choices=["on", "off", "state"], default="state")
+    sp.set_defaults(func=cmd_sysproxy)
+
+    sp = sub.add_parser("dns", help="系统 DNS 指向 TUN / 还原（TUN 模式下排障用）")
+    sp.add_argument("state", nargs="?", choices=["on", "off", "state"], default="state")
+    sp.set_defaults(func=cmd_dns)
+
+    sp = sub.add_parser("log", help="查看日志")
+    sp.add_argument("-f", "--follow", action="store_true")
+    sp.add_argument("-n", "--lines", type=int, default=40)
+    sp.set_defaults(func=cmd_log)
+
+    sp = sub.add_parser("agent", help="开机自启（launchd）")
+    sp.add_argument("action", choices=["install", "uninstall", "status"])
+    sp.set_defaults(func=cmd_agent)
+
+    sp = sub.add_parser("sub", help="订阅管理（拉取→去重→实测→排序）")
+    ssp = sp.add_subparsers(dest="sub_cmd", required=True)
+
+    sa = ssp.add_parser("add", help="添加订阅（默认立即拉取一次）")
+    sa.add_argument("url", help="订阅 URL，或本地文件路径")
+    sa.add_argument("--name", help="订阅名（节点前缀，默认取域名）")
+    sa.add_argument("--ua", help="自定义 User-Agent")
+    sa.add_argument("--interval", type=int, default=24, help="自动更新间隔小时（默认 24）")
+    sa.add_argument("--limit", type=int, default=12, help="首次拉取最多保留节点数")
+    sa.add_argument("--no-update", action="store_true", help="只登记，不立即拉取")
+    sa.set_defaults(func=cmd_sub)
+
+    ssp.add_parser("list", help="列出订阅").set_defaults(func=cmd_sub)
+
+    sl = ssp.add_parser("show", help="查看某订阅的节点")
+    sl.add_argument("name")
+    sl.set_defaults(func=cmd_sub)
+
+    sr = ssp.add_parser("rm", help="删除订阅及其节点")
+    sr.add_argument("name")
+    sr.add_argument("--yes", action="store_true")
+    sr.set_defaults(func=cmd_sub)
+
+    su = ssp.add_parser("update", help="拉取并实测更新（按延迟排序写入）")
+    su.add_argument("name", nargs="?", help="订阅名；用 --all 更新全部")
+    su.add_argument("--all", action="store_true")
+    su.add_argument("--limit", type=int, default=12, help="每个订阅最多保留节点数")
+    su.add_argument("--no-restart", action="store_true", help="只写配置，不重启内核")
+    su.add_argument("--quiet", action="store_true")
+    su.set_defaults(func=cmd_sub)
+    return p
+
+
+def main():
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    args = build_parser().parse_args()
+    try:
+        args.func(args)
+    except KeyboardInterrupt:
+        out()
+        die("中断")
+    except BrokenPipeError:
+        # proxyctl status | head 这类管道很常见，别甩 traceback
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+if __name__ == "__main__":
+    main()
