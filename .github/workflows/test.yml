@@ -1,0 +1,53 @@
+name: test
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 语法检查
+        run: |
+          python -m py_compile proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py tests/test_tun.py
+          echo "✔ 全部文件编译通过"
+
+      - name: 回归测试（打桩，不需要 root / 网络）
+        run: python tests/test_tun.py
+
+      - name: 检查仓库里没有凭据
+        run: |
+          # nodes.json / subs.json / runtime/ 都在 .gitignore 里；这里再兜一层，
+          # 防止有人把带密码的文件强制 add 进来。
+          set -e
+          bad=0
+          for f in nodes.json subs.json monitor-vps.local.json; do
+            if git ls-files --error-unmatch "$f" >/dev/null 2>&1; then
+              echo "✘ $f 不该被提交（含节点凭据）"
+              bad=1
+            fi
+          done
+          if git ls-files | grep -qE '^runtime/'; then
+            echo "✘ runtime/ 不该被提交"
+            bad=1
+          fi
+          exit $bad
+
+      - name: 检查 launchd 模板能通过 plutil
+        run: |
+          for f in launchd/*.plist; do
+            sed 's|__ROOT__|/tmp/x|g' "$f" > /tmp/check.plist
+            plutil -lint /tmp/check.plist
+          done
+
+      - name: shell 脚本语法
+        run: bash -n launchd/install.sh

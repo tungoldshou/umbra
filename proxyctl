@@ -1232,6 +1232,15 @@ def fmt_node(n, cfg, active):
 
 def cmd_list(args):
     cfg = load_cfg()
+    if getattr(args, "json", False):
+        act = active_node(cfg)
+        out(json.dumps({
+            "active": act["name"] if act else None,
+            "nodes": [{k: n.get(k) for k in ("name", "type", "server", "port", "disabled",
+                                             "up_mbps", "down_mbps", "remark")}
+                      for n in cfg["nodes"]],
+        }, ensure_ascii=False, indent=2))
+        return
     a = active_node(cfg)
     if not cfg["nodes"]:
         out("（没有节点，跑 proxyctl import 从 v2rayN 导入）")
@@ -1258,6 +1267,34 @@ def cmd_status(args):
     a = active_node(cfg)
     pid = running_pid()
     port, api = eff_port(cfg), eff_api_port(cfg)
+    if getattr(args, "json", False):
+        st = sysproxy_state()
+        core_ver = None
+        cur = None
+        if pid:
+            try:
+                core_ver = api_get("/version").get("version")
+                cur = api_get("/proxies/proxy").get("now")
+            except Exception:  # noqa: BLE001
+                pass
+        out(json.dumps({
+            "version": VERSION,
+            "core": str(core_path(cfg)),
+            "core_version": core_ver,
+            "running": bool(pid),
+            "pid": pid,
+            "port": port,
+            "api_port": api,
+            "active": cur or (a["name"] if a else None),
+            "active_server": (a or {}).get("server"),
+            "tun_configured": tun_configured(cfg),
+            "tun_ready": utun_ready() if tun_configured(cfg) else False,
+            "dns_misconfigured": dns_misconfigured(cfg) if pid and tun_configured(cfg) else [],
+            "ad_block": bool(cfg["client"].get("ad_block", True)),
+            "sysproxy": {s: {"enabled": v["enabled"], "server": v["server"], "port": v["port"]}
+                         for s, v in st.items()},
+        }, ensure_ascii=False, indent=2))
+        return
     out(f"{C_DIM}proxyctl {VERSION}{C_R}  内核 {core_path(cfg)}")
     if pid:
         ok(f"内核运行中 pid={pid}  代理端口 {port}  API {api}")
@@ -1309,14 +1346,22 @@ def cmd_test(args):
     if not running_pid():
         die("内核未运行，先 proxyctl up")
     names = args.nodes or [n["name"] for n in enabled_nodes(cfg)]
-    out("延迟测试（gstatic 204，经代理握手）：")
+    as_json = getattr(args, "json", False)
+    res = {}
+    if not as_json:
+        out("延迟测试（gstatic 204，经代理握手）：")
     for nm in names:
         t0 = time.time()
         d = delay_test(nm)
+        res[nm] = d
+        if as_json:
+            continue
         if d:
             out(f"  {C_OK}{nm:<12} {d:>5} ms{C_R}")
         else:
             out(f"  {C_ERR}{nm:<12} 失败/超时{C_R}  {C_DIM}({time.time()-t0:.1f}s){C_R}")
+    if as_json:
+        out(json.dumps({"delays": res}, ensure_ascii=False, indent=2))
 
 
 def curl_speed(port, size=8_000_000, timeout=30):
@@ -1506,39 +1551,49 @@ def cmd_doctor(args):
     cfgp = RUNTIME / "config.json"
     cfgp_mode = (cfgp.stat().st_mode & 0o777) if cfgp.exists() else None
     log_mode = (LOG_PATH.stat().st_mode & 0o777) if LOG_PATH.exists() else None
-    out(f"{C_DIM}=== proxyctl doctor ==={C_R}")
+    as_json = getattr(args, "json", False)
+    checks = []
+
+    def rec(level, msg):
+        """记录一条检查结果；--json 时不打印，最后统一输出。"""
+        checks.append({"level": level, "message": msg})
+        if not as_json:
+            {"ok": ok, "warn": warn, "err": err, "info": info}[level](msg)
+
+    if not as_json:
+        out(f"{C_DIM}=== proxyctl doctor ==={C_R}")
     core = core_path(cfg)
     if core.exists():
         rc, o = sh([str(core), "version"], timeout=10)
-        ok(f"内核 {o.splitlines()[0] if o else core}")
+        rec("ok", f"内核 {o.splitlines()[0] if o else core}")
     else:
-        err(f"内核缺失 {core}")
+        rec("err", f"内核缺失 {core}")
         problems += 1
     c = cfg["client"]
     for label, url in (("bootstrap", c["bootstrap_dns"]), ("direct", c["direct_dns"]), ("remote", c["remote_dns"])):
         scheme = urllib.parse.urlparse(url).scheme
         if scheme in ("https", "h3", "tls", "quic"):
-            ok(f"{label} DNS 已加密：{url}")
+            rec("ok", f"{label} DNS 已加密：{url}")
         else:
-            err(f"{label} DNS 是明文（{url}）—— 明文公共 DNS 会被污染，这是上次断网的原因")
+            rec("err", f"{label} DNS 是明文（{url}）—— 明文公共 DNS 会被污染，这是上次断网的原因")
             problems += 1
     rc, o = check_config(cfg)
     if rc:
-        ok("生成的 sing-box 配置校验通过")
+        rec("ok", "生成的 sing-box 配置校验通过")
     else:
-        err(f"配置校验失败：\n{o}")
+        rec("err", f"配置校验失败：\n{o}")
         problems += 1
     rs = [d["tag"] for d in rule_set_defs(cfg)]
     if c.get("cn_direct") and len(rs) < 3:
-        warn(f"规则集不全（只有 {rs}），国内直连会退化；跑 proxyctl rules update")
+        rec("warn", f"规则集不全（只有 {rs}），国内直连会退化；跑 proxyctl rules update")
         fixes.append(("rules", "更新缺失的规则集"))
     else:
-        ok(f"规则集：{', '.join(rs) or '无'}")
+        rec("ok", f"规则集：{', '.join(rs) or '无'}")
     if c.get("ad_block", True):
         if "geosite-category-ads-all" in rs:
-            ok("广告拦截：已开启（geosite-category-ads-all 规则集就绪）")
+            rec("ok", "广告拦截：已开启（geosite-category-ads-all 规则集就绪）")
         else:
-            warn("广告拦截已开启但缺少 geosite-category-ads-all.srs；跑 proxyctl rules update")
+            rec("warn", "广告拦截已开启但缺少 geosite-category-ads-all.srs；跑 proxyctl rules update")
             fixes.append(("rules", "更新广告规则集"))
     port, api = eff_port(cfg), eff_api_port(cfg)
     pid = running_pid()
@@ -1546,72 +1601,72 @@ def cmd_doctor(args):
     if pid and (pid in pl or (not pl and port_open(port))):
         # 内核以 root 运行时，非 root 的 lsof 看不到它的 socket（pl 为空），
         # 所以用「记录的 pid 活着 + 端口可连」认定为自建实例监听，避免误报空闲。
-        ok(f"端口 {port} 由本工具的实例监听（pid {pid}）")
+        rec("ok", f"端口 {port} 由本工具的实例监听（pid {pid}）")
     elif pl:
         rc2, o2 = sh(["ps", "-o", "comm=", "-p", str(pl[0])], timeout=5)
-        err(f"端口 {port} 被其他进程占用：pid {pl} {o2}")
+        rec("err", f"端口 {port} 被其他进程占用：pid {pl} {o2}")
         problems += 1
     elif port_open(port):
-        err(f"端口 {port} 有进程在监听，但不属于本工具（看不到 pid，可能是 root 进程）")
+        rec("err", f"端口 {port} 有进程在监听，但不属于本工具（看不到 pid，可能是 root 进程）")
         problems += 1
     else:
-        info(f"端口 {port} 空闲")
+        rec("info", f"端口 {port} 空闲")
     if pl and pid != (pl[0] if pl else None):
         rc3, o3 = sh(["pgrep", "-fl", "v2rayN"], timeout=5)
         if o3:
-            warn(f"检测到 v2rayN 正在运行，和本工具会抢端口/系统代理：\n    {o3.replace(chr(10), chr(10) + '    ')}")
+            rec("warn", f"检测到 v2rayN 正在运行，和本工具会抢端口/系统代理：\n    {o3.replace(chr(10), chr(10) + '    ')}")
             problems += 1
     st = sysproxy_state()
     on = [s for s, v in st.items() if v["enabled"]]
     if on:
         tgt = st[on[0]]
         if tgt["port"] == str(port) and tgt["server"] == c["listen"]:
-            ok(f"系统代理指向本工具：{', '.join(on)} → {tgt['server']}:{tgt['port']}")
+            rec("ok", f"系统代理指向本工具：{', '.join(on)} → {tgt['server']}:{tgt['port']}")
         else:
-            warn(f"系统代理指向别处：{', '.join(on)} → {tgt['server']}:{tgt['port']}（期望 {c['listen']}:{port}）")
+            rec("warn", f"系统代理指向别处：{', '.join(on)} → {tgt['server']}:{tgt['port']}（期望 {c['listen']}:{port}）")
     else:
-        info("系统代理未开启")
+        rec("info", "系统代理未开启")
     # --- 以下四项以前只有 status 查、doctor 不查，用户跑 doctor 会误以为体检完整 ---
     if tun_configured(cfg):
         if utun_ready():
-            ok("TUN 已接管（utun9 有 v6 地址）")
+            rec("ok", "TUN 已接管（utun9 有 v6 地址）")
         elif pid:
-            err("配置要求 TUN 但 utun9 没起来 —— 流量可能绕过内核泄漏")
+            rec("err", "配置要求 TUN 但 utun9 没起来 —— 流量可能绕过内核泄漏")
             problems += 1
         else:
-            info("TUN 已配置但内核未运行")
+            rec("info", "TUN 已配置但内核未运行")
         if pid:
             bad = dns_misconfigured(cfg)
             if bad:
-                err(f"系统 DNS 没指向 TUN（{', '.join(bad)}）—— 查询会走路由器/运营商，泄漏")
+                rec("err", f"系统 DNS 没指向 TUN（{', '.join(bad)}）—— 查询会走路由器/运营商，泄漏")
                 problems += 1
                 fixes.append(("dns", f"把 {', '.join(bad)} 的 DNS 指回 TUN"))
             else:
-                ok(f"系统 DNS 全部指向 TUN（{tun_dns_addr(cfg)}）")
+                rec("ok", f"系统 DNS 全部指向 TUN（{tun_dns_addr(cfg)}）")
     if cfgp_mode is not None:
         mode = cfgp_mode
         if mode & 0o077:
-            err(f"{cfgp.name} 权限是 {mode:03o}（含全部节点密码/uuid 明文，应为 600）—— 跑 proxyctl gen 修复")
+            rec("err", f"{cfgp.name} 权限是 {mode:03o}（含全部节点密码/uuid 明文，应为 600）—— 跑 proxyctl gen 修复")
             problems += 1
             fixes.append(("chmod", f"把 {cfgp.name} 收紧到 600"))
         else:
-            ok(f"{cfgp.name} 权限 {mode:03o}")
+            rec("ok", f"{cfgp.name} 权限 {mode:03o}")
     if pid and port_open(api):
         try:
             # 不带 secret 直接问：能通就说明 api 裸奔（同机任意进程可切节点）
             urllib.request.urlopen(f"http://127.0.0.1:{api}/version", timeout=3).read()
-            err(f"clash api（{api}）无需鉴权即可访问 —— 本机任意进程/网页可读写代理状态")
+            rec("err", f"clash api（{api}）无需鉴权即可访问 —— 本机任意进程/网页可读写代理状态")
             problems += 1
             fixes.append(("api", "给 clash api 加 secret（需要重启内核生效）"))
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
-                ok(f"clash api 需要鉴权（{api}）")
+                rec("ok", f"clash api 需要鉴权（{api}）")
             else:
-                warn(f"clash api 返回 {e.code}（{api}）")
+                rec("warn", f"clash api 返回 {e.code}（{api}）")
         except Exception:
-            warn(f"clash api 不可达（{api}）")
+            rec("warn", f"clash api 不可达（{api}）")
     if SYSPROXY_STATE.exists():
-        warn(f"存在系统代理备份 {SYSPROXY_STATE.name}：接管前的设置还没还原（proxyctl sysproxy off 会还原）")
+        rec("warn", f"存在系统代理备份 {SYSPROXY_STATE.name}：接管前的设置还没还原（proxyctl sysproxy off 会还原）")
         fixes.append(("sysproxy", "把系统代理还原到接管前的状态"))
     dom = [n["server"] for n in cfg["nodes"] if not is_ip(n["server"])]
     if dom:
@@ -1623,17 +1678,17 @@ def cmd_doctor(args):
                 d = json.loads(r.read().decode())
             ans = [a.get("data") for a in d.get("Answer", []) if a.get("type") == 1]
             if ans:
-                ok(f"引导 DoH 可解析节点域名：{dom[0]} → {', '.join(ans[:3])}")
+                rec("ok", f"引导 DoH 可解析节点域名：{dom[0]} → {', '.join(ans[:3])}")
             else:
-                warn(f"引导 DoH 未返回 {dom[0]} 的 A 记录（status={d.get('Status')}）")
+                rec("warn", f"引导 DoH 未返回 {dom[0]} 的 A 记录（status={d.get('Status')}）")
                 problems += 1
         except Exception as e:
-            warn(f"引导 DoH 查询失败：{e}")
+            rec("warn", f"引导 DoH 查询失败：{e}")
             problems += 1
     if log_mode is not None:
         lmode = log_mode
         if lmode & 0o077:
-            err(f"日志权限是 {lmode:03o}（日志含访问过的域名，应为 600）")
+            rec("err", f"日志权限是 {lmode:03o}（日志含访问过的域名，应为 600）")
             problems += 1
             fixes.append(("chmod", f"把 {LOG_PATH.name} 收紧到 600"))
         groups = log_errors()
@@ -1641,17 +1696,27 @@ def cmd_doctor(args):
         noise_n = sum(n for n, _s, noise in groups if noise)
         if real:
             top = real[0]
-            err(f"日志本次运行有 {sum(n for n, _s in real)} 条真实报错（{len(real)} 类），最多的一类：\n"
+            rec("err", f"日志本次运行有 {sum(n for n, _s in real)} 条真实报错（{len(real)} 类），最多的一类：\n"
                 f"    {top[0]}× {top[1][:160]}\n"
                 f"    {C_DIM}完整分类：{Path(__file__).name} log --errors{C_R}")
             problems += 1
         else:
-            ok("日志本次运行无真实报错")
+            rec("ok", "日志本次运行无真实报错")
         if noise_n:
-            info(f"另有 {noise_n} 条网络切换噪音（network unreachable / 无默认路由 等，内核自愈，不计入待处理）")
+            rec("info", f"另有 {noise_n} 条网络切换噪音（network unreachable / 无默认路由 等，内核自愈，不计入待处理）")
+    if getattr(args, "json", False):
+        # --json 必须只吐 JSON：上面的检查过程已经往 stdout 打了一堆人类可读的行，
+        # 脚本解析会炸。所以 json 模式改成把明细也塞进结构里，不混输出。
+        out(json.dumps({
+            "ok": problems == 0,
+            "problems": problems,
+            "fixable": [{"kind": k, "desc": d} for k, d in fixes],
+            "checks": checks,
+        }, ensure_ascii=False, indent=2))
+        return problems
     out()
     if problems:
-        warn(f"发现 {problems} 个待处理项")
+        rec("warn", f"发现 {problems} 个待处理项")
         if fixes:
             out(f"  可自动修复 {len(fixes)} 项：")
             for kind, desc in fixes:
@@ -1661,7 +1726,7 @@ def cmd_doctor(args):
             else:
                 out(f"  {C_DIM}跑 {Path(__file__).name} doctor --fix 自动处理{C_R}")
     else:
-        ok("体检通过")
+        rec("ok", "体检通过")
     return problems
 
 
@@ -2501,7 +2566,9 @@ def build_parser():
     sp.add_argument("--db", help="guiNDB.db 路径")
     sp.set_defaults(func=cmd_import)
 
-    sub.add_parser("list", help="列出节点").set_defaults(func=cmd_list)
+    sp = sub.add_parser("list", help="列出节点")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_list)
 
     sp = sub.add_parser("show", help="查看节点详情（脱敏）")
     sp.add_argument("node", nargs="?")
@@ -2531,7 +2598,9 @@ def build_parser():
     sp.add_argument("--no-test", action="store_true")
     sp.set_defaults(func=cmd_restart)
 
-    sub.add_parser("status", help="运行状态").set_defaults(func=cmd_status)
+    sp = sub.add_parser("status", help="运行状态")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_status)
 
     sub.add_parser("repair", help="TUN 没跑却把 DNS 指过去时自救（开机自动跑）").set_defaults(func=cmd_repair)
 
@@ -2542,6 +2611,7 @@ def build_parser():
 
     sp = sub.add_parser("test", help="延迟测试")
     sp.add_argument("nodes", nargs="*")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_test)
 
     sp = sub.add_parser("speed", help="下载测速")
@@ -2562,6 +2632,7 @@ def build_parser():
 
     sp = sub.add_parser("doctor", help="体检")
     sp.add_argument("--fix", action="store_true", help="自动修复可修项（权限/系统代理/DNS/规则集）")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_doctor)
     sp = sub.add_parser("disable", help="停用节点（不进 selector）")
     sp.add_argument("node")
