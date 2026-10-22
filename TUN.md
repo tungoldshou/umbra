@@ -71,19 +71,66 @@ TUN 模式下节点（VPS）**没有 IPv6 出口**。浏览器拿到 AAAA 记录
 
 ```py
 {"server": "remote", "domain": [...], "domain_suffix": [...]}   # proxy_domains 强制远程
-{"server": "remote", "rule_set": ["geosite-gfw"]}               # 被墙域名 → 远程 DNS
 {"server": "direct", "domain": [...], "domain_suffix": [...]}   # direct_domains 强制国内
+{"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}  # 广告
+{"server": "remote", "rule_set": ["geosite-gfw"]}               # 被墙域名 → 远程 DNS
 {"server": "direct", "rule_set": ["geosite-cn"]}                # 国内域名 → 国内 DNS
 ```
 
 `geosite-gfw` 必须排在 `geosite-cn` 之前：Google 系那 104 条域名同时被两个规则集收录，
 gfw 先判才能拿远程 DNS。路由层同理，`geosite-gfw → proxy` 也要排在 `geoip-cn`/`geosite-cn` 之前。
 
+显式名单（`proxy_domains`/`direct_domains`）一律排在规则集之前，广告拦截也排在显式名单之后：
+这样误杀时把域名加进名单就能放行。`direct_domains` 原先排在 gfw 之后，22:16 挪到 gfw 之前与路由层对齐；
+挪之前用临时内核实测现有 5 个域名（`opencode.ai`、`z.ai`、`zcode-ai.com`、`bigmodel.cn`、`chatglm.site`）
+都不在 gfw 列表里，解析结果不变。
+
 两个规则集有 30 条后缀重叠（`ldplayer.net`、`hiwifi.com`、`vpser.net`、`wujie.net` 等冷门域名），
 gfw 优先后这批域名改走代理。实测都能连上（部分站点本身已停止服务，与规则无关）。
 
 关键 CN 站不受影响：`www.baidu.com` / `www.qq.com` / `www.taobao.com` / `www.163.com` /
 `www.jd.com` / `www.bilibili.com` 的 gfw 命中均为 False。
+
+## 广告拦截：DNS 回 NXDOMAIN + 路由 reject（2026-10-22 22:16 加）
+
+`client.ad_block`（默认 `true`）开启后，`geosite-category-ads-all` 规则集同时挂到 DNS 和路由两层：
+
+```py
+# render_dns()：显式名单之后、geosite-gfw 之前
+{"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}
+# render_config() 路由：direct_domains 之后、block_quic 之前
+{"action": "reject", "rule_set": ["geosite-category-ads-all"]}
+```
+
+**为什么必须排在 `geosite-gfw` 之前**：实测 `adservice.google.com` 同时被 gfw 和 ads 两个规则集收录，
+排后面就会被 `gfw → remote` 先命中，广告域名照样解析成功、连接照样放行。
+
+**为什么排在显式名单之后**：误杀时把域名加进 `direct_domains`（国内站）或 `proxy_domains`（海外站）
+就能放行，不用关掉整个功能。
+
+DNS 直接回 NXDOMAIN（而不是 0.0.0.0），应用侧看到「域名不存在」；路由层再 reject 一次，
+兜住自带 DoH、或用了 DNS 缓存的 IP 的应用。规则集文件不存在时这两条规则自动跳过，不会阻塞启动。
+
+```bash
+# 关闭：nodes.json → client.ad_block: false
+./proxyctl rules update     # 刷新规则集（上游 2026-10 起不再发 .srs，自动回退到 geosite.db 导出）
+./proxyctl gen              # 重新生成 + sing-box check
+sudo ./proxyctl up --tun    # TUN 模式重启内核后才生效（会短暂断网）
+./proxyctl doctor           # 检查规则集是否就绪
+```
+
+`proxyctl status` 会显示广告拦截开关状态；`proxyctl doctor` 在开启但缺规则集时给警告。
+
+**规则集来源与覆盖差异**：`setup` 从 v2rayN 的 `bin/srss` 复制本地资产
+（`geosite-category-ads-all.srs` 约 1.2 MB，含 cnzz 这类国内广告联盟）；上游 SagerNet
+自 2026-10 起只发 `geosite.db`/`geoip.db`，`rules update` 会回退到
+`geosite export category-ads-all` + `rule-set compile`，生成约 8 KB 的 v2 列表——更权威但更窄
+（实测少了 cnzz 等国内条目）。体积骤降时 `rules update` 会提示；想恢复旧覆盖就重新
+`proxyctl setup`（从 v2rayN 拷回）或从备份恢复。`geosite-gfw` 在上游 db 里没有对应分类，
+只能保持 v2rayN 资产，`rules update` 不会覆盖它。
+
+局限：只按域名拦，拦不住纯 IP 广告、同域路径广告（`site.com/ads/...`），
+也可能误杀少数把统计域名当 API 的站点；遇到就用显式名单放行。
 
 ## 为什么规则顺序不能乱
 
@@ -103,7 +150,9 @@ python3 tests/test_tun.py
 覆盖：DNS 备份权限、备份防投毒、还原失败保留备份、`dns on` 校验返回值、
 启动失败不落盘、utun9 未建立时回滚、down 顺序、非 root 不动状态、
 TUN 下禁止开系统代理、pid 复用误判、规则顺序、DNS 分流（gfw 远程 DNS 在 cn 之前、
-proxy_domains 走远程）、路由优先级（gfw proxy 在 geoip-cn/geosite-cn 之前）、`repair` 两条分支。
+proxy_domains 走远程）、广告拦截（规则集加载、NXDOMAIN/reject 均排在 gfw 之前、
+显式名单放行、`ad_block=false` 全关、DNS `strategy=prefer_ipv4`）、
+路由优先级（gfw proxy 在 geoip-cn/geosite-cn 之前）、`repair` 两条分支。
 
 ## 已知边界
 

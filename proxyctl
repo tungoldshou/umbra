@@ -23,7 +23,7 @@
   proxyctl speed [--parallel 4]  单连接/多并发下载测速
   proxyctl tune [node]           自动寻找最佳 hysteria2 带宽声明并写回
   proxyctl doctor                体检（引导 DNS、端口、规则集、系统代理、日志报错）
-  proxyctl rules update          更新 geosite/geoip 规则集
+  proxyctl rules update          更新 geosite/geoip/广告规则集（.srs 下架时回退 geo db 导出）
   proxyctl log [-f]
   proxyctl agent install|uninstall|status   开机自启（launchd）
   proxyctl sub add <url> --name X     订阅管理（拉取→去重→实测→按延迟排序）
@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -121,6 +121,7 @@ DEFAULT_CFG = {
         "remote_dns": "https://cloudflare-dns.com/dns-query",
         "log_level": "warn",
         "cn_direct": True,
+        "ad_block": True,
         "block_quic": True,
         "direct_domains": ["opencode.ai", "z.ai", "zcode-ai.com", "bigmodel.cn", "chatglm.site"],
         "proxy_domains": ["googleapis.cn", "gstatic.com"],
@@ -384,17 +385,31 @@ def render_dns(cfg, nodes):
         # （实测 www.google.com → 157.240.7.20，那是 Facebook 的网段），
         # 解析一旦被污染，后面路由规则再想走代理也只能往污染 IP 上连。
         rules.append({"server": "remote", "domain": [d], "domain_suffix": [f".{d}"]})
+    for d in c.get("direct_domains") or []:
+        # 显式名单排在规则集判定之前：广告拦截误杀时把域名加进 direct_domains 即可放行；
+        # 这也是 direct_domains 从 geosite-gfw 之后挪到之前的原因（与路由层顺序一致）。
+        # 实测现有 5 个域名都不在 geosite-gfw 里，挪动不改变它们的解析结果。
+        rules.append({"server": "direct", "domain": [d], "domain_suffix": [f".{d}"]})
+    if "geosite-category-ads-all" in rs:
+        # 广告域名直接回「不存在」，应用拿不到广告服务器 IP。
+        # 必须排在 geosite-gfw 之前：实测 adservice.google.com 同时在 gfw 列表里，
+        # 排在后面就会先命中 gfw→remote，广告照样解析成功。
+        rules.append({"action": "predefined", "rcode": "NXDOMAIN",
+                      "rule_set": ["geosite-category-ads-all"]})
     if "geosite-gfw" in rs:
         # 被墙域名一律走远程 DNS，且必须排在 geosite-cn 之前：
         # Google 系域名被 geosite-cn 误收（104 条），落到国内 DNS 会拿到污染 IP。
         rules.append({"server": "remote", "rule_set": ["geosite-gfw"]})
-    for d in c.get("direct_domains") or []:
-        rules.append({"server": "direct", "domain": [d], "domain_suffix": [f".{d}"]})
     if "geosite-cn" in rs:
         # 国内域名用国内 DNS 解析：走 Cloudflare 会拿到海外 CDN 节点，直连过去反而慢
         # （实测千川 7.6s、compass 6.8s；国内 DNS 给的是本省电信节点）
         rules.append({"server": "direct", "rule_set": ["geosite-cn"]})
-    return {"servers": servers, "rules": rules, "final": "remote", "independent_cache": True}
+    dns = {"servers": servers, "rules": rules, "final": "remote", "independent_cache": True}
+    if tun.get("enabled") and tun.get("block_ipv6", True):
+        # AAAA 已在上面的 rules[0] 被空应答屏蔽；这里再声明 IPv4 优先，
+        # 让内核自己做域名解析时也只挑 A 记录，少一次 v6 失败重试。
+        dns["strategy"] = "prefer_ipv4"
+    return dns
 
 
 def rule_set_defs(cfg):
@@ -407,6 +422,10 @@ def rule_set_defs(cfg):
         want = ["geosite-private", "geosite-gfw", "geosite-cn", "geoip-cn"]
     elif True:
         want = ["geosite-private"]
+    if cfg["client"].get("ad_block", True):
+        # 广告域名用 reject 规则处理（DNS 回 NXDOMAIN + 路由 reject）。
+        # 文件不存在时会被下面的 exists() 跳过，不会阻塞主流程。
+        want.append("geosite-category-ads-all")
     defs = []
     for tag in want:
         p = have / f"{tag}.srs"
@@ -455,16 +474,21 @@ def render_config(cfg):
         {"outbound": "direct", "clash_mode": "Direct"},
         {"outbound": "proxy", "clash_mode": "Global"},
     ]
+    rs_defs = rule_set_defs(cfg)
+    rs = [d["tag"] for d in rs_defs]
     if c.get("proxy_domains"):
         rules.append({"outbound": "proxy", "domain": list(c["proxy_domains"]),
                       "domain_suffix": [f".{d}" for d in c["proxy_domains"]]})
     if c.get("direct_domains"):
         rules.append({"outbound": "direct", "domain": list(c["direct_domains"]),
                       "domain_suffix": [f".{d}" for d in c["direct_domains"]]})
+    if "geosite-category-ads-all" in rs:
+        # 路由层也 reject：应用自带 DoH 或硬编码广告服务器 IP 会绕过 DNS，
+        # 但只要还按域名连接（可嗅探），就能在这里拦住。放在显式名单之后，误杀可放行。
+        rules.append({"action": "reject", "rule_set": ["geosite-category-ads-all"]})
     if c.get("block_quic"):
         rules.append({"network": ["udp"], "port": [443], "action": "reject"})
     rules.append({"outbound": "direct", "ip_is_private": True})
-    rs = [d["tag"] for d in rule_set_defs(cfg)]
     if "geosite-private" in rs:
         rules.append({"outbound": "direct", "rule_set": ["geosite-private"]})
     if tun_on:
@@ -492,7 +516,7 @@ def render_config(cfg):
     route = {
         "default_domain_resolver": {"server": "direct"},
         "final": "proxy",
-        "rule_set": rule_set_defs(cfg),
+        "rule_set": rs_defs,
         "rules": rules,
     }
     if tun_on:
@@ -963,6 +987,11 @@ def cmd_status(args):
         out(f"  TUN 模式：{'%s已接管%s (utun9, DNS %s)' % (C_OK, C_R, tun_dns_addr(cfg)) if iface else '%s已配置但未生效%s（内核没起来或不是 root）' % (C_WARN, C_R)}")
         bad = dns_misconfigured(cfg)
         out(f"  系统 DNS：{'%s全部指向 TUN%s' % (C_OK, C_R) if not bad else '%s这些网卡没走 TUN: %s%s' % (C_WARN, bad, C_R)}")
+    if cfg["client"].get("ad_block", True):
+        ad_rs = "geosite-category-ads-all" in {d["tag"] for d in rule_set_defs(cfg)}
+        out(f"  广告拦截：{'%s开启%s（geosite-category-ads-all）' % (C_OK, C_R) if ad_rs else '%s开启但规则集缺失%s（proxyctl rules update）' % (C_WARN, C_R)}")
+    else:
+        out("  广告拦截：关闭")
 
 
 # --------------------------------------------------------------------------- 测试
@@ -1199,6 +1228,11 @@ def cmd_doctor(args):
         warn(f"规则集不全（只有 {rs}），国内直连会退化；跑 proxyctl rules update")
     else:
         ok(f"规则集：{', '.join(rs) or '无'}")
+    if c.get("ad_block", True):
+        if "geosite-category-ads-all" in rs:
+            ok("广告拦截：已开启（geosite-category-ads-all 规则集就绪）")
+        else:
+            warn("广告拦截已开启但缺少 geosite-category-ads-all.srs；跑 proxyctl rules update")
     port, api = eff_port(cfg), eff_api_port(cfg)
     pid = running_pid()
     pl = listener_pids(port)
@@ -1263,28 +1297,98 @@ def cmd_doctor(args):
         ok("体检通过")
 
 
+def _srs_ok(p):
+    try:
+        return p.exists() and p.stat().st_size > 100 and p.read_bytes()[:3] == b"SRS"
+    except OSError:
+        return False
+
+
+def _rules_from_db(core, d, tags, proxy):
+    """SagerNet 2026-10 起只发 geosite.db / geoip.db：回退到「导出分类 → 编译 .srs」。
+
+    只重写 tags 里的规则集，其他文件不动；返回成功导出的标签。
+    """
+    import tempfile
+    kinds = sorted({t.split("-", 1)[0] for t in tags})       # {"geosite","geoip"}
+    urls = {"geosite": "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite.db",
+            "geoip": "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip.db"}
+    done = []
+    with tempfile.TemporaryDirectory(prefix="proxyctl-rules-") as td:
+        td = Path(td)
+        dbs = {}
+        for kind in kinds:
+            p = td / f"{kind}.db"
+            cmd = ["curl", "-sfL", "--max-time", "300", "-o", str(p), urls[kind]]
+            if proxy:
+                cmd[1:1] = ["-x", proxy]
+            rc, o = sh(cmd, timeout=310)
+            if rc != 0 or not p.exists() or p.stat().st_size < 1_000_000:
+                warn(f"{kind}.db 下载失败（rc={rc}）：{o[:160]}")
+                return done
+            dbs[kind] = p
+        for tag in tags:
+            kind, cat = tag.split("-", 1)
+            src, dst = td / f"{tag}.json", td / f"{tag}.srs"
+            rc, o = sh([str(core), kind, "export", cat, "-f", str(dbs[kind]), "-o", str(src)], timeout=180)
+            if rc != 0 or not src.exists():
+                warn(f"{tag}：{kind}.db 导出失败（rc={rc}）：{o[:160]}")
+                continue
+            rc, o = sh([str(core), "rule-set", "compile", str(src), "-o", str(dst)], timeout=180)
+            if rc != 0 or not _srs_ok(dst):
+                warn(f"{tag}：rule-set compile 失败（rc={rc}）：{o[:160]}")
+                continue
+            target = d / f"{tag}.srs"
+            old_size = target.stat().st_size if target.exists() else 0
+            dst.replace(target)
+            new_size = target.stat().st_size
+            ok(f"{tag}.srs 已从 {kind}.db 导出（{new_size} B）")
+            if old_size and new_size * 2 < old_size:
+                warn(f"{tag}.srs 从 {old_size} B 缩到 {new_size} B，上游列表更窄；"
+                     f"想保留旧覆盖先备份 {target.name}")
+            done.append(tag)
+    return done
+
+
 def cmd_rules(args):
     if args.action != "update":
         die("用法：proxyctl rules update")
     cfg = load_cfg()
+    core = core_path(cfg)
     base = {"geosite-private": "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite-private.srs",
             "geosite-cn": "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite-cn.srs",
-            "geoip-cn": "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip-cn.srs"}
+            "geoip-cn": "https://github.com/SagerNet/sing-geoip/releases/latest/download/geoip-cn.srs",
+            "geosite-category-ads-all": "https://github.com/SagerNet/sing-geosite/releases/latest/download/geosite-category-ads-all.srs"}
     proxy = f"http://127.0.0.1:{eff_port(cfg)}" if running_pid() else None
     d = ASSETS / "srss"
     d.mkdir(parents=True, exist_ok=True)
+    failed = []
     for tag, url in base.items():
         tmp = d / f"{tag}.srs.new"
-        cmd = ["curl", "-sL", "--max-time", "60", "-o", str(tmp), url]
+        cmd = ["curl", "-sfL", "--max-time", "60", "-o", str(tmp), url]
         if proxy:
             cmd[1:1] = ["-x", proxy]
         rc, o = sh(cmd, timeout=70)
-        if rc == 0 and tmp.exists() and tmp.stat().st_size > 100 and tmp.read_bytes()[:3] == b"SRS":
+        if rc == 0 and _srs_ok(tmp):
+            size = tmp.stat().st_size
             tmp.replace(d / f"{tag}.srs")
-            ok(f"{tag}.srs 已更新（{tmp.stat().st_size if tmp.exists() else (d / f'{tag}.srs').stat().st_size} B）")
+            ok(f"{tag}.srs 已更新（{size} B）")
         else:
             tmp.unlink(missing_ok=True)
-            warn(f"{tag} 更新失败（rc={rc}）{'，先启动代理再试' if not proxy else ''}")
+            failed.append(tag)
+    if failed:
+        if not core.exists():
+            warn(f"直链下载失败（{', '.join(failed)}），且内核缺失，无法用 geo db 导出；先 proxyctl setup")
+        else:
+            info(f"直链已失效（上游只发 .db），回退到 geo db 导出：{', '.join(failed)}")
+            done = _rules_from_db(core, d, failed, proxy)
+            missing = [t for t in failed if t not in done]
+            if missing:
+                warn(f"这些规则集仍缺：{', '.join(missing)}")
+    # gfw 分类不在 SagerNet db 里，只在缺失时提示，绝不覆盖已有文件
+    if not (d / "geosite-gfw.srs").exists():
+        warn("geosite-gfw.srs 缺失；该分类上游未发布，请从 v2rayN 的 bin/srss 复制")
+    info("规则集更新完成；跑 proxyctl gen 重新生成配置，重启内核后生效")
 
 
 def cmd_log(args):

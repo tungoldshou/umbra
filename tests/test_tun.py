@@ -15,6 +15,7 @@ from importlib.machinery import SourceFileLoader
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
+sys.dont_write_bytecode = True   # 不给无扩展名的 proxyctl 留 __pycache__
 loader = SourceFileLoader("pc", str(ROOT / "proxyctl"))
 spec = importlib.util.spec_from_loader("pc", loader)
 pc = importlib.util.module_from_spec(spec)
@@ -294,6 +295,63 @@ check(i_gfw is not None and i_gfw < i_gsite, f"gfw proxy({i_gfw}) 在 geosite-cn
 rs_tags = [d["tag"] for d in pc.render_config(cfg)["route"]["rule_set"]]
 check("geosite-gfw" in rs_tags, f"cn_direct 时加载 geosite-gfw 规则集：{rs_tags}")
 
+# ---------------------------------------------------------------- 广告拦截
+print("\n[广告] 广告规则集加载、DNS/路由 reject 顺序、误杀放行、开关")
+check(pc.DEFAULT_CFG["client"].get("ad_block") is True, "DEFAULT_CFG 默认开启 ad_block")
+cfg_ad = pc.load_cfg()
+cfg_ad["client"].setdefault("tun", {})["enabled"] = True
+cfg_ad["client"]["ad_block"] = True
+rs_ad = [d["tag"] for d in pc.rule_set_defs(cfg_ad)]
+check("geosite-category-ads-all" in rs_ad, f"ad_block 时加载广告规则集：{rs_ad}")
+
+dns_ad = pc.render_dns(cfg_ad, pc.enabled_nodes(cfg_ad))["rules"]
+def _dns_idx_ad(pred):
+    return next((i for i, r in enumerate(dns_ad) if pred(r)), None)
+
+i_ads_dns = _dns_idx_ad(lambda r: r.get("action") == "predefined" and r.get("rcode") == "NXDOMAIN"
+                        and "geosite-category-ads-all" in (r.get("rule_set") or []))
+check(i_ads_dns is not None, "存在广告域名 → NXDOMAIN 的 DNS 规则")
+dd = cfg_ad["client"].get("direct_domains") or []
+i_dd_dns = _dns_idx_ad(lambda r: r.get("server") == "direct" and set(dd) & set(r.get("domain") or []))
+check(bool(dd) and i_dd_dns is not None and i_ads_dns is not None and i_dd_dns < i_ads_dns,
+      f"direct_domains 国内 DNS({i_dd_dns}) 在广告拦截({i_ads_dns}) 之前（误杀可放行）")
+i_gfw_ad = _dns_idx_ad(lambda r: "geosite-gfw" in (r.get("rule_set") or []) and r.get("server") == "remote")
+i_cn_ad = _dns_idx_ad(lambda r: "geosite-cn" in (r.get("rule_set") or []) and r.get("server") == "direct")
+check(i_gfw_ad is not None and i_ads_dns is not None and i_ads_dns < i_gfw_ad,
+      f"广告 DNS({i_ads_dns}) 在 gfw 远程 DNS({i_gfw_ad}) 之前（adservice 同时属于 gfw）")
+check(i_cn_ad is not None and i_ads_dns is not None and i_ads_dns < i_cn_ad,
+      f"广告 DNS({i_ads_dns}) 在 cn 国内 DNS({i_cn_ad}) 之前")
+
+route_ad = pc.render_config(cfg_ad)["route"]["rules"]
+i_ads_rt = next((i for i, r in enumerate(route_ad)
+                 if r.get("action") == "reject" and "geosite-category-ads-all" in (r.get("rule_set") or [])), None)
+check(i_ads_rt is not None, "存在广告域名 → reject 的路由规则")
+i_gfw_rt = next((i for i, r in enumerate(route_ad)
+                 if "geosite-gfw" in (r.get("rule_set") or []) and r.get("outbound") == "proxy"), None)
+i_geo_rt = next((i for i, r in enumerate(route_ad)
+                 if "geoip-cn" in (r.get("rule_set") or [])), None)
+check(i_ads_rt is not None and i_gfw_rt is not None and i_ads_rt < i_gfw_rt,
+      f"广告路由 reject({i_ads_rt}) 在 gfw proxy({i_gfw_rt}) 之前")
+check(i_ads_rt is not None and i_geo_rt is not None and i_ads_rt < i_geo_rt,
+      f"广告路由 reject({i_ads_rt}) 在 geoip-cn({i_geo_rt}) 之前")
+
+cfg_off = pc.load_cfg()
+cfg_off["client"]["ad_block"] = False
+rs_off = [d["tag"] for d in pc.rule_set_defs(cfg_off)]
+check("geosite-category-ads-all" not in rs_off, f"ad_block=false 不加载广告规则集：{rs_off}")
+dns_off = pc.render_dns(cfg_off, pc.enabled_nodes(cfg_off))["rules"]
+check(not any(r.get("action") == "predefined" and r.get("rcode") == "NXDOMAIN" for r in dns_off),
+      "ad_block=false 不生成广告 NXDOMAIN 规则")
+route_off = pc.render_config(cfg_off)["route"]["rules"]
+check(not any(r.get("action") == "reject" and "geosite-category-ads-all" in (r.get("rule_set") or [])
+              for r in route_off), "ad_block=false 不生成广告路由 reject 规则")
+
+dns_tun = pc.render_dns(cfg_ad, pc.enabled_nodes(cfg_ad))
+check(dns_tun.get("strategy") == "prefer_ipv4", "TUN+block_ipv6 时 DNS strategy=prefer_ipv4")
+cfg_v4 = pc.load_cfg()
+cfg_v4["client"].setdefault("tun", {})["enabled"] = False
+check("strategy" not in pc.render_dns(cfg_v4, pc.enabled_nodes(cfg_v4)), "非 TUN 不加 DNS strategy")
+
 # ---------------------------------------------------------------- repair
 print("\n[repair] TUN 没跑但 DNS 指过去 → 自救；TUN 在跑 → 不动")
 calls = isolate(dns={"Wi-Fi": ["172.19.0.2"], "Belkin USB-C LAN": ["172.19.0.2"]}, stub_dns=False)
@@ -307,6 +365,40 @@ set_tun(True)
 pc.utun_ready = lambda iface="utun9": False
 pc.cmd_repair(pc.build_parser().parse_args(["repair"]))
 check(pc._dns_now.get("Wi-Fi") == [], "TUN 缺失 → DNS 已还原")
+
+# ---------------------------------------------------------------- rules update
+print("\n[rules] 直链已下架 → 回退 geo db 导出；gfw 不凭空生成")
+tmp_rules = pathlib.Path(tempfile.mkdtemp(prefix="pc-rules-"))
+(tmp_rules / "nodes.json").write_text("{}")
+pc.CFG_PATH = tmp_rules / "nodes.json"
+pc.ASSETS = tmp_rules
+(tmp_rules / "srss").mkdir()
+(tmp_rules / "srss" / "geosite-private.srs").write_bytes(b"SRS\x02old")
+CORE = str(pc.core_path())
+
+
+def fake_rules_sh(cmd, timeout=30, check=False):
+    if cmd[0] == "curl":
+        out = pathlib.Path(cmd[cmd.index("-o") + 1])
+        if cmd[-1].endswith(".srs"):                  # 模拟上游 404（-f 直接失败）
+            return 22, "curl: (22) The requested URL returned error: 404"
+        out.write_bytes(b"db\n" * 600_000)            # 假 .db，过 1MB 门槛
+        return 0, ""
+    if cmd[0] == CORE and "export" in cmd:
+        pathlib.Path(cmd[cmd.index("-o") + 1]).write_text('{"version":2,"rules":[]}')
+        return 0, ""
+    if cmd[0] == CORE and "compile" in cmd:
+        pathlib.Path(cmd[cmd.index("-o") + 1]).write_bytes(b"SRS\x02" + b"x" * 200)
+        return 0, ""
+    return 1, f"unexpected cmd: {cmd}"
+
+
+pc.sh = fake_rules_sh
+pc.cmd_rules(pc.build_parser().parse_args(["rules", "update"]))
+for tag in ("geosite-private", "geosite-cn", "geoip-cn", "geosite-category-ads-all"):
+    p = tmp_rules / "srss" / f"{tag}.srs"
+    check(p.exists() and p.read_bytes()[:4] == b"SRS\x02", f"rules update 回退导出 {tag}.srs")
+check(not (tmp_rules / "srss" / "geosite-gfw.srs").exists(), "gfw 缺失只提示、不创建")
 
 print()
 if FAILS:

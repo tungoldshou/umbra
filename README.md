@@ -4,7 +4,7 @@ macOS 上的自建轻量代理客户端：sing-box 内核的前端，Python 单�
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.1.0（`./proxyctl -V`）
+- 版本：0.1.1（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -25,6 +25,18 @@ sudo ./proxyctl down         # 停止（会自动还原 DNS 与系统代理）
 > 本机当前是 TUN 接管模式（utun9，DNS 172.19.0.2）。TUN 模式下**不要**再开系统代理，
 > 否则流量会绕开 TUN 的 DNS 劫持；`proxyctl sysproxy on` 会直接拒绝。
 
+## DNS 分流与广告拦截
+
+DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理），国内域名走国内 DoH（阿里），
+`proxy_domains` / `direct_domains` 显式名单最优先。默认同时拦截广告/追踪域名
+（`geosite-category-ads-all`：DNS 回 NXDOMAIN + 路由 reject）。
+
+- 开关：`nodes.json` → `client.ad_block`（默认 `true`）
+- 误杀放行：加进 `client.direct_domains`（国内站）或 `client.proxy_domains`（海外站）
+- 生效：`./proxyctl gen` 后重启（TUN 模式 `sudo ./proxyctl up --tun`，会短暂断网）
+- 规则集刷新：`./proxyctl rules update`（上游 2026-10 起 `.srs` 直链下架，自动回退到 `geosite.db` 导出；导出的 ads 列表比 `setup` 自带的 v2rayN 版窄，体积骤降时会提示）
+- 细节与坑：[TUN.md](TUN.md) 的「广告拦截」「DNS 分流」两节
+
 ## 常用命令
 
 | 命令 | 作用 |
@@ -39,7 +51,7 @@ sudo ./proxyctl down         # 停止（会自动还原 DNS 与系统代理）
 | `proxyctl speed [--parallel 4]` | 单连接 / 多并发下载测速 |
 | `proxyctl tune [node]` | 实测 hysteria2 的 up/down_mbps 最优值并写回 nodes.json |
 | `proxyctl doctor` | 体检 |
-| `proxyctl rules update` | 更新 geosite/geoip 规则集 |
+| `proxyctl rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出） |
 | `proxyctl dns state / on / off` | 系统 DNS 指向 TUN / 还原（TUN 排障用） |
 | `proxyctl repair` | TUN 没跑但 DNS 仍指向 TUN 时自救（登录时自动跑） |
 | `proxyctl agent install` | 安装“登录即 `proxyctl up`”的开机自启（`com.local.proxyctl`） |
@@ -54,8 +66,12 @@ subs.json               订阅列表（不入库）
 bin/sing-box            内核二进制（39M，不入库；proxyctl setup 从 v2rayN 目录复制）
 assets/srss/*.srs       geosite/geoip 规则集（不入库；proxyctl rules update 生成）
 runtime/                config.json、pid、日志、cache.db、DNS/系统代理备份（不入库）
-backups/                本机数据备份（不入库）
+backups/                本机数据/旧版本归档（root/、runtime/ 分目录；不入库）
 launchd/                守护任务模板（__ROOT__ 占位）+ install.sh
+watchdog.py             看门狗：当前节点挂了自动切换，全挂则刷新节点列表
+monitor-vps.py          VPS 流量/服务健康/线路延迟巡检
+refresh-free-nodes.py   免费节点订阅刷新
+subcmd.py               订阅管理实现（proxyctl sub 调用）
 tests/test_tun.py       TUN/DNS 防泄漏补丁的回归测试（全部打桩，不碰真系统）
 TUN.md                  TUN / DNS 接管的设计与踩坑记录
 ```
@@ -87,7 +103,7 @@ bash launchd/install.sh uninstall # 全部卸载
 ## 维护
 
 ```bash
-./proxyctl rules update          # 规则集过期时
+./proxyctl rules update          # 规则集过期时（含广告规则集，自动走 geo db 导出）
 ./proxyctl tune                  # 换了线路/服务端后重测 hysteria2 带宽
 ./proxyctl sub update --all      # 订阅节点更新
 python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
@@ -106,6 +122,14 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `nodes.json`、`subs.json`、`free-nodes/` 含节点凭据 / 订阅地址，已在 `.gitignore` 中排除，**不要提交**。
 - `runtime/` 内有生成的 config、日志、DNS 备份，同样不入库。
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
+
+## 更新记录
+
+- **0.1.1**（2026-10-22）：DNS 分流细化（`direct_domains` 提到 `geosite-gfw` 之前，与路由层对齐）；
+  新增广告拦截 `client.ad_block`（默认开：DNS 回 NXDOMAIN + 路由 reject，误杀可用显式名单放行）；
+  TUN + `block_ipv6` 时 DNS `strategy=prefer_ipv4`；`rules update` 在 `.srs` 直链下架时回退 geo db 导出；
+  补广告拦截 / 规则集回退的回归测试；旧版本与旧节点备份归档到 `backups/{root,runtime}/`。
+- **0.1.0**：TUN/DNS 防泄漏、系统代理、节点热切换、订阅管理、测速与带宽调参、launchd 守护任务。
 
 ## 迁移记录
 
