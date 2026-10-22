@@ -55,7 +55,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -66,6 +66,9 @@ LOG_KEEP = 7                     # 按天归档，保留最近 7 份
 OVERRIDE_PATH = RUNTIME / "overrides.json"
 SYSPROXY_STATE = RUNTIME / "sysproxy_backup.json"
 API_SECRET_PATH = RUNTIME / "api_secret"
+SUBS_PATH = ROOT / "subs.json"
+BACKUP_DIR = ROOT / "backups"
+BACKUP_KEEP = 10                 # 默认保留最近 10 份归档
 AGENT_LABEL = "com.zc.proxyctl.autostart"
 AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 LAUNCH_DIR = Path.home() / "Library" / "LaunchAgents"
@@ -2068,6 +2071,21 @@ def _apply_domain_change(cfg, domains, to_proxy):
     return changed
 
 
+def _domain_change_reply(args, changed, to_proxy, already):
+    """allow/deny 的统一输出（含 --json）。"""
+    key = "proxy_domains" if to_proxy else "direct_domains"
+    label = "走代理" if to_proxy else "直连"
+    if getattr(args, "json", False):
+        out(json.dumps({"ok": True, "action": key, "changed": changed,
+                        "unchanged": already}, ensure_ascii=False))
+        return
+    if not changed:
+        info(f"这些域名已经{label}了，无需改动")
+        return
+    for d in changed:
+        ok(f"{label}：{d}")
+
+
 def cmd_allow(args):
     """让域名走代理（与 deny 互斥）。"""
     cfg = load_cfg()
@@ -2075,13 +2093,12 @@ def cmd_allow(args):
     if not domains:
         die("没有有效域名")
     changed = _apply_domain_change(cfg, domains, to_proxy=True)
-    if not changed:
-        info("这些域名已经走代理了，无需改动")
-        return
-    save_cfg(cfg)
-    for d in changed:
-        ok(f"走代理：{d}")
-    _after_domain_change(args, cfg)
+    already = [d for d in domains if d not in changed]
+    if changed:
+        save_cfg(cfg)
+    _domain_change_reply(args, changed, True, already)
+    if changed:
+        _after_domain_change(args, cfg)
 
 
 def cmd_deny(args):
@@ -2091,24 +2108,27 @@ def cmd_deny(args):
     if not domains:
         die("没有有效域名")
     changed = _apply_domain_change(cfg, domains, to_proxy=False)
-    if not changed:
-        info("这些域名已经直连了，无需改动")
-        return
-    save_cfg(cfg)
-    for d in changed:
-        ok(f"直连：{d}")
-    _after_domain_change(args, cfg)
+    already = [d for d in domains if d not in changed]
+    if changed:
+        save_cfg(cfg)
+    _domain_change_reply(args, changed, False, already)
+    if changed:
+        _after_domain_change(args, cfg)
 
 
 def cmd_route(args):
     """查看/清空显式分流名单。"""
     cfg = load_cfg()
     c = cfg["client"]
+    as_json = getattr(args, "json", False)
     if args.action == "clear":
         c["proxy_domains"] = []
         c["direct_domains"] = []
         save_cfg(cfg)
-        ok("已清空显式分流名单")
+        if as_json:
+            out(json.dumps({"ok": True, "action": "clear"}, ensure_ascii=False))
+        else:
+            ok("已清空显式分流名单")
         _after_domain_change(args, cfg)
         return
     if args.action == "rm":
@@ -2120,22 +2140,34 @@ def cmd_route(args):
                 (removed.append(x) if x in domains else keep.append(x))
             c[key] = keep
         if not removed:
-            info("名单里没有这些域名")
+            if as_json:
+                out(json.dumps({"ok": True, "action": "rm", "removed": []}, ensure_ascii=False))
+            else:
+                info("名单里没有这些域名")
             return
         save_cfg(cfg)
-        for d in removed:
-            ok(f"已移除：{d}")
+        if as_json:
+            out(json.dumps({"ok": True, "action": "rm", "removed": removed}, ensure_ascii=False))
+        else:
+            for d in removed:
+                ok(f"已移除：{d}")
         _after_domain_change(args, cfg)
         return
+    proxy = c.get("proxy_domains") or []
+    direct = c.get("direct_domains") or []
+    if as_json:
+        out(json.dumps({"ok": True, "proxy_domains": proxy,
+                        "direct_domains": direct}, ensure_ascii=False))
+        return
     out(f"\n{C_OK}走代理{C_R}（proxy_domains）：")
-    for d in (c.get("proxy_domains") or []):
+    for d in proxy:
         out(f"  {d}")
-    if not c.get("proxy_domains"):
+    if not proxy:
         info("  （空）")
     out(f"\n{C_OK}直连{C_R}（direct_domains）：")
-    for d in (c.get("direct_domains") or []):
+    for d in direct:
         out(f"  {d}")
-    if not c.get("direct_domains"):
+    if not direct:
         info("  （空）")
 
 
@@ -2216,15 +2248,21 @@ def cmd_explain(args):
     """
     cfg = load_cfg()
     domains = args.domain
+    as_json = getattr(args, "json", False)
     tun_on = bool(cfg["client"].get("tun", {}).get("enabled"))
     rs_defs = rule_set_defs(cfg)
     rules = build_rules(cfg, tun_on, [d["tag"] for d in rs_defs])
     cur = active_node(cfg)
     exit_desc = f"{cur['name']} ({cur['type']} {cur['server']}:{cur['port']})"
     cache = {}
+    report = []
     for domain in domains:
-        out(f"\n=== {domain} ===")
+        if not as_json:
+            out(f"\n=== {domain} ===")
         decided = False
+        entry = {"domain": domain, "matched": False, "rule_index": None,
+                 "reason": "", "action": "", "outbound": "", "exit": exit_desc,
+                 "verdict": ""}
         for idx, r in enumerate(rules):
             why = _domain_hit(r, domain)
             if not why and r.get("rule_set"):
@@ -2238,26 +2276,38 @@ def cmd_explain(args):
             ob = r.get("outbound")
             if act == "reject":
                 verdict = f"{C_R}拒绝（广告/多播/ipv6 拦截）{C_R}"
+                plain = "拒绝（广告/多播/ipv6 拦截）"
             elif act == "hijack-dns":
-                verdict = "DNS 劫持到内核"
+                verdict = plain = "DNS 劫持到内核"
             elif act == "sniff":
-                verdict = "仅嗅探（不决定出口）"
+                verdict = plain = "仅嗅探（不决定出口）"
             elif ob == "proxy":
                 verdict = f"{C_OK}走代理{C_R} → {exit_desc}"
+                plain = f"走代理 → {exit_desc}"
             elif ob == "direct":
                 verdict = f"{C_OK}直连{C_R}（不走代理）"
+                plain = "直连（不走代理）"
             else:
-                verdict = str(act or ob)
+                verdict = plain = str(act or ob)
             if act == "sniff":
                 # sniff 对每个域名都命中，只作为上下文提一下，不当作最终判定
-                info(f"  规则 #{idx}: 嗅探协议（所有流量都会经过）")
+                if not as_json:
+                    info(f"  规则 #{idx}: 嗅探协议（所有流量都会经过）")
                 continue
-            out(f"  命中规则 #{idx}：{why}")
-            out(f"  判定：{verdict}")
+            if not as_json:
+                out(f"  命中规则 #{idx}：{why}")
+                out(f"  判定：{verdict}")
+            entry.update(matched=True, rule_index=idx, reason=why,
+                         action=act or "", outbound=ob or "", verdict=plain)
             decided = True
             break
         if not decided:
-            out(f"  没有命中任何域名规则 → 走 {C_OK}默认 final{C_R} → {exit_desc}")
+            if not as_json:
+                out(f"  没有命中任何域名规则 → 走 {C_OK}默认 final{C_R} → {exit_desc}")
+            entry["verdict"] = f"默认 final → {exit_desc}"
+        report.append(entry)
+    if as_json:
+        out(json.dumps({"ok": True, "exit": exit_desc, "results": report}, ensure_ascii=False))
 
 
 def cmd_log(args):
@@ -2508,6 +2558,11 @@ def cmd_switch(args):
     OVERRIDE_PATH.write_text(json.dumps(ov))
     cfg["active"] = n["name"]
     save_cfg(cfg)
+    if getattr(args, "json", False):
+        d = None if getattr(args, "no_test", False) else delay_test(n["name"])
+        out(json.dumps({"ok": True, "node": n["name"], "server": n["server"],
+                        "type": n["type"], "delay": d}, ensure_ascii=False))
+        return
     if not getattr(args, "quiet", False):
         ok(f"已切到 {n['name']} ({n['server']})")
         if not getattr(args, "no_test", False):
@@ -2586,6 +2641,184 @@ def cmd_sub(args):
     return subcmd.main(args, sys.modules[__name__])
 
 
+def _backup_items():
+    """要归档的本机数据：节点、订阅、运行时配置。
+
+    runtime/ 里只挑配置类文件，不打包内核日志和 cache.db（体积大且无恢复价值）。
+    """
+    items = []
+    for p in (CFG_PATH, SUBS_PATH):
+        if p.exists():
+            items.append(p)
+    for name in ("config.json", "overrides.json", "api_secret",
+                 "dns_backup.json", "sysproxy_backup.json", "stats.json"):
+        p = RUNTIME / name
+        if p.exists():
+            items.append(p)
+    return items
+
+
+def _rel(p):
+    """归档内的名字：仓库内用相对路径，仓库外按 RUNTIME/ 归属推断。"""
+    p = Path(p)
+    try:
+        return p.relative_to(ROOT)
+    except ValueError:
+        pass
+    try:
+        # 测试或临时目录场景：runtime 下的文件仍记成 runtime/xxx
+        return Path("runtime") / p.relative_to(RUNTIME)
+    except ValueError:
+        return Path(p.name)
+
+
+def backup_list():
+    """按时间倒序返回 backups/ 下的归档。"""
+    if not BACKUP_DIR.exists():
+        return []
+    return sorted(BACKUP_DIR.glob("proxyctl-*.tar.gz"), reverse=True)
+
+
+def cmd_backup(args):
+    """把本机数据归档到 backups/。"""
+    import tarfile
+    items = _backup_items()
+    if not items:
+        die("没有可归档的文件（先跑 proxyctl setup / import）")
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = BACKUP_DIR / f"proxyctl-{stamp}.tar.gz"
+    # 同一秒内连续备份（例如 restore 前自动备份）不能互相覆盖：
+    # 覆盖会把用户正在还原的那份归档写坏，加序号避开。
+    n = 1
+    while dest.exists():
+        dest = BACKUP_DIR / f"proxyctl-{stamp}-{n}.tar.gz"
+        n += 1
+    try:
+        # 归档里有节点凭据和 api secret，权限必须收紧
+        fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            with tarfile.open(fileobj=fh, mode="w:gz") as tf:
+                for p in items:
+                    # 用相对仓库根目录的名字存，还原时不受绝对路径影响
+                    tf.add(str(p), arcname=str(_rel(p)))
+        os.chmod(dest, 0o600)
+    except Exception as e:  # noqa: BLE001
+        if dest.exists():
+            dest.unlink()
+        die(f"归档失败：{e}")
+    size = dest.stat().st_size
+    keep = getattr(args, "keep", None) or BACKUP_KEEP
+    old = backup_list()[keep:]
+    for p in old:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    quiet = getattr(args, "quiet", False)
+    if getattr(args, "json", False):
+        if not quiet:
+            out(json.dumps({"ok": True, "path": str(dest),
+                            "files": [str(_rel(p)) for p in items],
+                            "size": size, "pruned": [p.name for p in old]}, ensure_ascii=False))
+        return
+    if quiet:
+        return
+    ok(f"已归档 {len(items)} 个文件 → {_rel(dest)}（{_fmt_bytes(size)}）")
+    if old:
+        info(f"清理旧归档 {len(old)} 份，保留最近 {keep} 份")
+
+
+def _unrel(name):
+    """归档内的名字 → 本机实际路径；不安全的路径返回 None。
+
+    `runtime/xxx` 映射到 RUNTIME，其余映射到 ROOT；两条路径都必须落在各自根内，
+    防止归档里带 `../` 把文件写到仓库外。
+    """
+    rel = Path(name)
+    if rel.is_absolute():
+        return None
+    if rel.parts and rel.parts[0] == "runtime":
+        base, sub = RUNTIME, Path(*rel.parts[1:])
+    else:
+        base, sub = ROOT, rel
+    dest = (base / sub).resolve()
+    if not str(dest).startswith(str(base.resolve()) + os.sep):
+        return None
+    return dest
+
+
+def cmd_restore(args):
+    """列出备份，或从备份还原。"""
+    import tarfile
+    as_json = getattr(args, "json", False)
+    arch = backup_list()
+    if getattr(args, "list", False) or not getattr(args, "file", None):
+        if as_json:
+            out(json.dumps({"ok": True, "backups": [
+                {"name": p.name, "size": p.stat().st_size,
+                 "time": datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")}
+                for p in arch]}, ensure_ascii=False))
+            return
+        if not arch:
+            info("还没有任何备份（proxyctl backup 生成）")
+            return
+        out(f"\n{C_OK}备份列表{C_R}（{_rel(BACKUP_DIR)}/）：")
+        for p in arch:
+            st = p.stat()
+            when = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            out(f"  {when}  {_fmt_bytes(st.st_size):>8}  {p.name}")
+        return
+    target = Path(args.file)
+    if not target.is_absolute():
+        cand = BACKUP_DIR / args.file
+        target = cand if cand.exists() else ROOT / args.file
+    if not target.exists():
+        die(f"找不到备份文件：{args.file}")
+    # 还原前先给当前状态留一份，避免还原错了没法回头
+    try:
+        cmd_backup(argparse.Namespace(keep=None, json=as_json, quiet=True))
+    except SystemExit:
+        warn("当前状态备份失败（可能没有可归档文件），继续还原")
+    restored = []
+    try:
+        with tarfile.open(str(target), "r:gz") as tf:
+            for m in tf.getmembers():
+                dest = _unrel(m.name)
+                if dest is None:
+                    warn(f"跳过可疑路径：{m.name}")
+                    continue
+                if not m.isfile():
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(m)
+                if src is None:
+                    continue
+                data = src.read()
+                mode = 0o600 if (dest.suffix == ".json" or dest.name == "api_secret") else 0o644
+                # 走 os.open 直接落盘：secure_write 只收文本，这里要保持字节原样
+                fd = os.open(str(dest), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+                try:
+                    os.write(fd, data)
+                finally:
+                    os.close(fd)
+                try:
+                    os.chmod(dest, mode)
+                except OSError:
+                    pass
+                restored.append(m.name)
+    except Exception as e:  # noqa: BLE001
+        die(f"还原失败：{e}")
+    if getattr(args, "json", False):
+        out(json.dumps({"ok": True, "file": str(target), "restored": restored}, ensure_ascii=False))
+        return
+    for name in restored:
+        ok(f"已还原：{name}")
+    if restored:
+        info("跑 proxyctl gen 重新生成配置；内核在跑的话需要 proxyctl restart 才生效")
+
+
+
 def build_parser():
     p = argparse.ArgumentParser(prog="proxyctl", description="自建轻量代理客户端（sing-box 前端）")
     p.add_argument("-V", "--version", action="version", version=f"proxyctl {VERSION}")
@@ -2638,6 +2871,7 @@ def build_parser():
     sp = sub.add_parser("switch", help="热切换节点")
     sp.add_argument("node")
     sp.add_argument("--no-test", action="store_true")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_switch)
 
     sp = sub.add_parser("test", help="延迟测试")
@@ -2704,12 +2938,14 @@ def build_parser():
     sp.add_argument("domain", nargs="+")
     sp.add_argument("--no-gen", action="store_true", help="只改名单，不重新生成配置")
     sp.add_argument("--restart", action="store_true", help="改完立即重启内核生效")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_allow)
 
     sp = sub.add_parser("deny", help="让域名直连（写入 direct_domains）")
     sp.add_argument("domain", nargs="+")
     sp.add_argument("--no-gen", action="store_true", help="只改名单，不重新生成配置")
     sp.add_argument("--restart", action="store_true", help="改完立即重启内核生效")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_deny)
 
     sp = sub.add_parser("route", help="查看/清理显式分流名单")
@@ -2717,10 +2953,12 @@ def build_parser():
     sp.add_argument("domain", nargs="*")
     sp.add_argument("--no-gen", action="store_true")
     sp.add_argument("--restart", action="store_true")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_route)
 
     sp = sub.add_parser("explain", help="解释域名会走哪条规则/哪个出口")
     sp.add_argument("domain", nargs="+", help="一个或多个域名，例如 www.google.com baidu.com")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_explain)
 
     sp = sub.add_parser("log", help="查看日志")
@@ -2736,6 +2974,17 @@ def build_parser():
     # launchd 内部入口，一般不用手动跑
     sp = sub.add_parser("autostart", help="（launchd 内部）开机自动拉起内核")
     sp.set_defaults(func=cmd_autostart)
+
+    sp = sub.add_parser("backup", help="归档本机数据到 backups/")
+    sp.add_argument("--keep", type=int, help=f"保留最近几份（默认 {BACKUP_KEEP}）")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_backup)
+
+    sp = sub.add_parser("restore", help="列出/还原备份")
+    sp.add_argument("file", nargs="?", help="备份文件名（省略则列出全部）")
+    sp.add_argument("-l", "--list", action="store_true", help="列出所有备份")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_restore)
 
     sp = sub.add_parser("sub", help="订阅管理（拉取→去重→实测→排序）")
     ssp = sp.add_subparsers(dest="sub_cmd", required=True)

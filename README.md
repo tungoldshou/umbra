@@ -4,7 +4,7 @@ macOS 上的自建轻量代理客户端：sing-box 内核的前端，Python 单�
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.2.0（`./proxyctl -V`）
+- 版本：0.2.1（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -61,7 +61,8 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出） |
 | `proxyctl dns state / on / off` | 系统 DNS 指向 TUN / 还原（TUN 排障用） |
 | `proxyctl repair` | TUN 没跑但 DNS 仍指向 TUN 时自救（登录时自动跑） |
-| `proxyctl agent install` | 安装“登录即 `proxyctl up`”的开机自启（`com.local.proxyctl`） |
+| `proxyctl backup [--keep N]` | 归档 nodes.json / subs.json / runtime 配置到 `backups/`（默认留 10 份） |
+| `proxyctl restore [--list\|<文件>]` | 列出备份 / 从备份还原（还原前会自动再备份一次） |
 | `proxyctl sub add/update/list` | 订阅管理（拉取→去重→实测→排序） |
 
 ## 目录结构
@@ -73,7 +74,7 @@ subs.json               订阅列表（不入库）
 bin/sing-box            内核二进制（39M，不入库；proxyctl setup 从 v2rayN 目录复制）
 assets/srss/*.srs       geosite/geoip 规则集（不入库；proxyctl rules update 生成）
 runtime/                config.json、pid、日志、cache.db、DNS/系统代理备份（不入库）
-backups/                本机数据/旧版本归档（root/、runtime/ 分目录；不入库）
+backups/                proxyctl backup 的归档（tar.gz，含 nodes/subs/runtime 配置；不入库）
 launchd/                守护任务模板（__ROOT__ 占位）+ install.sh
 watchdog.py             看门狗：当前节点挂了自动切换，全挂则刷新节点列表
 monitor-vps.py          VPS 流量/服务健康/线路延迟巡检
@@ -140,6 +141,19 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+- **0.2.1**（2026-10-23）：补齐遗留项。
+  - 新增 `proxyctl backup` / `proxyctl restore`：把 `nodes.json`、`subs.json` 和
+    `runtime/` 下的配置类文件打成 `backups/proxyctl-<时间戳>.tar.gz`（0600，默认留 10 份）。
+    `restore` 会先自动备份当前状态再还原，并拒绝归档里的 `../` 路径穿越。
+    README 此前声称有 `backups/` 归档但代码里根本没实现，这次补上。
+  - `explain` / `route` / `allow` / `deny` / `switch` 补 `--json`（此前只有
+    `status` / `list` / `test` / `doctor` / `stats` 支持，脚本化时这几个命令只能解析文本）。
+  - `subcmd.py` 不再硬依赖 PyYAML：内置 `mini_yaml_load()` 兜底解析 Clash 订阅的
+    YAML 子集（嵌套映射、`- ` 列表、行内 `[a,b]` / `{k: v}`、引号标量、注释），
+    输出与 `yaml.safe_load` 一致。装了就仍用 PyYAML。修掉 README「零第三方依赖」的自相矛盾。
+  - 修 `backup` 同一秒内连续调用会互相覆盖归档的问题（`restore` 前的自动备份会踩到）。
+  - 修 README 命令表里 `agent install` 重复且描述停留在已废弃的 `com.local.proxyctl`。
 
 - **0.2.0**（2026-10-23）：新命令 + 规则加固。
   - `proxyctl explain <域名>`：解释域名命中哪条规则、走代理还是直连。与真实配置共用

@@ -10,7 +10,9 @@ import os
 import pathlib
 import stat
 import sys
+import tarfile
 import tempfile
+import time
 from importlib.machinery import SourceFileLoader
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -731,9 +733,189 @@ for tag in ("geosite-private", "geosite-cn", "geoip-cn", "geosite-category-ads-a
     check(p.exists() and p.read_bytes()[:4] == b"SRS\x02", f"rules update 回退导出 {tag}.srs")
 check(not (tmp_rules / "srss" / "geosite-gfw.srs").exists(), "gfw 缺失只提示、不创建")
 
+# ---------------------------------------------------------------- F26 backup/restore
+print("\n[F26] backup / restore")
+tmp_bk = pathlib.Path(tempfile.mkdtemp(prefix="pc-bk-"))
+isolate()
+# restore 会把归档写回 ROOT/RUNTIME，测试必须把这两个根也指到临时目录，
+# 否则会覆盖真实的 nodes.json（踩过一次：测试把仓库里的 nodes.json 写成了 {}）
+pc.ROOT = tmp_bk
+pc.RUNTIME = tmp_bk / "runtime"
+pc.RUNTIME.mkdir(parents=True, exist_ok=True)
+pc.BACKUP_DIR = tmp_bk / "backups"
+pc.CFG_PATH = tmp_bk / "nodes.json"
+pc.SUBS_PATH = tmp_bk / "subs.json"
+pc.CFG_PATH.write_text(json.dumps({"nodes": [], "client": {}}))
+pc.SUBS_PATH.write_text(json.dumps({"subs": []}))
+(pc.RUNTIME / "config.json").write_text('{"x":1}')
+(pc.RUNTIME / "overrides.json").write_text('{"active":"a"}')
+(pc.RUNTIME / "api_secret").write_text("s3cret")
+(pc.RUNTIME / "sing-box.log").write_text("x" * 1000)   # 日志不该进归档
+(pc.RUNTIME / "cache.db").write_text("y" * 1000)       # cache 不该进归档
+
+names = {p.name for p in pc._backup_items()}
+check("config.json" in names, "归档清单含 runtime/config.json")
+check("api_secret" in names, "归档清单含 api_secret")
+check("sing-box.log" not in names, "日志不进归档")
+check("cache.db" not in names, "cache.db 不进归档")
+
+pc.cmd_backup(pc.build_parser().parse_args(["backup"]))
+arch = pc.backup_list()
+check(len(arch) == 1, "生成 1 份归档")
+check((arch[0].stat().st_mode & 0o777) == 0o600, "归档权限 0600（含凭据）")
+with tarfile.open(str(arch[0]), "r:gz") as tf:
+    members = tf.getnames()
+check("nodes.json" in members, "归档含 nodes.json")
+check("runtime/api_secret" in members, "归档含 runtime/api_secret")
+check(not any("sing-box.log" in m for m in members), "归档不含日志")
+
+# 保留策略：连续备份超过 keep 时只留最近的
+for _ in range(3):
+    time.sleep(1.05)   # 文件名按秒，避免同名
+    pc.cmd_backup(pc.build_parser().parse_args(["backup", "--keep", "2"]))
+check(len(pc.backup_list()) == 2, "backup --keep 2 只留 2 份")
+
+# 同一秒内连续备份不能互相覆盖（restore 前的自动备份会踩到）
+n_before = len(pc.backup_list())
+pc.cmd_backup(pc.build_parser().parse_args(["backup", "--keep", "99"]))
+pc.cmd_backup(pc.build_parser().parse_args(["backup", "--keep", "99"]))
+check(len(pc.backup_list()) == n_before + 2, "同一秒内连续备份生成两份不同归档")
+
+# 还原：把 config.json 改坏再从归档恢复
+target = pc.backup_list()[0]
+with tarfile.open(str(target), "r:gz") as tf:
+    good = tf.extractfile("runtime/config.json").read().decode()
+(pc.RUNTIME / "config.json").write_text('{"broken":true}')
+pc.cmd_restore(pc.build_parser().parse_args(["restore", target.name]))
+check((pc.RUNTIME / "config.json").read_text() == good, "restore 把 config.json 还原成归档内容")
+check((pc.RUNTIME / "config.json").stat().st_mode & 0o777 == 0o600, "还原后的 json 权限 0600")
+check((pc.RUNTIME / "api_secret").read_text() == "s3cret", "还原后的 api_secret 内容正确")
+
+# 路径穿越防护
+import io as _io
+evil = tmp_bk / "evil.tar.gz"
+with tarfile.open(str(evil), "w:gz") as tf:
+    data = b"pwned"
+    ti = tarfile.TarInfo("../../../../tmp/pc-evil-escape.txt")
+    ti.size = len(data)
+    tf.addfile(ti, _io.BytesIO(data))
+pc.cmd_restore(pc.build_parser().parse_args(["restore", str(evil)]))
+check(not pathlib.Path("/tmp/pc-evil-escape.txt").exists(), "restore 拒绝 ../ 路径穿越")
+
+# ---------------------------------------------------------------- F27 新增 --json
+print("\n[F27] --json 输出")
+isolate()
+pc.CFG_PATH.write_text(json.dumps({
+    "active": "n1",
+    "client": {"proxy_domains": ["a.com"], "direct_domains": ["b.com"]},
+    "nodes": [{"name": "n1", "type": "ss", "server": "1.1.1.1", "port": 8388,
+               "cipher": "aes-128-gcm", "password": "p"}],
+}))
+
+
+def grab(fn, args):
+    import contextlib
+    buf = _io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            fn(pc.build_parser().parse_args(args))
+        except SystemExit:
+            pass
+    return buf.getvalue()
+
+
+o = grab(pc.cmd_route, ["route", "--json"])
+d = json.loads(o.strip().splitlines()[-1])
+check(d["proxy_domains"] == ["a.com"], "route --json 输出 proxy_domains")
+check(d["direct_domains"] == ["b.com"], "route --json 输出 direct_domains")
+
+o = grab(pc.cmd_allow, ["allow", "c.com", "--json", "--no-gen"])
+d = json.loads(o.strip().splitlines()[-1])
+check(d["changed"] == ["c.com"] and d["action"] == "proxy_domains", "allow --json 报告变更")
+
+o = grab(pc.cmd_deny, ["deny", "d.com", "--json", "--no-gen"])
+d = json.loads(o.strip().splitlines()[-1])
+check(d["changed"] == ["d.com"] and d["action"] == "direct_domains", "deny --json 报告变更")
+
+pc.running_pid = lambda: 4242
+pc.api_put = lambda *a, **kw: {}
+pc.api_get = lambda *a, **kw: {"now": "n1"}
+o = grab(pc.cmd_switch, ["switch", "n1", "--json", "--no-test"])
+d = json.loads(o.strip().splitlines()[-1])
+check(d["node"] == "n1" and d["server"] == "1.1.1.1", "switch --json 输出节点信息")
+
+# ---------------------------------------------------------------- F28 mini YAML 解析器
+print("\n[F28] subcmd 的 YAML 兜底解析器")
+_spec = importlib.util.spec_from_file_location("subcmd", str(ROOT / "subcmd.py"))
+_sub = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_sub)
+
+sample = """proxies:
+  - name: "HK-01"
+    type: ss
+    server: 1.2.3.4
+    port: 8388
+    cipher: aes-256-gcm
+    password: "pass#123"
+  - name: US-02
+    type: vmess
+    server: 5.6.7.8
+    port: 443
+    tls: true
+    ws-opts:
+      path: /path
+      headers:
+        Host: example.com
+  - {name: inline, type: trojan, server: 9.9.9.9, port: 443, password: pwd}
+"""
+d = _sub.mini_yaml_load(sample)
+check(len(d["proxies"]) == 3, "mini_yaml 解析出 3 个节点")
+check(d["proxies"][0]["password"] == "pass#123", "引号内的 # 不当注释")
+check(d["proxies"][0]["port"] == 8388, "端口解析成整数")
+check(d["proxies"][1]["tls"] is True, "布尔值解析成 True")
+check(d["proxies"][1]["ws-opts"]["headers"]["Host"] == "example.com", "三层嵌套映射")
+check(d["proxies"][2]["type"] == "trojan", "行内 {k: v} 集合")
+
+try:
+    import yaml as _pyyaml
+    check(_sub.mini_yaml_load(sample) == _pyyaml.safe_load(sample), "与 PyYAML 结果完全一致")
+except ImportError:
+    print("  · 本机没装 PyYAML，跳过一致性对比")
+
+
+class _Ctx:
+    def __init__(self):
+        self.died = None
+
+    def die(self, msg):
+        self.died = msg
+        raise SystemExit(1)
+
+
+_ctx = _Ctx()
+import builtins as _bi
+_real_import = _bi.__import__
+
+
+def _no_yaml(name, *a, **kw):
+    if name == "yaml":
+        raise ImportError("no yaml")
+    return _real_import(name, *a, **kw)
+
+
+_bi.__import__ = _no_yaml
+try:
+    _out, _meta = _sub.clash_to_outbounds(_ctx, sample)
+finally:
+    _bi.__import__ = _real_import
+check(_ctx.died is None, "缺 PyYAML 时不 die")
+check(len(_out) == 3, "缺 PyYAML 时仍解析出 3 个 outbound")
+check(_out[0]["type"] == "shadowsocks", "缺 PyYAML 时 ss 节点转出正确类型")
+
 print()
 if FAILS:
     print(f"✘ {len(FAILS)} 项失败")
+
     for f in FAILS:
         print(f"   - {f}")
     sys.exit(1)

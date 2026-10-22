@@ -4,7 +4,7 @@
 
 设计
   - 拉取：curl 直连，失败自动改走本机代理（有些订阅站需要代理才通）
-  - 解析：base64 URI 列表 / 明文 URI 列表 / Clash YAML（需要 PyYAML）
+  - 解析：base64 URI 列表 / 明文 URI 列表 / Clash YAML（有 PyYAML 就用，没有就走内置最小解析器）
   - 实测：临时 sing-box 实例（端口按 pid 派生，见 test_ports()）逐个切 selector 打 204，双次确认
   - 落库：按延迟排序，写成 <订阅名>-01… 节点，source 标记 sub:<name>，便于整组替换
 """
@@ -117,12 +117,150 @@ def fetch_sub(ctx, url, ua=None, timeout=40):
     ctx.die(f"订阅拉取失败：{err[:300]}")
 
 
+def _yaml_scalar(s):
+    """把 YAML 标量文本转成 Python 值（够 Clash 订阅用就行）。"""
+    s = s.strip()
+    if not s:
+        return ""
+    # 去掉行尾注释：只在引号外且前面有空格时才算注释
+    if s[0] in "\"'":
+        q = s[0]
+        end = s.rfind(q)
+        if end > 0:
+            inner = s[1:end]
+            if q == '"':
+                inner = inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+            return inner
+    if s in ("null", "~", "Null", "NULL"):
+        return None
+    if s in ("true", "True", "TRUE", "yes", "Yes", "on", "On"):
+        return True
+    if s in ("false", "False", "FALSE", "no", "No", "off", "Off"):
+        return False
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        return [_yaml_scalar(x) for x in inner.split(",")] if inner else []
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1].strip()
+        out = {}
+        for part in inner.split(","):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                out[_yaml_scalar(k)] = _yaml_scalar(v)
+        return out
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    return s
+
+
+def _strip_yaml_comment(line):
+    """去掉 YAML 行尾注释，但保留引号里的 #。"""
+    in_s = in_d = False
+    for i, ch in enumerate(line):
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s:
+            in_d = not in_d
+        elif ch == "#" and not in_s and not in_d:
+            if i == 0 or line[i - 1] in " \t":
+                return line[:i]
+    return line
+
+
+def mini_yaml_load(text):
+    """一个够用的 YAML 子集解析器（PyYAML 缺失时的兜底）。
+
+    支持：嵌套映射、`- ` 列表、列表项是映射、引号标量、布尔/整数/浮点、
+    `[a, b]` 与 `{k: v}` 行内集合、`#` 注释。不支持锚点/多行标量/多文档，
+    Clash 订阅里基本用不到这些。
+    """
+    lines = []
+    for raw in text.splitlines():
+        line = _strip_yaml_comment(raw.replace("\t", "  ")).rstrip()
+        if not line.strip():
+            continue
+        lines.append((len(line) - len(line.lstrip(" ")), line.strip()))
+    pos = 0
+
+    def parse_block(indent):
+        nonlocal pos
+        # 判断这一层是列表还是映射
+        if pos >= len(lines):
+            return None
+        is_list = lines[pos][1].startswith("- ") or lines[pos][1] == "-"
+        container = [] if is_list else {}
+        while pos < len(lines):
+            ind, content = lines[pos]
+            if ind < indent:
+                break
+            if ind > indent:
+                # 缩进比预期深：交给上一层递归处理（理论上不该到这）
+                break
+            if is_list:
+                if not (content.startswith("- ") or content == "-"):
+                    break
+                rest = content[1:].strip()
+                pos += 1
+                if not rest:
+                    # `-` 后面换行接嵌套块
+                    child = parse_block(lines[pos][0]) if pos < len(lines) and lines[pos][0] > ind else None
+                    container.append(child)
+                    continue
+                if ":" in rest and not rest.startswith(("'", '"', "[", "{")):
+                    # 列表项本身是个映射：`- name: x`
+                    key, _, val = rest.partition(":")
+                    item = {}
+                    item[_yaml_scalar(key)] = _yaml_scalar(val)
+                    # 后续同缩进的键值属于同一个列表项
+                    child_indent = lines[pos][0] if pos < len(lines) and lines[pos][0] > ind else None
+                    if child_indent is not None:
+                        sub = parse_block(child_indent)
+                        if isinstance(sub, dict):
+                            item.update(sub)
+                    container.append(item)
+                else:
+                    container.append(_yaml_scalar(rest))
+            else:
+                if ":" not in content:
+                    pos += 1
+                    continue
+                key, _, val = content.partition(":")
+                k = _yaml_scalar(key)
+                val = val.strip()
+                pos += 1
+                if val:
+                    container[k] = _yaml_scalar(val)
+                else:
+                    # 值在下一行（更深缩进）或为空
+                    if pos < len(lines) and lines[pos][0] > ind:
+                        container[k] = parse_block(lines[pos][0])
+                    else:
+                        container[k] = None
+        return container
+
+    if not lines:
+        return {}
+    return parse_block(lines[0][0])
+
+
 def clash_to_outbounds(ctx, text):
     try:
         import yaml
+        doc = yaml.safe_load(text) or {}
     except ImportError:
-        ctx.die("解析 Clash YAML 订阅需要 PyYAML：pip3 install pyyaml")
-    doc = yaml.safe_load(text) or {}
+        # 没装 PyYAML 也不 die：走内置最小解析器（README 承诺零第三方依赖）
+        try:
+            doc = mini_yaml_load(text) or {}
+        except Exception as e:  # noqa: BLE001
+            ctx.die(f"解析 Clash YAML 失败：{e}（可 pip3 install pyyaml 用更完整的解析器）")
+    except Exception as e:  # noqa: BLE001
+        ctx.die(f"Clash YAML 语法错误：{e}")
     proxies = doc.get("proxies") or []
     out, meta = [], []
 

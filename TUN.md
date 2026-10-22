@@ -181,17 +181,28 @@ router: process DNS packet: unpack request: bad question name: dns: buffer size 
 多播根本不进 utun9，所以 mDNS 多播不是来源（`ego Helper` 虽然常驻 `UDP *:5353` 也不背这个锅）。
 剩下的可能就集中在**发往 53 端口的单播报文**上。
 
-**没抓包验证的部分**：本机 `sudo` 需要密码（`sudo -n true` 直接报错），没法
-`tcpdump -i utun9 -n 'udp port 53'` 确认发送方进程，所以「是哪个客户端发的」仍未定位。
-上面的加固消除了 mDNS/LLMNR 这一整类可能来源，并把这些报错登记为已知归因
-（`proxyctl log --errors` 会直接给出结论）。若升级后再出现，用下面的办法抓现行：
+**实证复现（2026-10-23，决定性证据）**：不用抓包也能证明根因。当时内核还没重启，
+跑的是**旧规则**（`hijack-dns` 无端口限制），往不同目标端口各发一个畸形 UDP 报文
+（QDCOUNT=1 但 QNAME 标签长度非法），统计日志里 `process DNS packet` 的增量：
+
+| 目标端口 | 报文 | 日志增量 |
+| --- | --- | --- |
+| `1.1.1.1:5353`（mDNS） | 畸形 | **+2** |
+| `1.1.1.1:5355`（LLMNR） | 畸形 | 0 |
+| `1.1.1.1:53`（DNS） | 畸形 | 0 |
+
+同一个畸形报文，只有发到 **5353** 才会触发 `bad rdata`，精确坐实了「`hijack-dns` 未限端口
+→ mDNS 端口的报文被当成 DNS 解包」这条因果链。复现脚本思路：普通 UDP socket 直发
+`172.19.0.2` 之外的公网 IP（TUN 模式下会路由进 utun9），发送前后各 `grep -c` 一次日志。
+
+**仍未知的部分**：具体是哪个客户端在 5353 上发这种畸形包（本机 `sudo` 需要密码，
+`sudo -n true` 直接报错，没法 `tcpdump` 确认发送方）。不过既然规则已经把 5353 摘出去，
+发送方是谁都不再影响结果。若升级后再出现，用下面的办法抓现行：
 
 ```sh
-sudo tcpdump -i utun9 -n -X 'udp port 53'          # 看报文内容与来源端口
+sudo tcpdump -i utun9 -n -X 'udp port 5353'        # 看报文内容与来源端口
 # 或者临时把 runtime/config.json 的 log.level 改成 debug 后 restart
 ```
-
-报文里 QNAME 如果是一串二进制乱码，就是某个客户端在 53 端口上跑非 DNS 协议。
 
 ## 已知边界
 
