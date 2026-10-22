@@ -19,8 +19,9 @@ backups/
 .snapshots/
 *.bak*
 
-# 分发产物（build-release.sh 生成）
+# 分发产物（build-release.sh 生成）；MANIFEST.json 也是产物，从仓库直接装时自动退回开发模式
 dist/
+MANIFEST.json
 
 # Python / 系统杂项
 __pycache__/

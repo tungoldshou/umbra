@@ -1074,6 +1074,13 @@ _probs = pc._health_check({}, was_running=False)
 check(_probs == [] and _calls == [], "内核本来没跑就不去拉起来")
 pc.check_config = lambda cfg: (False, "bad config")
 check(len(pc._health_check({}, was_running=False)) == 1, "配置校验失败算 problem")
+
+# 刚装好还没 import 的机器：check_config 内部 render_config 会 die（SystemExit），
+# 那不是升级失败，健康检查必须接住并返回空 problems。
+def _die_config(cfg):
+    raise SystemExit(1)
+pc.check_config = _die_config
+check(pc._health_check({}, was_running=True) == [], "没配节点（SystemExit）不算升级失败")
 pc.running_pid, pc.core_stoppable, pc.check_config = _saved
 
 print()

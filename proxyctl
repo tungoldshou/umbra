@@ -3518,7 +3518,15 @@ def _health_check(cfg, was_running):
          再起一个会端口冲突，而 root 内核在非 root 会话里根本停不掉（stop_core 会 die）。
     """
     problems = []
-    rc, o = check_config(cfg)
+    # check_config 内部会 render_config，而 render_config 在「还没配节点」时会 die
+    # （SystemExit）。刚装好还没 import 的机器属于正常状态，不是升级失败，必须接住。
+    # 注意 die() 会先打一行红字再退出，那行红字是真实原因（没节点），保留它，
+    # 但补一句说明，免得用户以为升级失败了。
+    try:
+        rc, o = check_config(cfg)
+    except SystemExit:
+        info("还没配节点，跳过配置校验（proxyctl import 之后跑 proxyctl doctor 复查）")
+        return problems
     if not rc:
         problems.append(f"配置校验失败：{o.strip()[:200]}")
         return problems
@@ -3705,9 +3713,19 @@ def cmd_update(args):
             ok(f"已替换 {len(replaced)} 个文件")
 
         # 健康检查：起不来就回滚
-        cfg = load_cfg()
-        was_running = bool(running_pid())
-        problems = _health_check(cfg, was_running)
+        # load_cfg 在没有节点时会 die —— 那是「还没配节点」的机器，不是升级失败。
+        # 这时只校验程序本身能否运行，不去碰内核。
+        try:
+            cfg = load_cfg()
+        except SystemExit:
+            cfg = None
+        if cfg is None:
+            rc, o = sh([str(core_path(DEFAULT_CFG)), "version"], timeout=10)
+            was_running = False
+            problems = [] if rc == 0 else [f"新版本内核跑不起来：{o.strip()[:200]}"]
+        else:
+            was_running = bool(running_pid())
+            problems = _health_check(cfg, was_running)
         if problems:
             _update_log(f"健康检查失败，回滚：{problems}")
             snapshot_restore(snap, quiet=True)

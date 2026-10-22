@@ -126,6 +126,23 @@ bash launchd/install.sh uninstall # 全部卸载
 python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 ```
 
+## 贡献须知（踩过的坑）
+
+**写 shell 脚本时，`$VAR` 后面紧跟中文必须写成 `${VAR}`。** macOS 自带的 bash 3.2
+按字节扫描变量名，会把 UTF-8 多字节字符（如 `，` `（`）当成合法变量名字符吃进去，
+于是 `"$INIT_SYS，不装定时任务"` 变成引用一个叫 `INIT_SYS，` 的变量，在
+`set -u` 下直接 `unbound variable` 退出。这个坑在 `install.sh` / `get.sh` /
+`build-release.sh` 里各踩过一次，排查时极难看出（报错信息把变量名和中文混在一起）。
+
+其余约定：
+
+- `proxyctl` 是单文件、零第三方依赖（`subcmd.py` 里 `import yaml` 是可选加速，缺了走内置最小解析器）。
+- 数据文件（`nodes.json` / `subs.json` / `runtime/`）绝不进 `update` 的替换列表，也不进快照。
+- 新增对外命令时要一起加 `--json`（脚本化用）与 `tests/test_tun.py` 里的断言。
+- 改 `launchd/` 或 `systemd/` 模板时用 `__ROOT__` / `__PYTHON__` 占位符，不要写死绝对路径。
+- 提交前跑：`python3 -m py_compile` 全部 py、`python3 tests/test_tun.py`、
+  `plutil -lint launchd/*.plist`、`bash -n` 全部 sh。
+
 ## 搬家 / 迁移清单
 
 1. 整体移动目录（同一磁盘内 `mv`，不会打断正在运行的内核）。
