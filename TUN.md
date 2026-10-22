@@ -177,10 +177,21 @@ router: process DNS packet: unpack request: bad question name: dns: buffer size 
 判成 dns 的流量都会被交给 DNS 模块解包。mDNS（5353）与 LLMNR（5355）的报文长得像 DNS，
 但多播响应、QU 位、被 MTU 截断的包都会让解包失败，于是刷出上面的错。它们本来就不该走代理。
 
-**没抓包验证的部分**：本机 `sudo` 需要密码（`sudo -n true` 直接报错），没法 `tcpdump -i utun9` 确认发送方进程，
-所以「是哪个客户端发的」仍未定位；上面的加固消除了 mDNS/LLMNR 这一整类可能来源，
-并把这些报错登记为已知归因（`proxyctl log --errors` 会直接给出结论）。若升级后再出现，
-说明确实有客户端在 53 端口上跑非 DNS 协议。
+**已经排除的**：`netstat -rn` 显示 `224.0.0/4 → link#14 en0`、`224.0.0.251 → en0`，
+多播根本不进 utun9，所以 mDNS 多播不是来源（`ego Helper` 虽然常驻 `UDP *:5353` 也不背这个锅）。
+剩下的可能就集中在**发往 53 端口的单播报文**上。
+
+**没抓包验证的部分**：本机 `sudo` 需要密码（`sudo -n true` 直接报错），没法
+`tcpdump -i utun9 -n 'udp port 53'` 确认发送方进程，所以「是哪个客户端发的」仍未定位。
+上面的加固消除了 mDNS/LLMNR 这一整类可能来源，并把这些报错登记为已知归因
+（`proxyctl log --errors` 会直接给出结论）。若升级后再出现，用下面的办法抓现行：
+
+```sh
+sudo tcpdump -i utun9 -n -X 'udp port 53'          # 看报文内容与来源端口
+# 或者临时把 runtime/config.json 的 log.level 改成 debug 后 restart
+```
+
+报文里 QNAME 如果是一串二进制乱码，就是某个客户端在 53 端口上跑非 DNS 协议。
 
 ## 已知边界
 
