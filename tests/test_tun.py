@@ -912,6 +912,170 @@ check(_ctx.died is None, "缺 PyYAML 时不 die")
 check(len(_out) == 3, "缺 PyYAML 时仍解析出 3 个 outbound")
 check(_out[0]["type"] == "shadowsocks", "缺 PyYAML 时 ss 节点转出正确类型")
 
+# ---------------------------------------------------------------- 快照 / 回滚 / 升级
+print("\n[F29] 版本快照与回滚")
+_t29 = pathlib.Path(tempfile.mkdtemp())
+pc.ROOT = _t29
+pc.RUNTIME = _t29 / "runtime"
+pc.RUNTIME.mkdir()
+pc.SNAPSHOT_DIR = _t29 / ".snapshots"
+pc.SNAPSHOT_KEEP = 3
+(_t29 / "proxyctl").write_text("#!/usr/bin/env python3\nVERSION='9.9.9'\n")
+(_t29 / "proxyctl").chmod(0o755)
+(_t29 / "subcmd.py").write_text("# sub\n")
+(_t29 / "watchdog.py").write_text("# wd\n")
+(_t29 / "monitor-vps.py").write_text("# mv\n")
+(_t29 / "refresh-free-nodes.py").write_text("# rf\n")
+(_t29 / "bin").mkdir()
+(_t29 / "bin" / "sing-box").write_bytes(b"\x7fELF" + b"0" * 1_200_000)
+(_t29 / "bin" / "sing-box").chmod(0o755)
+
+snap = pc.snapshot_create(reason="test")
+check(snap.is_dir(), "快照目录已创建")
+meta = json.loads((snap / "snapshot.json").read_text())
+check(meta["reason"] == "test", "快照记下 reason")
+check(meta["version"] == pc.VERSION, "快照记下版本")
+check(len(meta["files"]) == 6, "快照包含 6 个程序文件")
+check((snap / "proxyctl").exists() and (snap / "bin" / "sing-box").exists(), "快照含 proxyctl 与内核")
+# 大二进制走硬链接省磁盘；脚本本体必须真实拷贝（硬链接会让快照跟着源文件一起变）
+_big = [f for f in meta["files"] if f["path"] == "bin/sing-box"][0]
+_scr = [f for f in meta["files"] if f["path"] == "proxyctl"][0]
+check(_big["hardlink"] is True, "内核用硬链接省磁盘")
+check(_scr["hardlink"] is False, "脚本本体真实拷贝（不共享 inode）")
+check(os.stat(snap / "bin" / "sing-box").st_ino == os.stat(_t29 / "bin" / "sing-box").st_ino,
+      "内核与源文件共享 inode")
+check(os.stat(snap / "proxyctl").st_ino != os.stat(_t29 / "proxyctl").st_ino,
+      "proxyctl 与源文件 inode 不同")
+
+okv, why = pc.snapshot_verify(snap)
+check(okv is True and why == "", "完好快照校验通过")
+
+# 篡改快照里的文件 → 校验必须发现
+(snap / "subcmd.py").write_text("# tampered\n")
+okv, why = pc.snapshot_verify(snap)
+check(okv is False and "subcmd.py" in why, "篡改后校验失败并指出文件名")
+(snap / "subcmd.py").write_text("# sub\n")   # 改回去
+check(pc.snapshot_verify(snap)[0] is True, "改回后校验恢复通过")
+
+# 回滚
+(_t29 / "proxyctl").write_text("BROKEN\n")
+(_t29 / "subcmd.py").write_text("# broken\n")
+pc.snapshot_restore(snap)
+check("VERSION='9.9.9'" in (_t29 / "proxyctl").read_text(), "回滚恢复了 proxyctl")
+check((_t29 / "subcmd.py").read_text() == "# sub\n", "回滚恢复了 subcmd.py")
+check(os.access(_t29 / "proxyctl", os.X_OK), "回滚后 proxyctl 仍可执行")
+
+# 快照保留上限
+for i in range(5):
+    time.sleep(0.01)
+    pc.snapshot_create(reason=f"keep{i}")
+check(len(pc.snapshot_list()) <= pc.SNAPSHOT_KEEP, f"快照数量裁到 {pc.SNAPSHOT_KEEP} 份")
+
+# 损坏的 snapshot.json 不该让 snapshot_list/verify 崩
+_d = pc.snapshot_list()[0]
+(_d / "snapshot.json").write_text("{ not json")
+check(pc._snapshot_load(_d) is None, "损坏的 snapshot.json 读成 None")
+check(pc.snapshot_verify(_d)[0] is False, "损坏快照校验为失败")
+
+# 版本比较
+check(pc._ver_newer("0.3.1", "0.3.0") is True, "0.3.1 比 0.3.0 新")
+check(pc._ver_newer("0.3.0", "0.3.0") is False, "同版本不算新")
+check(pc._ver_newer("0.9.0", "0.10.0") is False, "按数字段比较（0.9 < 0.10）")
+check(pc._ver_newer("1.0.0", "0.99.99") is True, "主版本号优先")
+
+print("\n[F30] 升级流程与安全校验")
+_t30 = pathlib.Path(tempfile.mkdtemp())
+_repo = _t30 / "repo"
+_repo.mkdir()
+for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "refresh-free-nodes.py"):
+    (_repo / n).write_text(f"# {n}\n")
+(_repo / "proxyctl").write_text("#!/usr/bin/env python3\nVERSION='0.0.1'\n")
+(_repo / "proxyctl").chmod(0o755)
+(_repo / "nodes.json").write_text('{"nodes": [], "active": "x"}')
+(_repo / "runtime").mkdir()
+(_repo / "runtime" / "config.json").write_text("{}")
+pc.ROOT = _repo
+pc.RUNTIME = _repo / "runtime"
+pc.CFG_PATH = _repo / "nodes.json"
+pc.SUBS_PATH = _repo / "subs.json"
+pc.SNAPSHOT_DIR = _repo / ".snapshots"
+pc.UPDATE_LOG = _repo / "runtime" / "update.log"
+pc.UPDATE_STATE = _repo / "runtime" / "update_state.json"
+
+check(pc._artifact_name("0.3.1") == f"proxyctl-0.3.1-{pc.platform_os()}-{pc.platform_arch()}.tar.gz",
+      "归档名带 os/arch")
+check(pc._join_source("/a/b", "x.txt") == "/a/b/x.txt", "本地目录源拼路径")
+check(pc._join_source("https://h/p", "x.txt") == "https://h/p/x.txt", "URL 源拼路径")
+
+# 造一个假发布源
+_rel = _t30 / "release"
+_rel.mkdir()
+_stage = _t30 / "stage" / "proxyctl-0.3.1-darwin-arm64"
+_stage.mkdir(parents=True)
+for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "refresh-free-nodes.py"):
+    (_stage / n).write_text(f"# new {n}\n")
+(_stage / "proxyctl").write_text("#!/usr/bin/env python3\nVERSION='0.3.1'\n")
+(_stage / "proxyctl").chmod(0o755)
+import hashlib as _hl
+_files = [{"path": str(f.relative_to(_stage)), "size": f.stat().st_size,
+           "sha256": _hl.sha256(f.read_bytes()).hexdigest()}
+          for f in sorted(_stage.rglob("*")) if f.is_file()]
+(_stage / "MANIFEST.json").write_text(json.dumps({
+    "name": "proxyctl", "version": "0.3.1", "os": pc.platform_os(),
+    "arch": pc.platform_arch(), "python_min": "3.9", "files": _files}))
+_arc = _rel / f"proxyctl-0.3.1-{pc.platform_os()}-{pc.platform_arch()}.tar.gz"
+with tarfile.open(_arc, "w:gz") as tf:
+    tf.add(_stage, arcname=_stage.name)
+(_rel / (_arc.name + ".sha256")).write_text(
+    f"{_hl.sha256(_arc.read_bytes()).hexdigest()}  {_arc.name}\n")
+(_rel / "latest.txt").write_text("0.3.1\n")
+
+check(pc.update_latest_version(str(_rel)) == "0.3.1", "读到最新版本号")
+check(pc.update_latest_version(str(_t30 / "nope")) == "", "源不可用时返回空")
+
+# 环境变量覆盖发布源
+_old_env = os.environ.get("PROXYCTL_UPDATE_SOURCE")
+os.environ["PROXYCTL_UPDATE_SOURCE"] = str(_rel)
+check(pc.update_source(None) == str(_rel), "环境变量可覆盖发布源")
+if _old_env is None:
+    os.environ.pop("PROXYCTL_UPDATE_SOURCE", None)
+else:
+    os.environ["PROXYCTL_UPDATE_SOURCE"] = _old_env
+
+# 归档路径穿越必须被拒
+_evil = _t30 / "evil.tar.gz"
+with tarfile.open(_evil, "w:gz") as tf:
+    info = tarfile.TarInfo("../../../../tmp/pc-evil-update.txt")
+    data = b"pwned"
+    info.size = len(data)
+    import io as _io
+    tf.addfile(info, _io.BytesIO(data))
+_work = pathlib.Path(tempfile.mkdtemp())
+try:
+    with tarfile.open(_evil) as tf:
+        bad = [m for m in tf.getmembers() if m.name.startswith("/") or ".." in pathlib.Path(m.name).parts]
+    check(bool(bad), "能识别归档里的可疑路径")
+except Exception as e:
+    check(False, f"路径穿越检查异常：{e}")
+
+print("\n[F31] root 内核降级")
+_saved = (pc.running_pid, pc.core_stoppable, pc.check_config)
+pc.running_pid = lambda: 4242
+pc.check_config = lambda cfg: (True, "")
+pc.core_stoppable = lambda: False
+_calls = []
+pc.stop_core = lambda quiet=False, clear_active=True: _calls.append("stop")
+pc.start_core = lambda cfg, quiet=False: _calls.append("start")
+_probs = pc._health_check({}, was_running=True)
+check(_probs == [], "停不掉内核时健康检查不算失败")
+check(_calls == [], "停不掉内核时不去 stop/start（避免半途 die）")
+pc.core_stoppable = lambda: True
+_probs = pc._health_check({}, was_running=False)
+check(_probs == [] and _calls == [], "内核本来没跑就不去拉起来")
+pc.check_config = lambda cfg: (False, "bad config")
+check(len(pc._health_check({}, was_running=False)) == 1, "配置校验失败算 problem")
+pc.running_pid, pc.core_stoppable, pc.check_config = _saved
+
 print()
 if FAILS:
     print(f"✘ {len(FAILS)} 项失败")

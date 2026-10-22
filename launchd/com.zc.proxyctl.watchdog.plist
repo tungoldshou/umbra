@@ -6,7 +6,7 @@
     <string>com.zc.proxyctl.watchdog</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/homebrew/bin/python3</string>
+        <string>__PYTHON__</string>
         <string>__ROOT__/watchdog.py</string>
     </array>
     <key>WorkingDirectory</key>

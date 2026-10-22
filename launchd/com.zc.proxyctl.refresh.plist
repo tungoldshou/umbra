@@ -6,7 +6,7 @@
     <string>com.zc.proxyctl.refresh</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/opt/homebrew/bin/python3</string>
+        <string>__PYTHON__</string>
         <string>__ROOT__/refresh-free-nodes.py</string>
     </array>
     <key>WorkingDirectory</key>

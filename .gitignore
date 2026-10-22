@@ -14,9 +14,13 @@ bin/
 # 规则集，用 proxyctl rules update 生成
 assets/srss/
 
-# 本机备份文件（*.bak、*.bak.<tag>）
+# 本机备份与版本快照（proxyctl backup / snapshot 生成）
 backups/
+.snapshots/
 *.bak*
+
+# 分发产物（build-release.sh 生成）
+dist/
 
 # Python / 系统杂项
 __pycache__/

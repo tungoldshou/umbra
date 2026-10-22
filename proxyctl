@@ -49,13 +49,14 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -69,6 +70,8 @@ API_SECRET_PATH = RUNTIME / "api_secret"
 SUBS_PATH = ROOT / "subs.json"
 BACKUP_DIR = ROOT / "backups"
 BACKUP_KEEP = 10                 # 默认保留最近 10 份归档
+SNAPSHOT_DIR = ROOT / ".snapshots"   # 版本快照（升级前自动打，rollback 用）
+SNAPSHOT_KEEP = 5
 AGENT_LABEL = "com.zc.proxyctl.autostart"
 AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 LAUNCH_DIR = Path.home() / "Library" / "LaunchAgents"
@@ -116,6 +119,75 @@ def sh(cmd, timeout=30, check=False):
     if check and p.returncode != 0:
         die(f"命令失败({p.returncode}): {' '.join(cmd)}\n{o.strip()}")
     return p.returncode, o.strip()
+
+
+# --------------------------------------------------------------------------- 平台抽象
+#
+# 原本整个程序假定自己在 macOS 上：networksetup 改系统代理/DNS、launchctl 管自启、
+# ifconfig 查 utun。Linux 上这些全都没有，直接跑会是一堆 command not found。
+# 这里把「平台能力」收敛到一处，Linux 侧给出真实可用的实现（systemd-resolved /
+# gsettings / ip），做不到的显式标为不支持，让上层明确提示而不是静默失败。
+
+def platform_os():
+    """'darwin' / 'linux' / 其他（原样返回小写）。"""
+    s = sys.platform
+    if s.startswith("darwin"):
+        return "darwin"
+    if s.startswith("linux"):
+        return "linux"
+    return s
+
+
+def platform_arch():
+    """归一化架构名：arm64 / x86_64。"""
+    m = (os.uname().machine or "").lower() if hasattr(os, "uname") else ""
+    if m in ("arm64", "aarch64"):
+        return "arm64"
+    if m in ("x86_64", "amd64", "x64"):
+        return "x86_64"
+    return m or "unknown"
+
+
+def has_cmd(name):
+    return shutil.which(name) is not None
+
+
+def init_system():
+    """'launchd' / 'systemd' / 'none'。"""
+    if platform_os() == "darwin" and has_cmd("launchctl"):
+        return "launchd"
+    if has_cmd("systemctl"):
+        return "systemd"
+    return "none"
+
+
+def have_root():
+    try:
+        return os.geteuid() == 0
+    except AttributeError:
+        return False
+
+
+# Linux 上 systemd-resolved 用 resolvectl 改 per-link DNS；没有它就只能退到 resolv.conf
+def _linux_links():
+    """返回 [(ifname, dev_index)]，用于 resolvectl 的 per-link 操作。"""
+    rc, o = sh(["ip", "-o", "link", "show"], timeout=10)
+    if rc != 0:
+        return []
+    out_ = []
+    for line in o.splitlines():
+        m = re.match(r"\s*(\d+):\s*([^:@\s]+)", line)
+        if m and m.group(2) != "lo":
+            out_.append((m.group(2), m.group(1)))
+    return out_
+
+
+def _linux_default_iface():
+    rc, o = sh(["ip", "route", "show", "default"], timeout=10)
+    if rc != 0:
+        return ""
+    m = re.search(r"\bdev\s+(\S+)", o)
+    return m.group(1) if m else ""
 
 
 # --------------------------------------------------------------------------- 配置
@@ -609,7 +681,7 @@ def render_config(cfg):
     tun_on = bool(c.get("tun", {}).get("enabled"))
     if tun_on:
         # v6 地址必须一起给：只配 v4 时 sing-box 不会加 v6 默认路由，本机有公网 v6 就会裸奔
-        inbounds.append({"type": "tun", "tag": "tun", "interface_name": "utun9",
+        inbounds.append({"type": "tun", "tag": "tun", "interface_name": tun_iface(),
                          "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
                          "auto_route": True, "strict_route": True,
                          "stack": "mixed", "mtu": 9000})
@@ -937,6 +1009,13 @@ def stop_core(quiet=False, clear_active=True):
 # --------------------------------------------------------------------------- 系统代理
 
 def network_services():
+    """返回「网络服务」列表。
+
+    macOS 是 networksetup 里的服务名（Wi-Fi、Thunderbolt Bridge…）；
+    Linux 没有这个概念，用网卡名代替（enp0s3、wlan0…），语义对上层一致。
+    """
+    if platform_os() == "linux":
+        return [name for name, _ in _linux_links()]
     rc, o = sh(["networksetup", "-listallnetworkservices"], timeout=15)
     if rc != 0:
         return []
@@ -996,6 +1075,8 @@ def _restore_one(s, want, kind):
     """按备份还原单个网卡的某一类代理。kind ∈ web / secure / socks。"""
     if not want:
         return True
+    if platform_os() == "linux":
+        return _linux_restore_one(s, want, kind)
     if want.get("enabled") and want.get("server") and want.get("port"):
         flag = {"web": "-setwebproxy", "secure": "-setsecurewebproxy",
                 "socks": "-setsocksfirewallproxy"}[kind]
@@ -1007,8 +1088,124 @@ def _restore_one(s, want, kind):
     return rc == 0
 
 
+# ---- Linux 系统代理：优先 GNOME gsettings，退到环境变量文件 ----
+
+def linux_desktop_proxy():
+    """Linux 上的系统代理实现：'gsettings' / 'env' / 'none'。
+
+    Linux 没有 macOS 那种「每个网络服务一份代理设置」的模型。桌面环境各自为政：
+    GNOME 系走 gsettings（实际生效于所有 GTK 应用），其他环境只能靠环境变量，
+    而环境变量对已经跑着的进程无效 —— 这点必须跟用户讲清楚。
+    """
+    if has_cmd("gsettings") and sh(["gsettings", "get", "org.gnome.system.proxy", "mode"],
+                                   timeout=8)[0] == 0:
+        return "gsettings"
+    return "env"
+
+
+def _gsettings_set(schema, key, val):
+    rc, _ = sh(["gsettings", "set", schema, key, str(val)], timeout=10)
+    return rc == 0
+
+
+def _gsettings_get(schema, key):
+    rc, o = sh(["gsettings", "get", schema, key], timeout=8)
+    return o.strip() if rc == 0 else ""
+
+
+def _gsettings_clean(s):
+    """gsettings get 的输出带引号，去掉它。"""
+    return s.strip().strip("'").strip('"')
+
+
+def linux_proxy_state():
+    """采集 GNOME 代理当前状态，用于备份还原。"""
+    st = {}
+    if linux_desktop_proxy() == "gsettings":
+        st["mode"] = _gsettings_clean(_gsettings_get("org.gnome.system.proxy", "mode"))
+        for scheme, schema in (("http", "org.gnome.system.proxy.http"),
+                               ("https", "org.gnome.system.proxy.https"),
+                               ("socks", "org.gnome.system.proxy.socks")):
+            st[scheme] = {
+                "host": _gsettings_clean(_gsettings_get(schema, "host")),
+                "port": _gsettings_clean(_gsettings_get(schema, "port")),
+            }
+        st["ignore_hosts"] = _gsettings_get("org.gnome.system.proxy", "ignore-hosts")
+    envf = Path.home() / ".config" / "proxyctl" / "env.sh"
+    st["env_file"] = envf.read_text() if envf.exists() else ""
+    return st
+
+
+def _linux_restore_one(s, want, kind):
+    """Linux 下没有 per-service 概念，这里只处理 gsettings 的整体还原。"""
+    # 实际还原在 sysproxy_off 里统一做（GNOME 是全局一份，不是每网卡一份）
+    return True
+
+
+def _linux_sysproxy_on(cfg):
+    c = cfg["client"]
+    port = str(eff_port(cfg))
+    impl = linux_desktop_proxy()
+    if impl == "gsettings":
+        _gsettings_set("org.gnome.system.proxy.http", "host", c["listen"])
+        _gsettings_set("org.gnome.system.proxy.http", "port", port)
+        _gsettings_set("org.gnome.system.proxy.https", "host", c["listen"])
+        _gsettings_set("org.gnome.system.proxy.https", "port", port)
+        _gsettings_set("org.gnome.system.proxy.socks", "host", c["listen"])
+        _gsettings_set("org.gnome.system.proxy.socks", "port", port)
+        if c.get("bypass"):
+            hosts = "[" + ", ".join(f"'{h}'" for h in c["bypass"]) + "]"
+            _gsettings_set("org.gnome.system.proxy", "ignore-hosts", hosts)
+        _gsettings_set("org.gnome.system.proxy", "mode", "manual")
+        ok(f"系统代理已指向 {c['listen']}:{port}（GNOME gsettings）")
+        return
+    # 非 GNOME：只能给环境变量，且只对新开的 shell 生效
+    envf = Path.home() / ".config" / "proxyctl" / "env.sh"
+    envf.parent.mkdir(parents=True, exist_ok=True)
+    url = f"http://{c['listen']}:{port}"
+    secure_write(envf, f'export http_proxy="{url}"\nexport https_proxy="{url}"\n'
+                       f'export all_proxy="socks5://{c["listen"]}:{port}"\n'
+                       f'export no_proxy="{",".join(c.get("bypass") or [])}"\n', 0o600)
+    warn(f"当前桌面没有 gsettings，系统代理无法全局生效")
+    info(f"已写入 {envf}：新开的 shell 里 source 它即可（curl/git 等命令行工具生效）")
+    info("图形应用需要各自的代理设置，或用 TUN 模式（sudo proxyctl up --tun）")
+
+
+def _linux_sysproxy_off(state, quiet):
+    impl = linux_desktop_proxy()
+    envf = Path.home() / ".config" / "proxyctl" / "env.sh"
+    if impl == "gsettings":
+        if state and state.get("mode"):
+            _gsettings_set("org.gnome.system.proxy", "mode", state["mode"])
+        else:
+            _gsettings_set("org.gnome.system.proxy", "mode", "none")
+        for scheme, schema in (("http", "org.gnome.system.proxy.http"),
+                               ("https", "org.gnome.system.proxy.https"),
+                               ("socks", "org.gnome.system.proxy.socks")):
+            want = (state or {}).get(scheme) or {}
+            if want.get("host"):
+                _gsettings_set(schema, "host", want["host"])
+            if want.get("port"):
+                _gsettings_set(schema, "port", want["port"])
+        if state and state.get("ignore_hosts"):
+            _gsettings_set("org.gnome.system.proxy", "ignore-hosts", state["ignore_hosts"])
+    try:
+        envf.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if not quiet:
+        ok("系统代理已还原到接管前的状态" if impl == "gsettings" else "系统代理环境变量已清除")
+
+
 def sysproxy_on(cfg):
     c = cfg["client"]
+    if platform_os() == "linux":
+        if not SYSPROXY_STATE.exists():
+            SYSPROXY_STATE.parent.mkdir(parents=True, exist_ok=True)
+            secure_write(SYSPROXY_STATE, json.dumps(linux_proxy_state(),
+                                                    ensure_ascii=False, indent=2) + "\n", 0o600)
+        _linux_sysproxy_on(cfg)
+        return
     port = str(eff_port(cfg))
     if not SYSPROXY_STATE.exists():
         # 只在第一次接管前采集：后续 on 不能覆盖成"已经指向我们"的假原始状态
@@ -1028,6 +1225,14 @@ def sysproxy_on(cfg):
 def sysproxy_off(quiet=False):
     """关闭系统代理。有备份时按备份还原（用户原有的代理配置不能丢）。"""
     state = sysproxy_backup_load()
+    if platform_os() == "linux":
+        _linux_sysproxy_off(state, quiet)
+        if state is not None:
+            try:
+                SYSPROXY_STATE.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return
     if state is None:
         # 没有备份 = 不是我们开的（或已还原过）。保守地只关掉，不去猜用户原来是什么
         for s in network_services():
@@ -1078,6 +1283,11 @@ def sysproxy_off(quiet=False):
 DNS_STATE = RUNTIME / "dns_backup.json"
 
 
+def tun_iface():
+    """TUN 接口名：macOS 是 utunN，Linux 是 tunN（由内核自己建）。"""
+    return "utun9" if platform_os() == "darwin" else "proxyctl-tun"
+
+
 def tun_dns_addr(cfg):
     """TUN 内 DNS 地址：必须落在 TUN 子网里、且不能是 TUN 接口自己的地址。
 
@@ -1087,9 +1297,103 @@ def tun_dns_addr(cfg):
     return cfg["client"].get("tun", {}).get("dns_addr") or "172.19.0.2"
 
 
+# ---- Linux DNS：systemd-resolved（resolvectl）优先，退到 resolv.conf ----
+
+def linux_dns_impl():
+    """'resolvectl' / 'resolvconf' / 'none'。"""
+    if has_cmd("resolvectl") and sh(["resolvectl", "status"], timeout=8)[0] == 0:
+        return "resolvectl"
+    if Path("/etc/resolv.conf").exists() and have_root():
+        return "resolvconf"
+    return "none"
+
+
+def _linux_dns_state():
+    """采集每块网卡当前的 DNS（resolvectl 的 per-link 视角）。"""
+    st = {}
+    impl = linux_dns_impl()
+    if impl == "resolvectl":
+        for name, idx in _linux_links():
+            rc, o = sh(["resolvectl", "dns", name], timeout=8)
+            vals = []
+            if rc == 0:
+                # 输出形如 "Link 2 (enp0s3): 192.168.1.1 8.8.8.8"
+                m = re.search(r"\):\s*(.*)$", o)
+                if m:
+                    vals = [x for x in m.group(1).split() if x and "(" not in x]
+            st[name] = vals
+    elif impl == "resolvconf":
+        try:
+            st["__resolv_conf__"] = Path("/etc/resolv.conf").read_text()
+        except OSError:
+            st["__resolv_conf__"] = ""
+    return st
+
+
+def _linux_dns_set(addr):
+    """把每块网卡的 DNS 指到 TUN 地址。返回失败的网卡列表。"""
+    impl = linux_dns_impl()
+    failed = []
+    if impl == "resolvectl":
+        for name, _ in _linux_links():
+            # resolvectl 的 per-link 设置要求有权限（root 或 polkit）
+            rc, _ = sh(["resolvectl", "dns", name, addr], timeout=15)
+            if rc != 0:
+                failed.append(name)
+    elif impl == "resolvconf":
+        try:
+            secure_write(Path("/etc/resolv.conf"), f"nameserver {addr}\n", 0o644)
+        except Exception as e:  # noqa: BLE001
+            failed.append(f"resolv.conf: {e}")
+    else:
+        failed.append("（没有可用的 DNS 接管方式）")
+    return failed
+
+
+def _linux_dns_restore(state):
+    """按备份还原。返回失败的网卡列表。"""
+    impl = linux_dns_impl()
+    failed = []
+    if impl == "resolvectl":
+        for name, _ in _linux_links():
+            want = state.get(name)
+            if want:
+                rc, _ = sh(["resolvectl", "dns", name] + list(want), timeout=15)
+            else:
+                # 备份里没有它 = 原本用 DHCP 自动配置，revert 回自动
+                rc, _ = sh(["resolvectl", "revert", name], timeout=15)
+            if rc != 0:
+                failed.append(name)
+    elif impl == "resolvconf":
+        orig = state.get("__resolv_conf__")
+        if orig:
+            try:
+                secure_write(Path("/etc/resolv.conf"), orig, 0o644)
+            except Exception as e:  # noqa: BLE001
+                failed.append(f"resolv.conf: {e}")
+    return failed
+
+
 def dns_override_on(cfg):
     """系统 DNS 指向 TUN：否则查询会走路由器/运营商（v4 路由器 + v6 RDNSS 双份泄漏）。"""
     addr = tun_dns_addr(cfg)
+    if platform_os() == "linux":
+        if not DNS_STATE.exists():
+            state = _linux_dns_state()
+            DNS_STATE.parent.mkdir(parents=True, exist_ok=True)
+            secure_write(DNS_STATE, json.dumps(state, ensure_ascii=False, indent=2), 0o644)
+            handback(DNS_STATE)
+        try:
+            os.chmod(DNS_STATE, 0o644)
+        except OSError:
+            pass
+        failed = _linux_dns_set(addr)
+        if failed:
+            die(f"DNS 设置失败：{', '.join(failed)}\n"
+                f"  Linux 上需要 root 或 polkit 授权才能改 per-link DNS\n"
+                f"  备份已保留在 {DNS_STATE}，修好后重试：sudo {Path(__file__).name} dns on")
+        ok(f"系统 DNS → TUN {addr}（查询由内核经代理 DoH 发出，不再泄漏给运营商）")
+        return
     if not DNS_STATE.exists():
         state = {}
         for s in network_services():
@@ -1171,8 +1475,10 @@ def tun_configured(cfg):
     return bool(cfg["client"].get("tun", {}).get("enabled"))
 
 
-def utun_ready(iface="utun9"):
-    """TUN 是否真的在跑：内核起了 + utun9 存在 + 有 v6 地址（v6 是防泄漏的关键）。"""
+def utun_ready(iface=None):
+    """TUN 是否真的在跑：内核起了 + 接口存在 + 有 v6 地址（v6 是防泄漏的关键）。"""
+    if iface is None:
+        iface = tun_iface()
     if not running_pid():
         return False
     rc, o = sh(["ifconfig", iface], timeout=5)
@@ -1348,7 +1654,7 @@ def cmd_status(args):
         out(f"  系统代理 {line}")
     if tun_configured(cfg):
         iface = utun_ready()
-        out(f"  TUN 模式：{'%s已接管%s (utun9, DNS %s)' % (C_OK, C_R, tun_dns_addr(cfg)) if iface else '%s已配置但未生效%s（内核没起来或不是 root）' % (C_WARN, C_R)}")
+        out(f"  TUN 模式：{'%s已接管%s (%s, DNS %s)' % (C_OK, C_R, tun_iface(), tun_dns_addr(cfg)) if iface else '%s已配置但未生效%s（内核没起来或不是 root）' % (C_WARN, C_R)}")
         bad = dns_misconfigured(cfg)
         out(f"  系统 DNS：{'%s全部指向 TUN%s' % (C_OK, C_R) if not bad else '%s这些网卡没走 TUN: %s%s' % (C_WARN, bad, C_R)}")
     if cfg["client"].get("ad_block", True):
@@ -1659,9 +1965,9 @@ def cmd_doctor(args):
     # --- 以下四项以前只有 status 查、doctor 不查，用户跑 doctor 会误以为体检完整 ---
     if tun_configured(cfg):
         if utun_ready():
-            rec("ok", "TUN 已接管（utun9 有 v6 地址）")
+            rec("ok", f"TUN 已接管（{tun_iface()} 有 v6 地址）")
         elif pid:
-            rec("err", "配置要求 TUN 但 utun9 没起来 —— 流量可能绕过内核泄漏")
+            rec("err", f"配置要求 TUN 但 {tun_iface()} 没起来 —— 流量可能绕过内核泄漏")
             problems += 1
         else:
             rec("info", "TUN 已配置但内核未运行")
@@ -1738,6 +2044,22 @@ def cmd_doctor(args):
             rec("ok", "日志本次运行无真实报错")
         if noise_n:
             rec("info", f"另有 {noise_n} 条网络切换噪音（network unreachable / 无默认路由 等，内核自愈，不计入待处理）")
+    # 版本检查：只在明确要求时才联网（doctor 默认不该因为网络问题变慢或报错）
+    if getattr(args, "check_update", False):
+        latest, newer, why = cmd_update_status(args)
+        if why:
+            rec("info", f"版本检查跳过：{why}")
+        elif newer:
+            rec("warn", f"有新版本 {VERSION} → {latest}（跑 {Path(__file__).name} update 升级，"
+                        f"失败会自动回滚）")
+        else:
+            rec("ok", f"已是最新版本 {VERSION}")
+    snaps = snapshot_list()
+    if snaps:
+        broken = [d for d in snaps if not snapshot_verify(d)[0]]
+        if broken:
+            rec("warn", f"有 {len(broken)} 份版本快照损坏，回滚到它们会失败："
+                        f"{', '.join(d.name for d in broken[:3])}")
     if getattr(args, "json", False):
         # --json 必须只吐 JSON：上面的检查过程已经往 stdout 打了一堆人类可读的行，
         # 脚本解析会炸。所以 json 模式改成把明细也塞进结构里，不混输出。
@@ -2493,7 +2815,7 @@ def cmd_up(args):
             stop_core(quiet=True)
             cfg["client"]["tun"]["enabled"] = False
             save_cfg(cfg)
-            die("TUN 接口未建立（utun9 不可用，可能被其他 VPN 占用）\n"
+            die(f"TUN 接口未建立（{tun_iface()} 不可用，可能被其他 VPN 占用）\n"
                 "  已回滚：DNS 已还原、系统代理未改、TUN 标记已清")
         if args.sysproxy:
             warn("TUN 模式下系统代理是多余的，已自动关闭")
@@ -2502,7 +2824,7 @@ def cmd_up(args):
         bad = dns_misconfigured(cfg)
         if bad:
             warn(f"这些网卡的 DNS 没指到 TUN：{bad}（TUN 下可能仍有本地解析）")
-        out(f"  TUN：{C_OK}utun9 全局接管{C_R}（系统代理已关，DNS 指向 {tun_dns_addr(cfg)}）")
+        out(f"  TUN：{C_OK}{tun_iface()} 全局接管{C_R}（系统代理已关，DNS 指向 {tun_dns_addr(cfg)}）")
     else:
         do_sysproxy = cfg["client"].get("system_proxy", True) and not args.no_sysproxy
         if do_sysproxy:
@@ -2818,6 +3140,614 @@ def cmd_restore(args):
         info("跑 proxyctl gen 重新生成配置；内核在跑的话需要 proxyctl restart 才生效")
 
 
+# --------------------------------------------------------------------------- 版本快照 / 回滚
+#
+# 注意区分两件事：
+#   backup/restore（上面）—— 归档的是「本机数据」（节点、订阅、runtime 配置），
+#     用于换机器、误删、误改节点。
+#   snapshot/rollback（下面）—— 归档的是「程序本身」（proxyctl、subcmd.py、
+#     各 py 脚本、bin/、assets/），用于升级后新版起不来时退回上一个可用版本。
+# 两者互不替代：升级失败时把数据回滚了没用，程序还是坏的。
+
+SNAPSHOT_META = "snapshot.json"
+
+
+def _snapshot_items():
+    """程序本体：升级时会被替换的文件。数据文件（nodes.json 等）不在其中。"""
+    items = [ROOT / "proxyctl", ROOT / "subcmd.py", ROOT / "watchdog.py",
+             ROOT / "monitor-vps.py", ROOT / "refresh-free-nodes.py"]
+    core = ROOT / "bin" / "sing-box"
+    if core.exists():
+        items.append(core)
+    # MANIFEST.json 也随升级替换，必须一起快照 —— 否则回滚后它仍写着新版本号，
+    # install.sh 和下一次 update 都会读到错误的版本。
+    manifest = ROOT / "MANIFEST.json"
+    if manifest.exists():
+        items.append(manifest)
+    return [p for p in items if p.exists()]
+
+
+def snapshot_list():
+    """按时间倒序返回 .snapshots/ 下的快照目录。"""
+    if not SNAPSHOT_DIR.exists():
+        return []
+    dirs = [d for d in SNAPSHOT_DIR.iterdir() if d.is_dir() and not d.name.startswith(".")]
+    return sorted(dirs, key=lambda d: d.name, reverse=True)
+
+
+def snapshot_current():
+    """当前版本号（用于判断快照是否与现版本相同）。"""
+    return VERSION
+
+
+def snapshot_create(reason="manual", quiet=False):
+    """给当前程序本体打一份快照，返回快照目录路径。
+
+    快照里同时写一份 snapshot.json，记录版本号、时间、原因、文件清单与校验和，
+    回滚时据此校验完整性，避免「回滚到一个同样损坏的版本」。
+    """
+    import hashlib
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = SNAPSHOT_DIR / stamp
+    n = 1
+    while dest.exists():
+        dest = SNAPSHOT_DIR / f"{stamp}-{n}"
+        n += 1
+    dest.mkdir(parents=True, exist_ok=True)
+    files = []
+    for p in _snapshot_items():
+        rel = p.relative_to(ROOT)
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # 内核二进制 32MB 且几乎不随版本变，用硬链接省磁盘。
+        # 只对 bin/ 下的文件这么做：脚本本体必须真实拷贝 —— 硬链接会共享 inode，
+        # 万一有人原地改 proxyctl，快照会跟着一起变，回滚就失去意义了。
+        linked = False
+        if rel.parts[0] == "bin" and p.stat().st_size > 1_000_000:
+            try:
+                os.link(p, target)
+                linked = True
+            except OSError:
+                pass
+        if not linked:
+            shutil.copy2(p, target)
+            try:
+                os.chmod(target, 0o755 if os.access(p, os.X_OK) else 0o644)
+            except OSError:
+                pass
+        files.append({"path": str(rel), "size": target.stat().st_size,
+                      "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+                      "hardlink": linked})
+    meta = {"version": VERSION, "created_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "reason": reason, "files": files}
+    (dest / SNAPSHOT_META).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    # 只保留最近 N 份：快照含内核二进制（32MB），留太多会吃掉磁盘
+    for old in snapshot_list()[SNAPSHOT_KEEP:]:
+        shutil.rmtree(old, ignore_errors=True)
+    if not quiet:
+        ok(f"已快照当前版本 {VERSION} → {_rel(dest)}（{len(files)} 个文件）")
+    return dest
+
+
+def _snapshot_load(d):
+    """读快照元信息，损坏则返回 None。"""
+    meta = Path(d) / SNAPSHOT_META
+    if not meta.exists():
+        return None
+    try:
+        return json.loads(meta.read_text())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def snapshot_verify(d):
+    """校验快照内文件与元信息里的 sha256 是否一致。返回 (ok, 问题描述)。"""
+    import hashlib
+    meta = _snapshot_load(d)
+    if not meta:
+        return False, "快照缺少或无法读取 snapshot.json"
+    for f in meta.get("files") or []:
+        p = Path(d) / f["path"]
+        if not p.exists():
+            return False, f"缺少文件 {f['path']}"
+        got = hashlib.sha256(p.read_bytes()).hexdigest()
+        if got != f.get("sha256"):
+            return False, f"{f['path']} 校验和不符（快照已损坏）"
+    return True, ""
+
+
+def snapshot_restore(d, quiet=False):
+    """把程序本体回滚到指定快照。返回还原的文件列表。"""
+    d = Path(d)
+    okv, why = snapshot_verify(d)
+    if not okv:
+        die(f"快照不可用：{why}")
+    meta = _snapshot_load(d) or {}
+    restored = []
+    for f in meta.get("files") or []:
+        src = d / f["path"]
+        dest = ROOT / f["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # 先写临时文件再原子替换：避免回滚途中被打断留下半个可执行文件
+        tmp = dest.with_suffix(dest.suffix + ".rollback-tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+        if f["path"] in ("proxyctl", "bin/sing-box"):
+            try:
+                os.chmod(dest, 0o755)
+            except OSError:
+                pass
+        restored.append(f["path"])
+    if not quiet:
+        ok(f"已回滚到 {meta.get('version', '?')}（快照 {d.name}，{len(restored)} 个文件）")
+        info("跑 proxyctl gen 重新生成配置；内核在跑的话需要 proxyctl restart 才生效")
+    return restored
+
+
+def cmd_snapshot(args):
+    """快照管理：list / create / verify / restore。"""
+    as_json = getattr(args, "json", False)
+    action = getattr(args, "action", "list") or "list"
+    if action == "create":
+        d = snapshot_create(reason="manual", quiet=as_json)
+        if as_json:
+            meta = _snapshot_load(d) or {}
+            out(json.dumps({"ok": True, "path": str(d), "version": meta.get("version"),
+                            "files": len(meta.get("files") or [])}, ensure_ascii=False))
+        return
+    snaps = snapshot_list()
+    if action == "list":
+        rows = []
+        for d in snaps:
+            meta = _snapshot_load(d) or {}
+            rows.append({"path": str(d), "name": d.name, "version": meta.get("version"),
+                         "created_at": meta.get("created_at"), "reason": meta.get("reason"),
+                         "files": len(meta.get("files") or [])})
+        if as_json:
+            out(json.dumps({"ok": True, "current": VERSION, "snapshots": rows}, ensure_ascii=False))
+            return
+        if not rows:
+            info("还没有任何快照（升级前会自动打，也可以 proxyctl snapshot create）")
+            return
+        out(f"\n{C_OK}版本快照{C_R}（{_rel(SNAPSHOT_DIR)}/，当前 {VERSION}）：")
+        for r in rows:
+            out(f"  {r['created_at'] or '?':<20} {r['version'] or '?':<10} "
+                f"{r['reason'] or '':<12} {r['name']}")
+        return
+    if action == "verify":
+        bad = 0
+        for d in snaps:
+            okv, why = snapshot_verify(d)
+            if as_json:
+                continue
+            (ok if okv else err)(f"{d.name}: {'完好' if okv else why}")
+            bad += 0 if okv else 1
+        if as_json:
+            out(json.dumps({"ok": bad == 0, "checked": len(snaps), "broken": bad}, ensure_ascii=False))
+        return
+    if action == "restore":
+        target = getattr(args, "snapshot", None)
+        if not target:
+            if not snaps:
+                die("没有可回滚的快照")
+            target = snaps[0]
+        else:
+            cand = Path(target)
+            if not cand.is_absolute():
+                cand = SNAPSHOT_DIR / target
+            target = cand
+        if not Path(target).exists():
+            die(f"找不到快照：{target}")
+        restored = snapshot_restore(target, quiet=as_json)
+        if as_json:
+            out(json.dumps({"ok": True, "snapshot": str(target), "restored": restored},
+                           ensure_ascii=False))
+        return
+    die(f"未知操作：{action}")
+
+
+# --------------------------------------------------------------------------- 自更新
+#
+# 发布源是一个「目录」：本地路径或 http(s) 前缀都行，里面按约定放
+#   latest.txt                       —— 最新版本号（一行）
+#   proxyctl-<ver>-<os>-<arch>.tar.gz —— 发布归档
+#   同名 .sha256                      —— 归档校验和
+# 这样既能测本地 dist/，也能挂到任意静态站/GitHub Release。
+
+DEFAULT_UPDATE_SOURCE = "https://github.com/zc/proxyctl/releases/latest/download"
+UPDATE_LOG = RUNTIME / "update.log"
+UPDATE_STATE = RUNTIME / "update_state.json"
+
+
+def _is_url(s):
+    return str(s).startswith(("http://", "https://"))
+
+
+def _join_source(base, name):
+    if _is_url(base):
+        return base.rstrip("/") + "/" + name
+    return str(Path(base) / name)
+
+
+def _read_source(base, name, timeout=15):
+    """从发布源读一个小文本文件（latest.txt / .sha256）。"""
+    url = _join_source(base, name)
+    if _is_url(url):
+        req = urllib.request.Request(url, headers={"User-Agent": f"proxyctl/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode().strip()
+    p = Path(url)
+    if not p.exists():
+        raise FileNotFoundError(f"发布源里没有 {name}")
+    return p.read_text().strip()
+
+
+def _download_source(base, name, dest, timeout=180):
+    """把归档下到 dest。返回 sha256（若发布源提供 .sha256 则以它为准做校验）。"""
+    import hashlib
+    url = _join_source(base, name)
+    h = hashlib.sha256()
+    if _is_url(url):
+        req = urllib.request.Request(url, headers={"User-Agent": f"proxyctl/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+    else:
+        src = Path(url)
+        if not src.exists():
+            raise FileNotFoundError(f"发布源里没有 {name}")
+        with open(src, "rb") as f, open(dest, "wb") as o:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                o.write(chunk)
+    return h.hexdigest()
+
+
+def _artifact_name(ver):
+    return f"proxyctl-{ver}-{platform_os()}-{platform_arch()}.tar.gz"
+
+
+def _update_log(msg):
+    """自更新要留痕：无人值守跑的时候没人看着屏幕。"""
+    try:
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        line = f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n"
+        fd = os.open(str(UPDATE_LOG), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _update_state_load():
+    if not UPDATE_STATE.exists():
+        return {}
+    try:
+        return json.loads(UPDATE_STATE.read_text())
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _update_state_save(d):
+    try:
+        RUNTIME.mkdir(parents=True, exist_ok=True)
+        secure_write(UPDATE_STATE, json.dumps(d, ensure_ascii=False, indent=2) + "\n", 0o600)
+    except OSError:
+        pass
+
+
+def _ver_tuple(s):
+    """'0.2.1' → (0, 2, 1)，用于比较。非数字段按 0 处理。"""
+    parts = []
+    for seg in re.split(r"[.\-+]", str(s).strip().lstrip("v")):
+        m = re.match(r"(\d+)", seg)
+        parts.append(int(m.group(1)) if m else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:4])
+
+
+def _ver_newer(a, b):
+    return _ver_tuple(a) > _ver_tuple(b)
+
+
+def update_source(args=None):
+    """发布源优先级：--source > 环境变量 > nodes.json 里的 update.source > 默认。"""
+    if args is not None and getattr(args, "source", None):
+        return args.source
+    env = os.environ.get("PROXYCTL_UPDATE_SOURCE")
+    if env:
+        return env
+    try:
+        cfg = load_cfg(create=False)
+        src = (cfg.get("update") or {}).get("source")
+        if src:
+            return src
+    except Exception:  # noqa: BLE001
+        pass
+    return DEFAULT_UPDATE_SOURCE
+
+
+def update_latest_version(source):
+    """问发布源当前最新版本号。"""
+    try:
+        return _read_source(source, "latest.txt").split()[0]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def core_stoppable():
+    """当前用户能不能停掉正在跑的内核。
+
+    TUN 模式必须 root 起内核，之后普通用户 `proxyctl down` 是停不掉的 ——
+    stop_core 会 die。升级流程里必须先问这一句，否则升级到一半被 SystemExit 打断，
+    用户会卡在「文件已替换但内核没验证」的半吊子状态。
+    """
+    pid = running_pid()
+    if not pid:
+        return True
+    if os.geteuid() == 0:
+        return True
+    try:
+        os.kill(pid, 0)
+        return True          # 同用户，能发信号
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        rc, _ = sh(["sudo", "-n", "true"], timeout=10)
+        return rc == 0
+
+
+def _health_check(cfg, was_running):
+    """升级后的健康检查。
+
+    分两步，且都尊重用户当前状态：
+      1. 配置校验 —— 用新内核 `check -c` 跑一遍，这能抓住「新版改了配置格式」这类
+         最常见的升级事故，而且完全无副作用。
+      2. 只有升级前内核本来就在跑、**而且我们停得掉它**，才重启一次验证真的能起来。
+         否则不去动它 —— 用户手动停掉的内核不该被升级脚本偷偷拉起来，内核在跑时
+         再起一个会端口冲突，而 root 内核在非 root 会话里根本停不掉（stop_core 会 die）。
+    """
+    problems = []
+    rc, o = check_config(cfg)
+    if not rc:
+        problems.append(f"配置校验失败：{o.strip()[:200]}")
+        return problems
+    if not was_running:
+        return problems
+    if not core_stoppable():
+        warn("内核以 root 运行（TUN 模式），当前用户无权重启，跳过运行验证")
+        info(f"升级只做了配置校验；确认没问题后跑 sudo {Path(__file__).name} restart 让新版本真正生效")
+        return problems
+    try:
+        stop_core(quiet=True)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        start_core(cfg)
+    except SystemExit:
+        problems.append("内核起不来（start_core 失败，详见 runtime/sing-box.log）")
+        return problems
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"内核起不来：{e}")
+        return problems
+    try:
+        d = api_get("/version", timeout=5)
+        if not d.get("version"):
+            problems.append("内核起来了但 clash api 无响应")
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"内核 API 不可达：{e}")
+    return problems
+
+
+def cmd_update(args):
+    """检查/安装新版本。任何一步失败都回滚到升级前的快照。"""
+    as_json = getattr(args, "json", False)
+    auto = getattr(args, "auto", False)
+    check_only = getattr(args, "check", False)
+    source = update_source(args)
+
+    def emit(payload):
+        if as_json:
+            out(json.dumps(payload, ensure_ascii=False))
+        return payload
+
+    latest = update_latest_version(source)
+    if not latest:
+        _update_log(f"检查失败：发布源不可用（{source}）")
+        if as_json:
+            emit({"ok": False, "error": "发布源不可用", "source": source})
+            return
+        if auto:
+            # 无人值守场景下源不可达不算故障，静默退出
+            _update_log("自动更新跳过：发布源不可达")
+            return
+        die(f"连不上发布源：{source}\n"
+            f"  用 --source 指定本地目录或镜像，例如 --source ./dist")
+
+    want = getattr(args, "version", None) or latest
+    cur = VERSION
+    newer = _ver_newer(want, cur)
+    if not newer and not getattr(args, "force", False):
+        _update_log(f"已是最新（{cur}），远端 {latest}")
+        if as_json:
+            emit({"ok": True, "up_to_date": True, "current": cur, "latest": latest})
+            return
+        ok(f"已是最新版本 {cur}（远端 {latest}）")
+        return
+    if check_only:
+        if as_json:
+            emit({"ok": True, "up_to_date": False, "current": cur, "latest": latest,
+                  "target": want})
+            return
+        ok(f"有新版本：{cur} → {want}")
+        info(f"安装：{Path(__file__).name} update")
+        return
+
+    # ---- 开始升级 ----
+    if not as_json:
+        out(f"\n{C_OK}升级 {cur} → {want}{C_R}")
+    artifact = _artifact_name(want)
+    work = Path(tempfile.mkdtemp(prefix="proxyctl-update-"))
+    try:
+        dest = work / artifact
+        if not as_json:
+            info(f"下载 {artifact} …")
+        try:
+            got = _download_source(source, artifact, dest)
+        except Exception as e:  # noqa: BLE001
+            _update_log(f"下载失败：{e}")
+            if as_json:
+                emit({"ok": False, "error": f"下载失败：{e}", "artifact": artifact})
+                return
+            die(f"下载失败：{e}")
+        # 校验：发布源给了 .sha256 就必须对得上，否则拒绝安装
+        want_sum = ""
+        try:
+            want_sum = _read_source(source, artifact + ".sha256").split()[0]
+        except Exception:  # noqa: BLE001
+            want_sum = ""
+        if want_sum and want_sum.lower() != got.lower():
+            _update_log(f"校验失败：期望 {want_sum} 实际 {got}")
+            if as_json:
+                emit({"ok": False, "error": "校验和不符", "expected": want_sum, "actual": got})
+                return
+            die(f"归档校验和不符，拒绝安装\n  期望 {want_sum}\n  实际 {got}")
+        if not want_sum and not as_json:
+            warn("发布源没提供 .sha256，跳过校验和比对（仅校验了归档结构）")
+
+        # 解包并核对清单
+        import tarfile
+        import hashlib
+        ext = work / "extract"
+        ext.mkdir()
+        try:
+            with tarfile.open(str(dest), "r:gz") as tf:
+                for m in tf.getmembers():
+                    # 防路径穿越：只接受相对路径且不含 ..
+                    if m.name.startswith("/") or ".." in Path(m.name).parts:
+                        die(f"归档里有可疑路径，拒绝安装：{m.name}")
+                tf.extractall(str(ext))
+        except SystemExit:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _update_log(f"解包失败：{e}")
+            if as_json:
+                emit({"ok": False, "error": f"解包失败：{e}"})
+                return
+            die(f"解包失败：{e}")
+        roots = [d for d in ext.iterdir() if d.is_dir()]
+        if len(roots) != 1:
+            die(f"归档结构异常：期望单个顶层目录，实际 {len(roots)} 个")
+        newroot = roots[0]
+        manifest_path = newroot / "MANIFEST.json"
+        if not manifest_path.exists():
+            die("归档缺少 MANIFEST.json，无法校验")
+        manifest = json.loads(manifest_path.read_text())
+        if manifest.get("os") and manifest["os"] != platform_os():
+            die(f"平台不匹配：归档是 {manifest['os']}，当前是 {platform_os()}")
+        if manifest.get("arch") and manifest["arch"] != platform_arch():
+            die(f"架构不匹配：归档是 {manifest['arch']}，当前是 {platform_arch()}")
+        if str(manifest.get("version")) != str(want):
+            die(f"版本不一致：清单写 {manifest.get('version')}，请求 {want}")
+        bad = []
+        for f in manifest.get("files") or []:
+            p = newroot / f["path"]
+            if not p.exists():
+                bad.append(f"{f['path']} 缺失")
+                continue
+            if hashlib.sha256(p.read_bytes()).hexdigest() != f.get("sha256"):
+                bad.append(f"{f['path']} 校验和不符")
+        if bad:
+            die("归档内容校验失败：\n  " + "\n  ".join(bad))
+        if not as_json:
+            info(f"校验通过（{len(manifest.get('files') or [])} 个文件）")
+
+        # 升级前快照：这是回滚的唯一依靠
+        snap = snapshot_create(reason=f"before-update-{want}", quiet=as_json)
+        if not as_json:
+            info(f"已快照 {cur} → {snap.name}")
+
+        # 替换程序本体（数据文件不动）
+        replaced = []
+        for f in manifest.get("files") or []:
+            rel = Path(f["path"])
+            # 只替换程序本体，绝不碰 nodes.json / subs.json / runtime/
+            if rel.parts[0] in ("nodes.json", "subs.json", "runtime", "backups"):
+                continue
+            src = newroot / rel
+            dst = ROOT / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_suffix(dst.suffix + ".update-tmp")
+            shutil.copy2(src, tmp)
+            if os.access(src, os.X_OK):
+                os.chmod(tmp, 0o755)
+            os.replace(tmp, dst)
+            replaced.append(str(rel))
+        # MANIFEST.json 不能出现在自己的 files 里（自引用哈希不可能），所以要单独拷。
+        # 不拷的话升级后仓库里的 MANIFEST 还停在旧版本号，install.sh / 后续升级会读错。
+        new_manifest = newroot / "MANIFEST.json"
+        if new_manifest.exists():
+            tmp = ROOT / "MANIFEST.json.update-tmp"
+            shutil.copy2(new_manifest, tmp)
+            os.replace(tmp, ROOT / "MANIFEST.json")
+            replaced.append("MANIFEST.json")
+        if not as_json:
+            ok(f"已替换 {len(replaced)} 个文件")
+
+        # 健康检查：起不来就回滚
+        cfg = load_cfg()
+        was_running = bool(running_pid())
+        problems = _health_check(cfg, was_running)
+        if problems:
+            _update_log(f"健康检查失败，回滚：{problems}")
+            snapshot_restore(snap, quiet=True)
+            # 回滚后把旧版本重新拉起来，别让用户停留在「内核被停了」的状态
+            if was_running:
+                try:
+                    start_core(cfg, quiet=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            if not as_json:
+                err("新版本健康检查未通过，已回滚：")
+                for p in problems:
+                    out(f"    · {p}")
+            if as_json:
+                emit({"ok": False, "error": "健康检查失败，已回滚", "problems": problems,
+                      "rolled_back_to": cur})
+            return
+
+        # 成功
+        _update_state_save({"last_check": datetime.datetime.now().isoformat(timespec="seconds"),
+                            "last_version": want, "last_ok": True})
+        _update_log(f"升级成功 {cur} → {want}")
+        if as_json:
+            emit({"ok": True, "from": cur, "to": want, "snapshot": str(snap),
+                  "files": replaced})
+            return
+        ok(f"升级完成：{cur} → {want}")
+        info(f"回滚随时可用：{Path(__file__).name} snapshot restore {snap.name}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_update_status(args):
+    """给 doctor / status 用：返回 (最新版本, 是否有更新, 错误)。"""
+    src = update_source(args)
+    latest = update_latest_version(src)
+    if not latest:
+        return "", False, "发布源不可达"
+    return latest, _ver_newer(latest, VERSION), ""
+
 
 def build_parser():
     p = argparse.ArgumentParser(prog="proxyctl", description="自建轻量代理客户端（sing-box 前端）")
@@ -2897,6 +3827,7 @@ def build_parser():
 
     sp = sub.add_parser("doctor", help="体检")
     sp.add_argument("--fix", action="store_true", help="自动修复可修项（权限/系统代理/DNS/规则集）")
+    sp.add_argument("--check-update", action="store_true", help="顺带检查有没有新版本（会联网）")
     sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_doctor)
     sp = sub.add_parser("disable", help="停用节点（不进 selector）")
@@ -2985,6 +3916,25 @@ def build_parser():
     sp.add_argument("-l", "--list", action="store_true", help="列出所有备份")
     sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_restore)
+
+    sp = sub.add_parser("snapshot", help="程序版本快照（升级/回滚用）")
+    sp.add_argument("action", nargs="?", default="list",
+                    choices=["list", "create", "verify", "restore"],
+                    help="list（默认）/ create / verify / restore")
+    sp.add_argument("snapshot", nargs="?", help="restore 时的快照名（省略=最新）")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_snapshot)
+
+    sp = sub.add_parser("update", help="检查/安装新版本（失败自动回滚）")
+    sp.add_argument("--check", action="store_true", help="只检查，不安装")
+    sp.add_argument("--auto", action="store_true",
+                    help="无人值守：有新版本就装，失败自动回滚（供定时任务用）")
+    sp.add_argument("--version", help="安装指定版本（默认最新）")
+    sp.add_argument("--source", help="发布源：本地目录或 http(s) 地址")
+    sp.add_argument("--force", action="store_true", help="同版本也重装")
+    sp.add_argument("--no-restart", action="store_true", help="装完不重启内核")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_update)
 
     sp = sub.add_parser("sub", help="订阅管理（拉取→去重→实测→排序）")
     ssp = sp.add_subparsers(dest="sub_cmd", required=True)

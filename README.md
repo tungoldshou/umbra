@@ -1,10 +1,10 @@
 # proxyctl
 
-macOS 上的自建轻量代理客户端：sing-box 内核的前端，Python 单文件、零第三方依赖。
+macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Python 单文件、零第三方依赖。
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.2.1（`./proxyctl -V`）
+- 版本：0.3.0（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -63,6 +63,8 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl repair` | TUN 没跑但 DNS 仍指向 TUN 时自救（登录时自动跑） |
 | `proxyctl backup [--keep N]` | 归档 nodes.json / subs.json / runtime 配置到 `backups/`（默认留 10 份） |
 | `proxyctl restore [--list\|<文件>]` | 列出备份 / 从备份还原（还原前会自动再备份一次） |
+| `proxyctl snapshot [list\|create\|verify\|restore]` | 程序本体快照（升级/回滚用）；`restore` 不带参数回滚到最新一份 |
+| `proxyctl update [--check\|--auto]` | 检查/安装新版本：校验 sha256 + MANIFEST，升级前自动快照，健康检查失败自动回滚 |
 | `proxyctl sub add/update/list` | 订阅管理（拉取→去重→实测→排序） |
 
 ## 目录结构
@@ -75,7 +77,12 @@ bin/sing-box            内核二进制（39M，不入库；proxyctl setup 从 v
 assets/srss/*.srs       geosite/geoip 规则集（不入库；proxyctl rules update 生成）
 runtime/                config.json、pid、日志、cache.db、DNS/系统代理备份（不入库）
 backups/                proxyctl backup 的归档（tar.gz，含 nodes/subs/runtime 配置；不入库）
-launchd/                守护任务模板（__ROOT__ 占位）+ install.sh
+.snapshots/             proxyctl snapshot 的程序本体快照（升级/回滚用；不入库）
+launchd/                守护任务模板（__ROOT__ / __PYTHON__ 占位）+ install.sh
+systemd/                Linux 守护任务模板（.service/.timer，__ROOT__ / __PYTHON__ 占位）+ install.sh
+install.sh              顶层安装器：检测 OS/架构/init/依赖，安装、升级、回滚、卸载
+get.sh                  curl | bash 引导安装（PROXYCTL_BASE_URL 可换下载源）
+build-release.sh        打发布包：tar.gz + .sha256 + latest.txt（proxyctl update 的发布源）
 watchdog.py             看门狗：当前节点挂了自动切换，全挂则刷新节点列表
 monitor-vps.py          VPS 流量/服务健康/线路延迟巡检
 monitor-vps.local.example.json  VPS 连接信息示例（真实值放 monitor-vps.local.json，不入库）
@@ -141,6 +148,16 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+### 0.3.0（2026-10-23）
+
+分发与升级：
+- **平台抽象层**：`platform_os()/platform_arch()/init_system()`；TUN 接口名平台化（macOS `utun9` / Linux `proxyctl-tun`）；系统代理 Linux 走 gsettings，非 GNOME 写 `~/.config/proxyctl/env.sh` 并**明确提示无法全局生效**；DNS 接管 Linux 走 `resolvectl`，回退 `resolv.conf`。
+- **版本快照**：`proxyctl snapshot create/list/verify/restore`，快照落在 `.snapshots/`，保留 5 份；内核二进制用硬链接省 32MB，脚本本体真实拷贝（否则原地改文件会污染快照）；回滚逐文件 sha256 校验 + `os.replace` 原子替换。
+- **升级**：`proxyctl update`，发布源支持本地目录或 http(s)；校验 `.sha256` + `MANIFEST.json` 的 os/arch/逐文件哈希；**拒绝归档路径穿越**；升级前自动快照，健康检查失败自动回滚并把旧内核拉起来。
+- **健康检查尊重用户状态**：配置校验无副作用先跑；只有升级前内核本来在跑**且当前用户停得掉它**才重启验证 —— root 起的 TUN 内核在非 root 会话里停不掉，此时降级为「只校验配置 + 提示 sudo restart」，而不是让升级半途 die。
+- **自动更新**：`launchd/com.zc.proxyctl.update.plist`（每天一次 `proxyctl update --auto`），失败自动回滚；`doctor --check-update` 顺带查新版本，`doctor` 还会检查快照是否损坏。
+- 分发产物：`build-release.sh` 产出 `tar.gz + .sha256 + latest.txt`；`get.sh` 支持 `curl | bash` 安装（`PROXYCTL_BASE_URL` 可换源）；顶层 `install.sh` 检测 OS/架构/init 系统/依赖并支持 `--rollback/--uninstall`。
 
 - **0.2.1**（2026-10-23）：补齐遗留项。
   - 新增 `proxyctl backup` / `proxyctl restore`：把 `nodes.json`、`subs.json` 和
