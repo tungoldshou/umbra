@@ -15,7 +15,15 @@ LAUNCH_DIR="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 CMD="${1:-install}"
 
-templates=("$ROOT"/launchd/com.zc.proxyctl.*.plist)
+# 注意：com.zc.proxyctl.autostart 不在这里装 —— 它对应 `proxyctl agent install`，
+# 属于"开机自动拉起内核"的可选项，由用户显式决定；本脚本只装常驻的维护任务。
+templates=()
+for f in "$ROOT"/launchd/com.zc.proxyctl.*.plist; do
+  case "$(basename "$f")" in
+    com.zc.proxyctl.autostart.plist) continue ;;
+  esac
+  templates+=("$f")
+done
 
 render() { sed "s|__ROOT__|$ROOT|g" "$1"; }
 

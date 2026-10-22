@@ -5,7 +5,7 @@
 设计
   - 拉取：curl 直连，失败自动改走本机代理（有些订阅站需要代理才通）
   - 解析：base64 URI 列表 / 明文 URI 列表 / Clash YAML（需要 PyYAML）
-  - 实测：临时 sing-box 实例（127.0.0.1:11908 / API 11913）逐个切 selector 打 204，双次确认
+  - 实测：临时 sing-box 实例（端口按 pid 派生，见 test_ports()）逐个切 selector 打 204，双次确认
   - 落库：按延迟排序，写成 <订阅名>-01… 节点，source 标记 sub:<name>，便于整组替换
 """
 from __future__ import annotations
@@ -21,8 +21,35 @@ import time
 import urllib.parse
 from pathlib import Path
 
-TEST_PORT, TEST_API = 11908, 11913
 SUB_UA = "v2rayN/7.14.5"
+
+
+def test_ports():
+    """临时内核用的端口，按 pid 派生。
+
+    以前写死 11908/11913，而 refresh-free-nodes.py 用的是同一对端口：
+    两个脚本同时跑（比如 launchd 的 refresh 撞上手动 proxyctl sub update）
+    就会有一个抢不到端口，临时内核起不来，实测全部失败，看起来像"订阅节点全挂"。
+    """
+    # 20000-24000 之间，避开 macOS 临时端口段(49152+)与常用服务端口
+    base = 20000 + (os.getpid() % 2000) * 2
+    return base, base + 1
+
+
+def wait_port(port, timeout=8.0):
+    """等临时内核的端口真的能连上。
+
+    以前是固定 time.sleep(2.5)：机器忙的时候内核还没 bind，后面的探测全 401/连不上，
+    于是好节点被误判成坏节点。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        time.sleep(0.1)
+    return False
 
 
 # --------------------------------------------------------------------------- 存储
@@ -355,38 +382,46 @@ def probe_outbounds(ctx, out, meta, limit=None, timeout=8):
     if not cand:
         return [], 0
     tags = [m["tag"] for _o, m in cand]
+    test_port, test_api = test_ports()
     # 临时实例的 clash api 必须带 secret：主配置已经设了 secret，
     # ctx.api_put() 默认会读同一个 secret 文件加 Authorization 头，这里保持一致。
     secret = ctx.api_secret()
     cfg = {
         "log": {"level": "error"},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
-        "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": TEST_PORT}],
+        "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": test_port}],
         "outbounds": ([{"type": "selector", "tag": "proxy", "outbounds": tags,
                         "default": tags[0]}]
                       + [by_tag[t] for t in tags]
                       + [{"type": "direct", "tag": "direct"}]),
         "route": {"final": "proxy", "default_domain_resolver": {"server": "local"}},
-        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{TEST_API}",
+        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{test_api}",
                                        "secret": secret}},
     }
     tmp = Path(ctx.RUNTIME) / "sub-test.json"
     ctx.secure_write(tmp, json.dumps(cfg, ensure_ascii=False), 0o600)  # 含节点凭据
     proc = subprocess.Popen([str(ctx.core_path()), "run", "-c", str(tmp)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2.5)
+    if not wait_port(test_port):
+        proc.kill()
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        ctx.warn(f"临时内核没起来（端口 {test_port} 无响应），本次跳过实测")
+        return [], reached
     results = []
     try:
         for o, m in cand:
             try:
                 ctx.api_put("/proxies/proxy", {"name": m["tag"]},
-                            api_port=TEST_API, timeout=5)
+                            api_port=test_api, timeout=5)
             except Exception:  # noqa: BLE001
                 continue
-            good, t1 = probe_once(ctx, TEST_PORT, timeout)
+            good, t1 = probe_once(ctx, test_port, timeout)
             if not good:
                 continue
-            good2, t2 = probe_once(ctx, TEST_PORT, timeout)
+            good2, t2 = probe_once(ctx, test_port, timeout)
             if not good2:
                 continue
             results.append((m, o, max(1, int(math.floor(min(t1, t2) * 1000)))))

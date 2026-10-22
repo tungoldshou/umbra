@@ -25,7 +25,7 @@
   proxyctl doctor                体检（DNS 加密、TUN/DNS 接管、config 权限、API 鉴权、规则集、日志真实报错）
   proxyctl rules update          更新 geosite/geoip/广告规则集（.srs 下架时回退 geo db 导出）
   proxyctl log [-f] [-e|--errors]    看日志；--errors 按类别聚合本次运行的报错（区分噪音）
-  proxyctl agent install|uninstall|status   开机自启（launchd）
+  proxyctl agent install|uninstall|status   开机自启（与 launchd/ 模板同一套机制）
   proxyctl sub add <url> --name X     订阅管理（拉取→去重→实测→按延迟排序）
   proxyctl sub update --all            更新全部订阅（--no-restart 只写配置）
 """
@@ -61,8 +61,9 @@ LOG_KEEP = 7                     # 按天归档，保留最近 7 份
 OVERRIDE_PATH = RUNTIME / "overrides.json"
 SYSPROXY_STATE = RUNTIME / "sysproxy_backup.json"
 API_SECRET_PATH = RUNTIME / "api_secret"
-AGENT_LABEL = "com.local.proxyctl"
+AGENT_LABEL = "com.zc.proxyctl.autostart"
 AGENT_PATH = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
+LAUNCH_DIR = Path.home() / "Library" / "LaunchAgents"
 V2RAYN_HOME = Path.home() / "Library" / "Application Support" / "v2rayN"
 
 C_OK, C_WARN, C_ERR, C_DIM, C_R = "\033[32m", "\033[33m", "\033[31m", "\033[2m", "\033[0m"
@@ -1749,38 +1750,72 @@ def cmd_log(args):
 
 # --------------------------------------------------------------------------- launchd 自启
 
+def cmd_autostart(args):
+    """launchd 开机调用的入口：只在没跑的时候拉起来，并且绝不静默降级。
+
+    以前 `agent install` 写的是 `proxyctl up`，开机后不管当前是不是 TUN 模式都按
+    系统代理起 —— TUN 用户开机后流量会短暂裸奔（系统代理指向一个没起来的端口）。
+    现在：TUN 模式需要 root，普通 launchd agent 起不来，就明确记日志并放弃，
+    由 watchdog / 用户手动 sudo up --tun 接管，而不是假装成功。
+    """
+    cfg = load_cfg()
+    if running_pid():
+        info("内核已在运行，跳过")
+        return
+    if tun_configured(cfg):
+        if os.geteuid() != 0:
+            warn("当前是 TUN 模式，需要 root 才能启动；跳过自动启动")
+            warn("请手动执行：sudo proxyctl up --tun（或把本任务装成 LaunchDaemon）")
+            return
+        args.tun = True
+    args.port = None
+    args.api_port = None
+    args.node = None
+    args.no_sysproxy = False
+    args.no_test = True
+    args.sysproxy = False
+    cmd_up(args)
+
+
 def cmd_agent(args):
+    """开机自启管理。统一走 launchd/ 模板那一套（bootstrap/bootout + com.zc.proxyctl.*）。
+
+    历史包袱：这里以前自己手写一个 com.local.proxyctl.plist 并用已废弃的
+    launchctl load/unload 加载，与 launchd/ 下 5 个模板形成两套并存的机制；
+    两套都装时开机会有两个进程抢同一个端口。现在只保留一套。
+    """
+    template = ROOT / "launchd" / "com.zc.proxyctl.autostart.plist"
+    domain = f"gui/{os.getuid()}"
     if args.action == "install":
-        py = sys.executable or "/usr/bin/python3"
-        plist = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>{AGENT_LABEL}</string>
-  <key>ProgramArguments</key><array>
-    <string>{py}</string><string>{ROOT / 'proxyctl'}</string><string>up</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><false/>
-  <key>StandardOutPath</key><string>{RUNTIME / 'agent.out.log'}</string>
-  <key>StandardErrorPath</key><string>{RUNTIME / 'agent.err.log'}</string>
-</dict></plist>
-"""
+        if not template.exists():
+            die(f"找不到模板：{template}")
         AGENT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        AGENT_PATH.write_text(plist)
-        sh(["launchctl", "unload", str(AGENT_PATH)], timeout=15)
-        rc, o = sh(["launchctl", "load", str(AGENT_PATH)], timeout=15)
-        ok(f"已安装开机自启：{AGENT_PATH}") if rc == 0 else warn(f"load 返回 {rc}: {o}")
+        rendered = template.read_text().replace("__ROOT__", str(ROOT))
+        AGENT_PATH.write_text(rendered)
+        sh(["launchctl", "bootout", f"{domain}/{AGENT_LABEL}"], timeout=15)
+        rc, o = sh(["launchctl", "bootstrap", domain, str(AGENT_PATH)], timeout=15)
+        ok(f"已安装开机自启：{AGENT_PATH}") if rc == 0 else die(f"bootstrap 失败（{rc}）：{o}")
+        info("注意：TUN 模式需要 root，launchd 普通任务起不来；TUN 用户请用 "
+             "sudo proxyctl up --tun，或把该任务装成 LaunchDaemon")
     elif args.action == "uninstall":
+        sh(["launchctl", "bootout", f"{domain}/{AGENT_LABEL}"], timeout=15)
         if AGENT_PATH.exists():
-            sh(["launchctl", "unload", str(AGENT_PATH)], timeout=15)
             AGENT_PATH.unlink()
             ok("已卸载开机自启")
         else:
             info("没有安装开机自启")
+        # 顺手清理历史遗留的 com.local.proxyctl（老版本装过的话会和新任务抢端口）
+        legacy = LAUNCH_DIR / "com.local.proxyctl.plist"
+        if legacy.exists():
+            sh(["launchctl", "unload", str(legacy)], timeout=15)
+            legacy.unlink()
+            ok("已清理历史遗留的 com.local.proxyctl")
     else:
         rc, o = sh(["launchctl", "list"], timeout=15)
         hit = [l for l in o.splitlines() if AGENT_LABEL in l]
         out(hit[0] if hit else "未安装")
+        if (LAUNCH_DIR / "com.local.proxyctl.plist").exists():
+            warn("检测到历史遗留的 com.local.proxyctl，跑 proxyctl agent uninstall 清理")
 
 
 # --------------------------------------------------------------------------- 生命周期命令
@@ -2120,6 +2155,10 @@ def build_parser():
     sp = sub.add_parser("agent", help="开机自启（launchd）")
     sp.add_argument("action", choices=["install", "uninstall", "status"])
     sp.set_defaults(func=cmd_agent)
+
+    # launchd 内部入口，一般不用手动跑
+    sp = sub.add_parser("autostart", help="（launchd 内部）开机自动拉起内核")
+    sp.set_defaults(func=cmd_autostart)
 
     sp = sub.add_parser("sub", help="订阅管理（拉取→去重→实测→排序）")
     ssp = sp.add_subparsers(dest="sub_cmd", required=True)

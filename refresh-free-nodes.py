@@ -31,7 +31,29 @@ NODES = os.path.join(HERE, "nodes.json")
 FREE_DIR = os.path.join(HERE, "free-nodes")
 RUNTIME = os.path.join(HERE, "runtime")
 API_SECRET_PATH = os.path.join(RUNTIME, "api_secret")
-TEST_PORT, TEST_API = 11908, 11913
+
+
+def test_ports():
+    """临时内核端口按 pid 派生：写死 11908/11913 会和 subcmd.py 抢同一对端口。
+
+    两个脚本同时跑（launchd 的 refresh 撞上手动 proxyctl sub update）时，
+    后起的那个临时内核 bind 失败直接退出，实测全部失败 → 看起来像"免费节点全挂"。
+    """
+    # 20000-24000 之间，避开 macOS 临时端口段(49152+)与常用服务端口
+    base = 20000 + (os.getpid() % 2000) * 2
+    return base, base + 1
+
+
+def wait_port(port, timeout=8.0):
+    """等临时内核端口真的能连上（替代固定 sleep 2.5）。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        time.sleep(0.1)
+    return False
 
 REPOS = [
     ("ripaojiedian/freenode", "sub"),
@@ -228,15 +250,16 @@ def run_tests(out, meta, limit=None):
         return []
     tags = [o["tag"] for o in cand]
     by_tag = {o["tag"]: o for o in cand}
+    test_port, test_api = test_ports()
     secret = api_secret()
     cfg = {
         "log": {"level": "error"},
         "dns": {"servers": [{"type": "local", "tag": "local"}]},
-        "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": TEST_PORT}],
+        "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": test_port}],
         "outbounds": ([{"type": "selector", "tag": "proxy", "outbounds": tags, "default": tags[0]}]
                       + [by_tag[t] for t in tags] + [{"type": "direct", "tag": "direct"}]),
         "route": {"final": "proxy", "default_domain_resolver": {"server": "local"}},
-        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{TEST_API}",
+        "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{test_api}",
                                        "secret": secret}},
     }
     tmp = "/tmp/refresh-free-nodes.json"
@@ -248,12 +271,19 @@ def run_tests(out, meta, limit=None):
         os.close(fd)
     proc = subprocess.Popen([SB, "run", "-c", tmp], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
-    time.sleep(2.5)
+    if not wait_port(test_port):
+        proc.kill()
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        log(f"  临时内核没起来（端口 {test_port} 无响应），本轮跳过实测")
+        return []
     ok = []
 
     def select(tag):
         req = urllib.request.Request(
-            f"http://127.0.0.1:{TEST_API}/proxies/proxy",
+            f"http://127.0.0.1:{test_api}/proxies/proxy",
             data=json.dumps({"name": tag}).encode(),
             headers={"Content-Type": "application/json",
                      "Authorization": f"Bearer {secret}"}, method="PUT")
@@ -267,12 +297,12 @@ def run_tests(out, meta, limit=None):
         for i, tag in enumerate(tags):
             if not select(tag):
                 continue
-            if probe(TEST_PORT) != "204":
+            if probe(test_port) != "204":
                 continue
-            if probe(TEST_PORT) != "204":  # 二次确认，过滤偶发
+            if probe(test_port) != "204":  # 二次确认，过滤偶发
                 continue
             g = subprocess.run(
-                ["curl", "-s", "-o", "/dev/null", "-m", "8", "-x", f"http://127.0.0.1:{TEST_PORT}",
+                ["curl", "-s", "-o", "/dev/null", "-m", "8", "-x", f"http://127.0.0.1:{test_port}",
                  "-w", "%{http_code}", "https://www.google.com/generate_204"],
                 capture_output=True, text=True).stdout.strip()
             m = meta_by_tag[tag]
