@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -723,6 +723,31 @@ def core_path(cfg=None):
     if not p.is_absolute():
         p = ROOT / p
     return p
+
+
+def core_quarantined(path):
+    """内核二进制带 com.apple.quarantine 吗？
+
+    带了这个属性的可执行文件第一次运行时 Gatekeeper 会拦一道，终端里由我们自己
+    启动（Popen 直接 execve）不受影响，但任何走 LaunchServices 的路径（Finder 双击、
+    `open`）都会弹「未打开"sing-box"」的对话框，而且没人值守时会把脚本挂住几十秒。
+    """
+    if platform_os() != "darwin" or not has_cmd("xattr"):
+        return False
+    rc, o = sh(["xattr", str(path)], timeout=5)
+    return rc == 0 and "com.apple.quarantine" in o
+
+
+def core_notarized(path):
+    """内核能被 Gatekeeper 放行吗（False = 未公证，Finder 双击会被拦）。
+
+    只做诊断用：未公证**不影响** proxyctl 自己启动内核（Popen 不走 LaunchServices），
+    所以 doctor 里只提示、不计入待处理项。
+    """
+    if platform_os() != "darwin" or not has_cmd("spctl"):
+        return True
+    rc, _o = sh(["spctl", "-a", "-t", "exec", str(path)], timeout=10)
+    return rc == 0
 
 
 def write_config(cfg, path=None):
@@ -1902,6 +1927,17 @@ def cmd_doctor(args):
     if core.exists():
         rc, o = sh([str(core), "version"], timeout=10)
         rec("ok", f"内核 {o.splitlines()[0] if o else core}")
+        # 隔离属性会挡住一切走 LaunchServices 的启动（Finder 双击 / open），
+        # 并弹出「未打开"sing-box"」的 Gatekeeper 对话框；终端里 Popen 启动不受影响。
+        if core_quarantined(core):
+            rec("err", f"内核带 com.apple.quarantine 隔离属性 —— Finder 双击或 open 会被 "
+                       f"Gatekeeper 拦下并弹「未打开\"{core.name}\"」")
+            problems += 1
+            fixes.append(("quarantine", "去掉内核的 quarantine 隔离属性"))
+        elif not core_notarized(core):
+            # 未公证是上游 sing-box 的发行状态，消不掉；只能提示别走 LaunchServices。
+            rec("info", "内核未公证（Gatekeeper 拒绝 spctl --add）——别在 Finder 里双击它，"
+                        "proxyctl 从终端启动不受影响")
     else:
         rec("err", f"内核缺失 {core}")
         problems += 1
@@ -2107,6 +2143,14 @@ def _doctor_fix(fixes, cfg):
                     warn(f"仍有网卡没指到 TUN：{', '.join(bad)}")
                 else:
                     ok("系统 DNS 已指回 TUN")
+            elif kind == "quarantine":
+                target = core_path(cfg)
+                rc, o = sh(["xattr", "-d", "com.apple.quarantine", str(target)], timeout=10)
+                if rc == 0:
+                    ok(f"已去掉 {target.name} 的 quarantine 属性")
+                else:
+                    warn(f"去隔离失败：{o or 'xattr 返回非零'}（手工执行："
+                         f'xattr -d com.apple.quarantine "{target}"）')
             elif kind == "rules":
                 cmd_rules(argparse.Namespace(action="update"))
             elif kind == "api":
@@ -2515,7 +2559,17 @@ def _after_domain_change(args, cfg):
         cmd_up(argparse.Namespace(port=None, api_port=None, node=None, tun=False,
                                   sysproxy=False, no_sysproxy=False, no_test=True))
         return
-    warn("配置已更新，但内核还在用旧规则：跑 proxyctl restart 生效")
+    # 默认就地热重载：不用 root、不断连接，改完立刻生效。
+    try:
+        status, _b = api_put("/configs?force=true", {"path": str(RUNTIME / "config.json")},
+                             timeout=15)
+        if status in (200, 204):
+            ok("已热重载，新规则立刻生效（内核没重启）")
+            return
+        warn(f"热重载返回 HTTP {status}")
+    except Exception as e:
+        warn(f"热重载失败：{e}")
+    warn("配置已更新，但内核还在用旧规则：跑 proxyctl reload 生效")
 
 
 # --------------------------------------------------------------------------- explain
@@ -2859,6 +2913,41 @@ def cmd_restart(args):
     sysproxy_off(quiet=True)
     time.sleep(0.5)
     cmd_up(args)
+
+
+def cmd_reload(args):
+    """热重载配置：进程不重启、连接不断，新规则立刻生效。
+
+    走 clash api 的 PUT /configs。**不需要 root** —— 这是 TUN 模式下改完规则想立刻
+    生效时唯一不用 sudo 的路子（`restart` 要 root，因为它得重新建 utun）。
+    """
+    as_json = getattr(args, "json", False)
+    cfg = load_cfg()
+    pid = running_pid()
+    if not pid:
+        die("内核没在跑，没有可重载的配置（用 proxyctl up）")
+    # check_config 内部会 write_config + sing-box check，失败就不会动到运行中的实例
+    rc, o = check_config(cfg)
+    if not rc:
+        die(f"配置校验失败，已放弃重载（运行中的实例没动）：\n{o}")
+    api = eff_api_port(cfg)
+    cfgfile = RUNTIME / "config.json"
+    try:
+        status, _body = api_put("/configs?force=true", {"path": str(cfgfile)},
+                                api_port=api, timeout=15)
+    except urllib.error.HTTPError as e:
+        die(f"重载被内核拒绝（HTTP {e.code}）：{e.read().decode(errors='replace')[:200]}")
+    except Exception as e:
+        die(f"重载失败：{e}")
+    if status not in (200, 204):
+        die(f"重载失败：HTTP {status}")
+    if as_json:
+        out(json.dumps({"ok": True, "pid": pid, "config": str(cfgfile),
+                        "tun": tun_configured(cfg)}, ensure_ascii=False))
+        return
+    ok(f"配置已热重载（内核 pid {pid} 没重启，连接未中断）")
+    if tun_configured(cfg) and os.geteuid() != 0:
+        info("TUN 模式里重载不动 inbound，只换 route/dns 规则；要重建 utun 得 sudo proxyctl restart")
 
 
 def cmd_switch(args):
@@ -3809,6 +3898,10 @@ def build_parser():
     sp.add_argument("--tun", action="store_true")
     sp.add_argument("--no-test", action="store_true")
     sp.set_defaults(func=cmd_restart)
+
+    sp = sub.add_parser("reload", help="热重载配置（不重启内核、不断连接，不需要 root）")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_reload)
 
     sp = sub.add_parser("status", help="运行状态")
     sp.add_argument("--json", action="store_true", help="输出 JSON")

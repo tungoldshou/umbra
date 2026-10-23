@@ -4,7 +4,7 @@ macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Pyt
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.3.0（`./proxyctl -V`）
+- 版本：0.3.1（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -67,7 +67,8 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl import` | 从 v2rayN 的 guiNDB.db 导入节点（只读） |
 | `proxyctl list / show <node>` | 节点列表 / 详情（脱敏） |
 | `proxyctl up [--node us] [--tun]` | 启动；默认开系统代理，`--tun` 为全局接管 |
-| `proxyctl down / restart` | 停止 / 重启 |
+| `proxyctl down / restart` | 停止 / 重启（重启 TUN 需要 root） |
+| `proxyctl reload` | 热重载配置：内核不重启、连接不断、**不需要 root**（改完规则立刻生效） |
 | `proxyctl switch <node>` | 热切换节点（不重启内核） |
 | `proxyctl test [node...]` | 延迟测试（走 clash API） |
 | `proxyctl speed [--parallel 4]` | 单连接 / 多并发下载测速 |
@@ -76,7 +77,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl log [--errors]` | 看日志；`--errors` 把本次运行的报错按类别聚合，并区分「网络切换噪音」 |
 | `proxyctl stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
 | `proxyctl explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
-| `proxyctl allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥，`--restart` 立即生效） |
+| `proxyctl allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥；默认就地热重载，`--restart` 走完整重启） |
 | `proxyctl route [list\|rm\|clear]` | 查看 / 清理显式分流名单 |
 | `proxyctl agent install` | 开机自启（与 `launchd/` 模板同一套机制；TUN 模式需 root，不会静默降级） |
 | `proxyctl rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出） |
@@ -186,6 +187,12 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+### 0.3.1（2026-10-23）
+
+- **`proxyctl reload`**：走 clash api 的 `PUT /configs?force=true` 热重载配置 —— 内核进程不重启、已建立的连接不断、**不需要 root**。TUN 模式下改完分流规则想立刻生效时，这是唯一不用 sudo 的路子（`restart` 要 root，因为它得重新建 utun）。`--json` 可用。
+- **`allow / deny / route` 改完自动热重载**：以前只提示「跑 proxyctl restart 生效」，现在是就地重载并打印「新规则立刻生效」；`--restart` 仍保留完整重启。
+- **`doctor` 增加 Gatekeeper 检查**：内核二进制带 `com.apple.quarantine` 时算待处理项（`--fix` 自动 `xattr -d`）；只是「未公证」（adhoc/linker-signed、`spctl` 拒绝）时只作提示、不计入失败 —— 未公证不影响 proxyctl 自己启动内核（`Popen` 直接 execve，不走 LaunchServices），只影响 Finder 双击 / `open`，那类启动会被拦并弹「未打开"sing-box"」。
 
 ### 0.3.0（2026-10-23）
 

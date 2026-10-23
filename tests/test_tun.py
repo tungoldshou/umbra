@@ -1083,6 +1083,78 @@ pc.check_config = _die_config
 check(pc._health_check({}, was_running=True) == [], "没配节点（SystemExit）不算升级失败")
 pc.running_pid, pc.core_stoppable, pc.check_config = _saved
 
+print("\n[F32] Gatekeeper：识别隔离属性；未公证只提示、不算待处理")
+_saved_pf = (pc.platform_os, pc.sh)
+pc.platform_os = lambda: "darwin"
+_gk = {"quarantined": False, "rejected": False}
+
+
+def fake_gk_sh(cmd, timeout=30, check=False):
+    if cmd[:1] == ["xattr"] and len(cmd) == 2:
+        attrs = ["com.apple.provenance"]
+        if _gk["quarantined"]:
+            attrs.insert(0, "com.apple.quarantine")
+        return 0, "\n".join(attrs) + "\n"
+    if cmd[:1] == ["xattr"] and cmd[1:3] == ["-d", "com.apple.quarantine"]:
+        _gk["quarantined"] = False
+        return 0, ""
+    if cmd[:1] == ["spctl"]:
+        return (3, "rejected") if _gk["rejected"] else (0, "accepted")
+    return 0, ""
+
+
+pc.sh = fake_gk_sh
+_fake_core = pathlib.Path(tempfile.mkdtemp()) / "sing-box"
+_fake_core.write_bytes(b"\x7fELF")
+_gk["quarantined"], _gk["rejected"] = False, False
+check(pc.core_quarantined(_fake_core) is False, "没有 quarantine 属性 = 不隔离")
+check(pc.core_notarized(_fake_core) is True, "spctl 放行 = 已公证")
+_gk["quarantined"] = True
+check(pc.core_quarantined(_fake_core) is True, "有 quarantine 属性必须检出")
+_gk["quarantined"], _gk["rejected"] = False, True
+check(pc.core_notarized(_fake_core) is False, "spctl 拒绝 = 未公证（只提示，不计入待处理）")
+pc.platform_os = lambda: "linux"
+_gk["quarantined"] = True
+check(pc.core_quarantined(_fake_core) is False, "非 macOS 上没有 quarantine 概念")
+check(pc.core_notarized(_fake_core) is True, "非 macOS 上不判公证")
+pc.platform_os, pc.sh = _saved_pf
+
+print("\n[F33] reload：只换规则、不重启内核、不需要 root")
+_saved_reload = (pc.running_pid, pc.check_config, pc.api_put, pc.eff_api_port)
+isolate()
+pc.eff_api_port = lambda cfg=None: 11111
+_api_calls = []
+
+
+def fake_api_put(path, payload, api_port=None, timeout=6, secret=None):
+    _api_calls.append((path, payload, api_port))
+    return 204, ""
+
+
+pc.api_put = fake_api_put
+pc.running_pid = lambda: None
+_exited = False
+try:
+    pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
+except SystemExit:
+    _exited = True
+check(_exited, "内核没跑时 reload 直接报错退出")
+check(_api_calls == [], "内核没跑时不发 API 请求")
+pc.running_pid = lambda: 4242
+pc.check_config = lambda cfg: (False, "bad config")
+_exited = False
+try:
+    pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
+except SystemExit:
+    _exited = True
+check(_exited and _api_calls == [], "配置校验失败就不去动运行中的实例")
+pc.check_config = lambda cfg: (True, "")
+_j = pc.cmd_reload(pc.build_parser().parse_args(["reload", "--json"]))
+check(bool(_api_calls) and _api_calls[-1][0] == "/configs?force=true", "走 PUT /configs?force=true")
+check(_api_calls[-1][1] == {"path": str(pc.RUNTIME / "config.json")}, "重载带上 config.json 路径")
+check(_api_calls[-1][2] == 11111, "重载用 override 里的 api 端口")
+pc.running_pid, pc.check_config, pc.api_put, pc.eff_api_port = _saved_reload
+
 print()
 if FAILS:
     print(f"✘ {len(FAILS)} 项失败")

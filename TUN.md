@@ -18,10 +18,14 @@ proxyctl status            # 看状态（普通用户即可）
 proxyctl dns state         # 每张网卡的 DNS 现状
 sudo proxyctl dns off      # 只救 DNS（TUN 异常时的急救）
 proxyctl repair            # 自动判断：TUN 没跑却把 DNS 指过去就还原（登录时自动跑）
+proxyctl reload            # 热重载配置：内核不重启、连接不断、不需要 root
 ```
 
-`proxyctl switch` / `proxyctl sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题），
-配置写入后需要 `sudo proxyctl up --tun` 才生效。
+`proxyctl switch` / `proxyctl sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题）。
+改完**分流规则**（`allow`/`deny`/`route`、手工编辑 nodes.json 的 `client` 段）想立刻生效，
+跑 `proxyctl reload` 就够了 —— 它走 clash api 的 `PUT /configs`，只换 route/dns 规则，
+不需要 sudo；只有要**重建 utun**（改 TUN 地址/MTU/`tun.enabled`）才需要
+`sudo proxyctl restart`。
 
 ## 重启之后
 
@@ -203,6 +207,29 @@ router: process DNS packet: unpack request: bad question name: dns: buffer size 
 sudo tcpdump -i utun9 -n -X 'udp port 5353'        # 看报文内容与来源端口
 # 或者临时把 runtime/config.json 的 log.level 改成 debug 后 restart
 ```
+
+## Gatekeeper 弹「未打开"sing-box"」怎么办（2026-10-23 记录）
+
+**现象**：macOS 弹一个系统对话框，标题「未打开"sing-box"」，正文「Apple 无法验证
+"sing-box"是否包含可能危害 Mac 安全或泄漏隐私的恶意软件」，按钮「完成」/「移到废纸篓」。
+
+**原因**：`bin/sing-box` 是 Go 交叉编译出来的 adhoc/linker-signed 二进制，没有 Apple
+开发者签名、也没做公证（notarization）。`spctl -a -t exec bin/sing-box` 会被判
+`rejected` —— 这是上游 sing-box 的发行状态，本机消不掉（`spctl --add` 在 macOS 26 上
+已直接报 "This operation is no longer supported"；ad-hoc 重签也照样 rejected）。
+
+**影响范围**：只影响**走 LaunchServices 的启动路径** —— Finder 双击、`open`、或某个 GUI
+程序把它当 App 打开。`proxyctl` 自己用 `subprocess.Popen` 直接 execve 启动内核，**不经过
+LaunchServices**，所以 `sudo proxyctl up --tun` 完全不受影响。
+
+**处置**：
+1. 点「完成」。**千万别点「移到废纸篓」** —— 那会把内核二进制删掉（`proxyctl up` 会报
+   「内核缺失」，得从 v2rayN 目录重新 `proxyctl setup`）。
+2. 不要去 Finder 里双击 `bin/sing-box`，它是给 proxyctl 调用的，不是独立 App。
+3. `proxyctl doctor` 会检查这件事：带 `com.apple.quarantine` 隔离属性算待处理项
+   （`doctor --fix` 自动 `xattr -d`）；只是未公证则只打一行提示、不计入失败。
+4. 从浏览器下载的发布包解压后可能带 quarantine，`install.sh` 会**先查 xattr 再决定跑不跑**
+   内核 —— 带隔离就直接给 `xattr -d com.apple.quarantine <路径>` 提示，不会把安装脚本挂住。
 
 ## 已知边界
 
