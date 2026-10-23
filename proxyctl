@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -907,49 +907,90 @@ def _log_signature(line):
 # 把它们算进「待处理项」会让 doctor 永远报警，真实告警反而被淹掉。
 # 这里只放「本地网络层瞬时失败」；超时 / 连接被拒 / ENOBUFS / DNS 解析畸形包
 # 都可能是节点挂了或配置回归，必须留作真实报错。
+# doctor 只看最近这么多分钟的真实报错；更早的属于历史遗留，见 log_errors 的说明。
+DOCTOR_LOG_RECENT_MIN = 60
+
 _LOG_NOISE = (
     "network is unreachable",
     "no route to internet",
     "missing default interface",
     "can't assign requested address",
     "no route to host",
+    # 会话级 sniff 的必然产物：同一个 UDP 会话先发过合法 DNS 查询，会话被标记成
+    # dns 之后，再在这个会话上发任何非 DNS 包都会被 hijack-dns 当 DNS 解包。
+    # 包被丢弃，不影响代理也不泄漏；配置层面无法消除（见 _LOG_KNOWN 的说明）。
+    "process dns packet: unpack request",
 )
 
 
 def _log_is_noise(sig):
-    return any(n in sig for n in _LOG_NOISE)
+    low = sig.lower()
+    return any(n in low for n in _LOG_NOISE)
 
 
 # 已经定过因、但不算"网络切换噪音"的报错：仍然算真实报错（可能指向真问题），
 # 只是把结论写在这里，省得每次都要重新查一遍。
 _LOG_KNOWN = {
-    "process dns packet: unpack request: bad question name":
-        "有非标准 DNS 报文被当成 DNS 请求解包（miekg/dns Unpack 失败）。"
-        "hijack-dns 已限定到 53 端口、mDNS/LLMNR 已改为直连；若再出现，"
-        "多半是某个客户端在 53 端口上跑非 DNS 协议",
-    "process dns packet: unpack request: dns: buffer size too small":
-        "同上，报文被截断（DNS 报文长度与实际不符）",
+    # 更具体的键必须排在前面：bad question name 的报文可能同时触发
+    # buffer size too small，签名里两个片段都在，先命中的说了算。
+    "unpack request: bad question name: dns: buffer size too small":
+        "同一个 UDP 会话里先发过合法 DNS 查询（会话被 sniff 标记成 dns），"
+        "之后又在这个会话上发了被截断的包（声明长度与实际不符）。"
+        "会话级 sniff 是 sing-box 的设计，配置层面消不掉；包被丢弃，"
+        "不泄漏也不影响代理，属已知噪音",
+    "unpack request: bad question name: dns: bad rdata":
+        "同一个 UDP 会话里先发过合法 DNS 查询（会话被 sniff 标记成 dns），"
+        "之后又在这个会话上发了不合法的包（QNAME 标签非法），hijack-dns 仍按 "
+        "DNS 解包 → miekg/dns Unpack 失败。会话级 sniff 是 sing-box 的设计，"
+        "配置层面消不掉；包被丢弃，不泄漏也不影响代理，属已知噪音",
+    "unpack request: bad header bits":
+        "同上，同一 UDP 会话里后发的包头部字段非法（如 QDCOUNT/ANCOUNT 溢出）",
+    "unpack request":
+        "同上，同一 UDP 会话里后发的包不是合法 DNS 报文",
 }
 
 
 def _log_known(sig):
+    low = sig.lower()
     for k, v in _LOG_KNOWN.items():
-        if k in sig:
+        if k in low:
             return v
     return ""
 
 
-def log_errors(limit=4000):
-    """当前这次运行（上次 up 之后）的错误，按类别聚合。返回 [(count, sig, noise)]。"""
+def _log_ts(line):
+    """从日志行里抠出时间戳（`+0800 2026-10-23 04:43:25 ...`）。抠不到返回 None。"""
+    m = re.search(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", line)
+    if not m:
+        return None
+    try:
+        return datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def log_errors(limit=4000, recent_min=0):
+    """当前这次运行（上次 up 之后）的错误，按类别聚合。返回 [(count, sig, noise)]。
+
+    recent_min > 0 时只看最近这么多分钟 —— doctor 用 60 分钟：内核重启后头几秒
+    常有一批「旧连接还没断干净」的超时，十几小时后再体检不该把它们算成待处理项。
+    """
     if not LOG_PATH.exists():
         return []
     lines = LOG_PATH.read_text(errors="ignore").splitlines()
     marks = [i for i, l in enumerate(lines) if l.startswith("--- proxyctl up")]
     tail = lines[(marks[-1] if marks else 0):][-limit:]
+    since = None
+    if recent_min > 0:
+        since = datetime.datetime.now() - datetime.timedelta(minutes=recent_min)
     counts = {}
     for line in tail:
         if not re.search(r"(ERROR|FATAL)", re.sub(r"\x1b\[[0-9;]*m", "", line)):
             continue
+        if since is not None:
+            ts = _log_ts(line)
+            if ts is not None and ts < since:
+                continue
         sig = _log_signature(line)
         counts[sig] = counts.get(sig, 0) + 1
     return [(n, sig, _log_is_noise(sig)) for sig, n in
@@ -2063,9 +2104,12 @@ def cmd_doctor(args):
             rec("err", f"日志权限是 {lmode:03o}（日志含访问过的域名，应为 600）")
             problems += 1
             fixes.append(("chmod", f"把 {LOG_PATH.name} 收紧到 600"))
-        groups = log_errors()
+        # 只看最近一小时：内核刚起时的超时（旧连接还没断干净）十几小时后
+        # 还在刷待处理项没有意义。日志总量仍可以用 `proxyctl log --errors` 全看。
+        groups = log_errors(recent_min=DOCTOR_LOG_RECENT_MIN)
         real = [(n, s) for n, s, noise in groups if not noise]
-        noise_n = sum(n for n, _s, noise in groups if noise)
+        noisy = [(n, s) for n, s, noise in groups if noise]
+        noise_n = sum(n for n, _s in noisy)
         if real:
             for n, s in real:
                 known = _log_known(s)
@@ -2079,7 +2123,15 @@ def cmd_doctor(args):
         else:
             rec("ok", "日志本次运行无真实报错")
         if noise_n:
-            rec("info", f"另有 {noise_n} 条网络切换噪音（network unreachable / 无默认路由 等，内核自愈，不计入待处理）")
+            # 会话级 sniff 造成的 DNS 解包失败要单独说清楚，否则用户看到
+            # 「噪音」两个字会以为是网络抖动，其实那是某个客户端在同一个
+            # UDP 会话里既发 DNS 又发别的协议。
+            sniff = [(n, s) for n, s in noisy if "unpack request" in s.lower()]
+            switch_n = noise_n - sum(n for n, _s in sniff)
+            if switch_n:
+                rec("info", f"另有 {switch_n} 条网络切换噪音（network unreachable / 无默认路由 等，内核自愈，不计入待处理）")
+            for n, s in sniff:
+                rec("info", f"另有 {n} 条会话级 sniff 噪音：{_log_known(s) or s[:120]}")
     # 版本检查：只在明确要求时才联网（doctor 默认不该因为网络问题变慢或报错）
     if getattr(args, "check_update", False):
         latest, newer, why = cmd_update_status(args)
@@ -2699,12 +2751,31 @@ def cmd_log(args):
         out(f"{C_DIM}本次运行（上次 up 之后）报错分类{C_R}")
         for n, s in real:
             out(f"  {C_ERR}{n:>5}×{C_R} {s}")
+            known = _log_known(s)
+            if known:
+                out(f"        {C_DIM}↳ {known}{C_R}")
         if noise:
-            out(f"\n{C_DIM}网络切换噪音（内核自愈，可忽略）{C_R}")
-            for n, s in noise:
-                out(f"  {C_DIM}{n:>5}× {s}{C_R}")
+            # 会话级 sniff 的 DNS 解包失败跟「换 Wi-Fi」不是一回事，分开列，
+            # 否则用户会以为只是网络抖动，其实是某个客户端在同一 UDP 会话里
+            # 既发 DNS 又发别的协议。
+            sniff = [(n, s) for n, s in noise if "unpack request" in s.lower()]
+            other = [(n, s) for n, s in noise if "unpack request" not in s.lower()]
+            if other:
+                out(f"\n{C_DIM}网络切换噪音（内核自愈，可忽略）{C_R}")
+                for n, s in other:
+                    out(f"  {C_DIM}{n:>5}× {s}{C_R}")
+            if sniff:
+                out(f"\n{C_DIM}会话级 sniff 噪音（sing-box 按 UDP 会话标记协议，配置层面消不掉）{C_R}")
+                for n, s in sniff:
+                    out(f"  {C_DIM}{n:>5}× {s}{C_R}")
+                    known = _log_known(s)
+                    if known:
+                        out(f"        {C_DIM}↳ {known}{C_R}")
         if real:
-            out(f"\n{C_DIM}真实报错 {sum(n for n, _ in real)} 条 / {len(real)} 类；噪音 {sum(n for n, _ in noise)} 条{C_R}")
+            out(f"\n{C_DIM}真实报错 {sum(n for n, _ in real)} 条 / {len(real)} 类；"
+                f"噪音 {sum(n for n, _ in noise)} 条{C_R}")
+        else:
+            out(f"\n{C_OK}真实报错 0 条{C_R}（噪音 {sum(n for n, _ in noise)} 条，均为已知可忽略）")
         return
     if args.follow:
         os.execvp("tail", ["tail", "-n", str(args.lines), "-f", str(LOG_PATH)])

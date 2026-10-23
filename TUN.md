@@ -208,6 +208,59 @@ sudo tcpdump -i utun9 -n -X 'udp port 5353'        # 看报文内容与来源端
 # 或者临时把 runtime/config.json 的 log.level 改成 debug 后 restart
 ```
 
+## 剩下那点 bad rdata 是会话级 sniff（2026-10-23 结案）
+
+限端口之后 5353 通路彻底安静，但 53 端口上还有零星 `bad rdata` / `buffer size too small`。
+查到最后发现它跟「哪个客户端」无关，是 **sing-box sniff 的工作方式**造成的：
+
+**决定性复现**（普通 UDP socket，TUN 模式下路由进 utun9）：
+
+| 做法 | 日志增量 |
+| --- | --- |
+| 只发畸形包（同一个 socket 第一个包就是畸形的） | **0** |
+| 先发一条**合法** DNS 查询（拿到 83B 响应），再在同一 socket 上发畸形包 ×5 | **+5** |
+| 同上，改成发 4 字节短包 ×5 | **+5** |
+| 对 `1.1.1.1:53`、`8.8.8.8:53`、`172.19.0.2:53` 都试 | 都是 +3（每个包一条） |
+| 12 字节 header（QDCOUNT=1 但完全没 QNAME）| 0 |
+
+**机制**：sniff 是**按会话**判协议的，不是按包。一个 UDP 会话里只要出现过一条合法 DNS
+查询，这个会话就被标记成 `dns`；此后在这个会话上发的**任何**报文都会继续走
+`hijack-dns` → `miekg/dns Unpack`。所以：
+
+- 畸形包单独发 → sniff 判不出 dns → 不进 hijack-dns → 不报错；
+- 畸形包跟合法查询**同一个 socket** → 会话已被标记 → 照样当 DNS 解包 → 报 `bad rdata`。
+
+这解释了为什么之前所有合成报文实验都打不出报错（每次都是新建 socket 直接发畸形包），
+也解释了为什么报错总是「同一个 trace 在 1–2 秒内连爆几条」—— 那是一个已经建立的 DNS
+会话（比如浏览器的 network service 复用一个 socket 做 DoH/普通 DNS）里混进了非 DNS 流量。
+
+**影响**：包被丢弃，不进代理、不泄漏，代理功能完全正常。**配置层面消不掉** —— 除非
+把 `hijack-dns` 整个去掉（那就没法做 DNS 分流和广告拦截了）。所以现在把它归类成
+「会话级 sniff 噪音」，`proxyctl log --errors` 单独列一段并附归因，`doctor` 里
+单独统计、**不计入待处理项**；真正可能指向故障的 DNS 失败（`exchange failed ... timeout`、
+`connection reset by peer`）仍然算真实报错。
+
+**排查用的复现脚本**（`/tmp` 下，随手可重写）：
+
+```py
+import socket, struct, subprocess, time
+HDR = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)   # 一条合法查询的头
+Q   = HDR + b"\x07example\x03com\x00" + struct.pack(">HH", 1, 1)
+BAD = struct.pack(">HHHHHH", 0x4242, 0x0100, 1, 0, 0, 0) + b"\x40" + b"x"*10  # 标签长度非法
+
+def count():
+    return int(subprocess.run(["grep","-c","process DNS packet","runtime/sing-box.log"],
+                              capture_output=True, text=True).stdout.strip() or 0)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+s.sendto(Q, ("1.1.1.1", 53)); s.recvfrom(65535)      # ← 关键：先让这个会话被 sniff 标记成 dns
+b = count()
+for _ in range(5):
+    s.sendto(BAD, ("1.1.1.1", 53)); time.sleep(0.1)
+time.sleep(1.5)
+print("delta =", count() - b)                          # 期望 +5；去掉上面那两行发合法查询 → 0
+```
+
 ## Gatekeeper 弹「未打开"sing-box"」怎么办（2026-10-23 记录）
 
 **现象**：macOS 弹一个系统对话框，标题「未打开"sing-box"」，正文「Apple 无法验证

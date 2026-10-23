@@ -4,7 +4,7 @@ macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Pyt
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.3.1（`./proxyctl -V`）
+- 版本：0.3.2（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -38,7 +38,7 @@ cd ~/Projects/proxyctl
 ./proxyctl list              # 节点列表
 ./proxyctl doctor            # 体检：DNS 加密、TUN/DNS 接管、权限、API 鉴权、规则集、日志报错
 ./proxyctl log -f            # 跟踪内核日志
-./proxyctl log --errors      # 把本次运行的报错按类别聚合（区分真实报错 / 网络切换噪音）
+./proxyctl log --errors      # 把本次运行的报错按类别聚合（真实报错 / 网络切换噪音 / 会话级 sniff 噪音）
 
 sudo ./proxyctl up --tun     # TUN 全局接管（需要 root；会自动关系统代理、DNS 指向 TUN）
 sudo ./proxyctl down         # 停止（会自动还原 DNS 与系统代理）
@@ -187,6 +187,22 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+### 0.3.2（2026-10-23）
+
+- **查清并结案残留的 `bad rdata`**：限端口之后 53 端口上还剩零星 `bad rdata` / `buffer size too small`，
+  查到最后不是某个客户端的问题，而是 **sing-box sniff 按 UDP 会话判协议**：同一个 socket 先发过一条
+  合法 DNS 查询，会话就被标记成 `dns`，之后在这个会话上发的任何报文都会继续走 `hijack-dns` →
+  `miekg/dns Unpack`，于是报 `bad rdata`。畸形包单独发（新 socket）永远复现不出来，必须先发合法查询。
+  包被丢弃，不进代理、不泄漏；配置层面消不掉（去掉 `hijack-dns` 就没 DNS 分流和广告拦截了）。
+  详见 [TUN.md](TUN.md)。
+- **日志分类**：`proxyctl log --errors` 把这类单独列成「会话级 sniff 噪音」并附归因；`doctor`
+  同样单独统计、**不再计入待处理项**。真正可能指向故障的 DNS 失败（`exchange failed ... timeout`、
+  `connection reset by peer`）仍然算真实报错。`_log_is_noise` / `_log_known` 改成大小写不敏感
+  （签名里是 `DNS` 大写，原来的匹配串是小写，导致永远匹配不上）。
+- **`doctor` 的日志检查只看最近 60 分钟**（`log_errors(recent_min=...)`）：内核启动头几秒常有一批
+  「旧连接还没断干净」的超时，十几小时后再体检不该把它们顶成待处理项。`proxyctl log --errors`
+  仍然看整段运行，两个视角互不替代。
 
 ### 0.3.1（2026-10-23）
 

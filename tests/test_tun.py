@@ -481,23 +481,40 @@ print("\n[F15] log_errors 区分噪音与真实报错，且只统计本次运行
 calls = isolate()
 NOISE = ("+0800 2026-10-23 04:09:56 \x1b[31mERROR\x1b[0m [trace 1.2s] "
          "outbound/direct[direct]: dial tcp 1.2.3.4:443: connect: network is unreachable")
-REAL = ("+0800 2026-10-23 04:10:01 \x1b[31mERROR\x1b[0m [trace 2.4s] "
-        "router: process DNS packet: unpack request: bad question name: dns: bad rdata")
+SNIFF = ("+0800 2026-10-23 04:10:01 \x1b[31mERROR\x1b[0m [trace 2.4s] "
+         "router: process DNS packet: unpack request: bad question name: dns: bad rdata")
+REAL = ("+0800 2026-10-23 04:10:03 \x1b[31mERROR\x1b[0m [trace 3.1s] "
+        "connection: connection download closed: remote error: dial tcp4 1.2.3.4:143: i/o timeout")
 OLD = ("+0800 2026-10-22 22:00:00 \x1b[31mERROR\x1b[0m [trace 9s] "
        "old run error: something happened")
 pc.LOG_PATH.write_text("\n".join([OLD, "--- proxyctl up 2026-10-23 04:00:00 ---",
-                                  NOISE, NOISE, REAL]) + "\n")
+                                  NOISE, NOISE, SNIFF, REAL]) + "\n")
 groups = pc.log_errors()
 noise_g = [g for g in groups if g[2]]
 real_g = [g for g in groups if not g[2]]
-check(len(groups) == 2, "本次运行的两类错误各自聚合（上次运行的旧报错不计入）")
-check(len(noise_g) == 1 and noise_g[0][0] == 2, "network is unreachable 归为噪音，计数 2")
-check(len(real_g) == 1 and real_g[0][0] == 1, "bad rdata 归为真实报错")
+check(len(groups) == 3, "本次运行的三类错误各自聚合（上次运行的旧报错不计入）")
+check(len(noise_g) == 2 and sorted(n for n, _s, _n in noise_g) == [1, 2],
+      "network unreachable 与会话级 sniff 都归为噪音")
+check(len(real_g) == 1 and real_g[0][0] == 1, "i/o timeout 归为真实报错")
 d1 = pc._log_signature("ERROR dns: exchange failed for a.example.com. IN A: context deadline exceeded")
 d2 = pc._log_signature("ERROR dns: exchange failed for b.other.net. IN A: context deadline exceeded")
 check(d1 == d2, "不同域名的同类错误归一成一类")
 check(pc._log_is_noise(pc._log_signature(NOISE)), "噪音识别命中")
-check(not pc._log_is_noise(pc._log_signature(REAL)), "畸形 DNS 包不算噪音（可能是配置回归）")
+check(not pc._log_is_noise(pc._log_signature(REAL)), "i/o timeout 不算噪音（可能是节点挂了）")
+
+# recent_min：doctor 只看最近一小时，历史遗留的超时不该一直顶着待处理项
+STALE = ("+0800 2026-10-23 04:43:25 \x1b[31mERROR\x1b[0m [trace 1s] "
+         "connection: open connection to 1.2.3.4:443 using outbound/direct[direct]: "
+         "dial tcp 1.2.3.4:443: i/o timeout")
+FRESH = ("+0800 2099-01-01 00:00:00 \x1b[31mERROR\x1b[0m [trace 1s] "
+         "connection: open connection to 5.6.7.8:443 using outbound/direct[direct]: "
+         "dial tcp 5.6.7.8:443: i/o timeout")
+pc.LOG_PATH.write_text("\n".join(["--- proxyctl up 2026-10-23 04:00:00 ---",
+                                  STALE, FRESH]) + "\n")
+all_g = pc.log_errors()
+recent_g = pc.log_errors(recent_min=60)
+check(sum(n for n, _s, _n in all_g) == 2, "不加窗口时两条超时都统计")
+check(sum(n for n, _s, _n in recent_g) == 1, "recent_min=60 时只留最近那条（历史遗留不计入）")
 
 # ---------------------------------------------------------------- F16/F17: 权限与 secret
 print("\n[F16] write_config 产物必须是 0600（含全部节点凭据）")
@@ -685,11 +702,26 @@ check(mdns[0].get("outbound") == "direct", "mDNS/LLMNR 走直连")
 idx_mdns = rules.index(mdns[0])
 idx_hijack = rules.index(hijack[0])
 check(idx_mdns < idx_hijack, "mDNS/LLMNR 规则排在 hijack-dns 之前（否则会被劫走）")
-# 已知归因表
-check("53" in pc._log_known("process dns packet: unpack request: bad question name"), "bad rdata 有已知归因说明")
+# 已知归因表（会话级 sniff：同一个 UDP 会话先发合法 DNS，再发别的协议）
+SIG_RDATA = pc._log_signature(
+    "ERROR [trace 1s] router: process DNS packet: unpack request: "
+    "bad question name: dns: bad rdata")
+SIG_SMALL = pc._log_signature(
+    "ERROR [trace 1s] router: process DNS packet: unpack request: "
+    "bad question name: dns: buffer size too small")
+check("会话" in pc._log_known(SIG_RDATA), "bad rdata 的归因说明指向会话级 sniff")
+check("截断" in pc._log_known(SIG_SMALL), "buffer size too small 的归因说明指向截断")
+check("溢出" in pc._log_known("unpack request: bad header bits: dns: overflow unpacking uint16"),
+      "bad header bits 有独立归因")
 check(pc._log_known("something else entirely") == "", "无关报错没有归因")
-# 这两类仍然算真实报错（不塞进噪音）
-check(not pc._log_is_noise("bad question name dns bad rdata"), "bad rdata 不当作噪音，仍是真实报错")
+# 会话级 sniff 的产物算噪音：配置层面消不掉，包被丢弃，不泄漏
+check(pc._log_is_noise(SIG_RDATA), "bad rdata 归为会话级 sniff 噪音")
+check(pc._log_is_noise(SIG_SMALL), "buffer size too small 归为会话级 sniff 噪音")
+# 但真正可能指向故障的 DNS 失败不能算噪音
+check(not pc._log_is_noise("dns: exchange failed for host. IN A: context deadline exceeded"),
+      "DNS 解析超时不算噪音")
+check(not pc._log_is_noise("dns: exchange failed for host. IN A: read tcp addr->addr: read: connection reset by peer"),
+      "DNS 连接被重置不算噪音")
 
 
 
