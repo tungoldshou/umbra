@@ -24,7 +24,10 @@ pc = importlib.util.module_from_spec(spec)
 sys.modules["pc"] = pc
 loader.exec_module(pc)
 
-REAL_NODES = (ROOT / "nodes.json").read_text()
+# 用仓库里的脱敏样本，而不是本机的 nodes.json —— 后者不进版本库（有凭据），
+# CI 上根本不存在；用固定样本还能让本地与 CI 的输入一致。
+NODES_FIXTURE = ROOT / "tests" / "fixtures" / "nodes.sample.json"
+REAL_NODES = NODES_FIXTURE.read_text()
 FAILS = []
 # 有些用例要测 dns_override_on/off 本身，不能把它们桩掉
 REAL_DNS_ON, REAL_DNS_OFF = pc.dns_override_on, pc.dns_override_off

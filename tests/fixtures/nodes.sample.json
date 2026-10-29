@@ -1,0 +1,70 @@
+{
+  "core": {
+    "path": "bin/sing-box",
+    "source": ""
+  },
+  "client": {
+    "mixed_port": 10808,
+    "api_port": 10813,
+    "listen": "127.0.0.1",
+    "system_proxy": true,
+    "bypass": [
+      "localhost",
+      "127.0.0.1",
+      "::1",
+      "*.local",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "169.254.0.0/16"
+    ],
+    "bootstrap_dns": "https://doh.pub/dns-query",
+    "direct_dns": "https://dns.alidns.com/dns-query",
+    "remote_dns": "https://cloudflare-dns.com/dns-query",
+    "log_level": "warn",
+    "cn_direct": true,
+    "ad_block": true,
+    "block_quic": true,
+    "direct_domains": [
+      "opencode.ai",
+      "z.ai",
+      "zcode-ai.com",
+      "bigmodel.cn",
+      "chatglm.site"
+    ],
+    "proxy_domains": [
+      "googleapis.cn",
+      "gstatic.com"
+    ],
+    "tun": {
+      "enabled": false,
+      "dns_addr": "172.19.0.2",
+      "block_ipv6": true
+    }
+  },
+  "nodes": [
+    {
+      "name": "sample-hy2",
+      "type": "hysteria2",
+      "server": "203.0.113.10",
+      "port": 20000,
+      "method": "",
+      "password": "sample-password",
+      "remark": "测试节点 A"
+    },
+    {
+      "name": "sample-ss",
+      "type": "shadowsocks",
+      "server": "203.0.113.11",
+      "port": 8388,
+      "method": "aes-128-gcm",
+      "password": "sample-password-2",
+      "remark": "测试节点 B"
+    }
+  ],
+  "active": "sample-hy2",
+  "prefer": [
+    "sample-hy2",
+    "sample-ss"
+  ]
+}
