@@ -1,0 +1,26 @@
+{
+ "ok": true,
+ "exit": "node-hy2 (hysteria2 203.0.113.10:20000)",
+ "results": [
+  {
+   "domain": "github.com",
+   "matched": true,
+   "rule_index": 15,
+   "reason": "rule_set=geosite-gfw",
+   "action": "",
+   "outbound": "proxy",
+   "exit": "node-hy2 (hysteria2 203.0.113.10:20000)",
+   "verdict": "走代理 → node-hy2 (hysteria2 203.0.113.10:20000)"
+  },
+  {
+   "domain": "baidu.com",
+   "matched": true,
+   "rule_index": 17,
+   "reason": "rule_set=geosite-cn",
+   "action": "",
+   "outbound": "direct",
+   "exit": "node-hy2 (hysteria2 203.0.113.10:20000)",
+   "verdict": "直连（不走代理）"
+  }
+ ]
+}

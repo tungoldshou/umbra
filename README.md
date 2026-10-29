@@ -89,6 +89,20 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl update [--check\|--auto]` | 检查/安装新版本：校验 sha256 + MANIFEST，升级前自动快照，健康检查失败自动回滚 |
 | `proxyctl sub add/update/list` | 订阅管理（拉取→去重→实测→排序） |
 
+## Mac 客户端（ProxyCtl.app）
+
+原生菜单栏客户端：概览、节点、连接、流量、规则、日志、设置，外加一个菜单栏面板；TUN 等特权操作通过一次性安装的 root 助手免密执行。
+
+```bash
+cd macos
+pnpm install
+./scripts/dev-mock.sh     # 浏览器 + mock，不需要内核
+./scripts/dev.sh          # Tauri 窗口 + 真实数据
+./scripts/build.sh        # 构建并安装到 ~/Applications/ProxyCtl.app
+```
+
+设计规范见 [macos/DESIGN.md](macos/DESIGN.md)，静态预览 [macos/design/preview.html](macos/design/preview.html)，详细说明 [macos/README.md](macos/README.md)。
+
 ## 目录结构
 
 ```

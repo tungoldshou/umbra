@@ -1,0 +1,135 @@
+{
+ "active": "node-hy2",
+ "nodes": [
+  {
+   "name": "node-ss-01",
+   "type": "shadowsocks",
+   "server": "203.0.113.11",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 1"
+  },
+  {
+   "name": "node-ss-02",
+   "type": "shadowsocks",
+   "server": "203.0.113.12",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 2"
+  },
+  {
+   "name": "node-ss-03",
+   "type": "shadowsocks",
+   "server": "203.0.113.13",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 3"
+  },
+  {
+   "name": "node-ss-04",
+   "type": "shadowsocks",
+   "server": "203.0.113.14",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 4"
+  },
+  {
+   "name": "node-reality-de",
+   "type": "vless",
+   "server": "test.wolf-moose.test-cdn-kkk.com",
+   "port": 443,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 5"
+  },
+  {
+   "name": "node-hy2",
+   "type": "hysteria2",
+   "server": "203.0.113.10",
+   "port": 20000,
+   "disabled": null,
+   "up_mbps": 75,
+   "down_mbps": 75,
+   "remark": "示例节点 6"
+  },
+  {
+   "name": "node-reality",
+   "type": "vless",
+   "server": "203.0.113.10",
+   "port": 443,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 7"
+  },
+  {
+   "name": "node-vless-01",
+   "type": "vless",
+   "server": "203.0.113.15",
+   "port": 59222,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 8"
+  },
+  {
+   "name": "node-vless-02",
+   "type": "vless",
+   "server": "203.0.113.16",
+   "port": 2093,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 9"
+  },
+  {
+   "name": "node-vless-03",
+   "type": "vless",
+   "server": "us22.sofast.live",
+   "port": 58011,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 10"
+  },
+  {
+   "name": "node-fs-04",
+   "type": "shadowsocks",
+   "server": "203.0.113.17",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 11"
+  },
+  {
+   "name": "node-fs-05",
+   "type": "shadowsocks",
+   "server": "203.0.113.18",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 12"
+  },
+  {
+   "name": "node-fs-06",
+   "type": "shadowsocks",
+   "server": "203.0.113.19",
+   "port": 19999,
+   "disabled": null,
+   "up_mbps": null,
+   "down_mbps": null,
+   "remark": "示例节点 13"
+  }
+ ]
+}

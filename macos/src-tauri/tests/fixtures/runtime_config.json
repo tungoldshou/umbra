@@ -1,0 +1,25 @@
+{
+ "inbounds": [
+  {
+   "type": "mixed",
+   "tag": "mixed-in",
+   "listen": "127.0.0.1",
+   "listen_port": 10808
+  },
+  {
+   "type": "tun",
+   "tag": "tun-in",
+   "interface_name": "utun9",
+   "address": [
+    "172.19.0.1/30",
+    "fdfe:dcba:9876::1/126"
+   ]
+  }
+ ],
+ "experimental": {
+  "clash_api": {
+   "external_controller": "127.0.0.1:10813",
+   "secret": "fake-api-secret"
+  }
+ }
+}

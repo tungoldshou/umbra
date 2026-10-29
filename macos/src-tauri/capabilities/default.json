@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "ProxyCtl 默认能力：窗口控制 + 打开链接/日志目录 + 登录项",
+  "windows": ["main", "panel"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:window:allow-start-dragging",
+    "opener:default",
+    "dialog:default",
+    "autostart:default"
+  ]
+}

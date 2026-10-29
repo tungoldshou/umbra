@@ -1,0 +1,244 @@
+/* ProxyCtl design tokens — 单一事实来源：App 与 design/preview.html 共用。
+ *
+ * 规则（设计负责人维护，其他同学只读）：
+ *  1. 已发布的 token 不重命名、不删除（页面已在引用），只允许追加与微调数值。
+ *  2. 颜色一律走语义 token，组件里不写死 hex（图表渐变除外，见 --chart-*）。
+ *  3. 深色是默认与主设计面；浅色通过 :root[data-theme="light"] 整体覆盖。
+ */
+:root {
+  color-scheme: dark;
+
+  /* ---------- 表面 ---------- */
+  --bg: #08090d;
+  --bg-deep: #050609;
+  --surface: #0e1016;
+  --surface-2: #141822;
+  --surface-3: #1a1f2b;
+  --surface-raised: #171b25; /* 悬浮层 / 弹层 / 选中态之上的一档 */
+  --surface-inset: rgba(0, 0, 0, 0.28); /* 内凹井：图表底、代码块、进度槽 */
+  --line: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.12);
+  --line-soft: rgba(255, 255, 255, 0.045);
+  --hover: rgba(255, 255, 255, 0.055);
+  --hover-strong: rgba(255, 255, 255, 0.09);
+  --track: rgba(255, 255, 255, 0.08);
+
+  /* ---------- 文本（对 --surface 至少 4.5:1，--text-3 用于 11px 以上辅助文案） ---------- */
+  --text: #f3f4f8;
+  --text-2: #a3a9b8;
+  --text-3: #8b91a2;
+  --text-on-accent: #ffffff;
+
+  /* ---------- 品牌 ---------- */
+  --accent: #6c8cff;
+  --accent-2: #2ed9c3;
+  --accent-3: #b274ff;
+  --accent-soft: rgba(108, 140, 255, 0.14);
+  --accent-softer: rgba(108, 140, 255, 0.08);
+  --accent-line: rgba(108, 140, 255, 0.34);
+  --accent-glow: rgba(108, 140, 255, 0.55);
+  --ok: #33d6a6;
+  --warn: #f5c451;
+  --danger: #ff6b6b;
+  --ok-soft: rgba(51, 214, 166, 0.12);
+  --warn-soft: rgba(245, 196, 81, 0.12);
+  --danger-soft: rgba(255, 107, 107, 0.12);
+  --ok-line: rgba(51, 214, 166, 0.2);
+  --warn-line: rgba(245, 196, 81, 0.2);
+  --danger-line: rgba(255, 107, 107, 0.2);
+
+  /* ---------- 延迟色阶（format.ts delayTone 的五档） ---------- */
+  --tone-ok: var(--ok);
+  --tone-good: #6f9dff;
+  --tone-warn: var(--warn);
+  --tone-danger: var(--danger);
+  --tone-muted: var(--text-3);
+
+  /* ---------- 图表 ---------- */
+  --chart-down: #6c8cff;
+  --chart-up: #2ed9c3;
+  --chart-grid: rgba(255, 255, 255, 0.055);
+  --chart-axis: rgba(255, 255, 255, 0.16);
+  --chart-fill-down: rgba(108, 140, 255, 0.26);
+  --chart-fill-up: rgba(46, 217, 195, 0.2);
+  --chart-cursor: rgba(255, 255, 255, 0.32);
+
+  /* ---------- 渐变与阴影 ---------- */
+  --grad-accent: linear-gradient(135deg, #7c9bff, #6c8cff 45%, #5a78f0);
+  --grad-accent-line: linear-gradient(90deg, #6c8cff, #2ed9c3);
+  --grad-aurora:
+    radial-gradient(1200px 620px at 18% -12%, rgba(108, 140, 255, 0.11), transparent 62%),
+    radial-gradient(900px 520px at 102% -4%, rgba(178, 116, 255, 0.08), transparent 56%);
+  --card-grad: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.012));
+  --card-grad-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.018));
+  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px rgba(0, 0, 0, 0.35);
+  --shadow-pop: 0 18px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-accent: 0 6px 18px rgba(90, 120, 240, 0.35);
+  --focus-ring: 0 0 0 3px rgba(108, 140, 255, 0.28);
+
+  /* 阴影层级（elevation）：e1 卡内浮起 / e2 菜单与 tooltip / e3 模态与面板 */
+  --elev-1: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.24);
+  --elev-2: 0 4px 10px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.42);
+  --elev-3: 0 8px 20px rgba(0, 0, 0, 0.36), 0 32px 80px rgba(0, 0, 0, 0.58);
+  --shadow-panel: 0 12px 28px rgba(0, 0, 0, 0.42), 0 40px 96px rgba(0, 0, 0, 0.55),
+    0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+
+  /* ---------- 玻璃（菜单栏面板 / 弹层） ---------- */
+  --glass: rgba(18, 21, 29, 0.74);
+  --glass-strong: rgba(14, 16, 22, 0.9);
+  --glass-border: rgba(255, 255, 255, 0.1);
+  --glass-blur: 28px;
+  --glass-highlight: linear-gradient(180deg, rgba(255, 255, 255, 0.08), transparent 42%);
+
+  /* ---------- 尺寸 ---------- */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+  --radius-2xl: 26px;
+  --radius-pill: 999px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 48px;
+  --sidebar-w: 220px;
+  --topbar-h: 52px;
+  --gutter: 24px; /* 内容区左右内边距 */
+  --card-gap: 16px; /* 卡片纵向间距；横向网格用 12px */
+  --panel-w: 380px;
+  --panel-h: 560px;
+  --hairline: 1px;
+
+  /* ---------- 字体 ---------- */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Helvetica Neue", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+
+  /* ---------- 动效 ---------- */
+  --ease-out: cubic-bezier(0.22, 0.8, 0.24, 1);
+  --ease-in-out: cubic-bezier(0.45, 0.05, 0.55, 0.95);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-0: 80ms;
+  --dur-1: 120ms;
+  --dur-2: 160ms;
+  --dur-3: 220ms;
+  --dur-4: 320ms;
+  --orb-cycle: 3.2s;
+
+  /* ---------- 层级 ---------- */
+  --z-nav: 10;
+  --z-sticky: 20;
+  --z-pop: 40;
+  --z-modal: 60;
+  --z-toast: 80;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #f6f7fb;
+  --bg-deep: #eef0f6;
+  --surface: #ffffff;
+  --surface-2: #f1f3f9;
+  --surface-3: #e8ebf3;
+  --surface-raised: #ffffff;
+  --surface-inset: rgba(15, 20, 40, 0.035);
+  --line: rgba(15, 20, 40, 0.08);
+  --line-strong: rgba(15, 20, 40, 0.14);
+  --line-soft: rgba(15, 20, 40, 0.05);
+  --hover: rgba(15, 20, 40, 0.05);
+  --hover-strong: rgba(15, 20, 40, 0.08);
+  --track: rgba(15, 20, 40, 0.08);
+
+  --text: #14161f;
+  --text-2: #5a6070;
+  --text-3: #6f7686;
+  --text-on-accent: #ffffff;
+
+  --accent: #4f6bf0;
+  --accent-2: #0fb39c;
+  --accent-3: #8b4de8;
+  --accent-soft: rgba(79, 107, 240, 0.1);
+  --accent-softer: rgba(79, 107, 240, 0.06);
+  --accent-line: rgba(79, 107, 240, 0.28);
+  --accent-glow: rgba(79, 107, 240, 0.4);
+  --ok: #12a97f;
+  --warn: #b8801a;
+  --danger: #d64545;
+  --ok-soft: rgba(18, 169, 127, 0.1);
+  --warn-soft: rgba(184, 128, 26, 0.1);
+  --danger-soft: rgba(214, 69, 69, 0.1);
+  --ok-line: rgba(18, 169, 127, 0.22);
+  --warn-line: rgba(184, 128, 26, 0.22);
+  --danger-line: rgba(214, 69, 69, 0.22);
+
+  --tone-ok: var(--ok);
+  --tone-good: #3f63e0;
+  --tone-warn: var(--warn);
+  --tone-danger: var(--danger);
+  --tone-muted: var(--text-3);
+
+  --chart-down: #4f6bf0;
+  --chart-up: #0fb39c;
+  --chart-grid: rgba(15, 20, 40, 0.07);
+  --chart-axis: rgba(15, 20, 40, 0.18);
+  --chart-fill-down: rgba(79, 107, 240, 0.16);
+  --chart-fill-up: rgba(15, 179, 156, 0.14);
+  --chart-cursor: rgba(15, 20, 40, 0.3);
+
+  --grad-accent: linear-gradient(135deg, #6d86f5, #4f6bf0 45%, #3f59dd);
+  --grad-accent-line: linear-gradient(90deg, #4f6bf0, #0fb39c);
+  --grad-aurora:
+    radial-gradient(1200px 620px at 18% -12%, rgba(79, 107, 240, 0.1), transparent 62%),
+    radial-gradient(900px 520px at 102% -4%, rgba(139, 77, 232, 0.07), transparent 56%);
+  --card-grad: linear-gradient(180deg, #ffffff, #ffffff);
+  --card-grad-hover: linear-gradient(180deg, #ffffff, #fbfcff);
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.05), 0 10px 28px rgba(16, 24, 40, 0.06);
+  --shadow-pop: 0 20px 60px rgba(16, 24, 40, 0.18), 0 0 0 1px rgba(16, 24, 40, 0.06);
+  --shadow-accent: 0 6px 18px rgba(79, 107, 240, 0.28);
+  --focus-ring: 0 0 0 3px rgba(79, 107, 240, 0.24);
+
+  --elev-1: 0 1px 2px rgba(16, 24, 40, 0.06), 0 3px 10px rgba(16, 24, 40, 0.05);
+  --elev-2: 0 4px 10px rgba(16, 24, 40, 0.07), 0 14px 34px rgba(16, 24, 40, 0.09);
+  --elev-3: 0 8px 20px rgba(16, 24, 40, 0.09), 0 30px 70px rgba(16, 24, 40, 0.14);
+  --shadow-panel: 0 12px 28px rgba(16, 24, 40, 0.14), 0 40px 90px rgba(16, 24, 40, 0.18),
+    0 0 0 1px rgba(16, 24, 40, 0.08), 0 1px 0 rgba(255, 255, 255, 0.7) inset;
+
+  --glass: rgba(255, 255, 255, 0.78);
+  --glass-strong: rgba(255, 255, 255, 0.92);
+  --glass-border: rgba(15, 20, 40, 0.09);
+  --glass-blur: 30px;
+  --glass-highlight: linear-gradient(180deg, rgba(255, 255, 255, 0.9), transparent 46%);
+}
+
+/* 高对比度偏好：把发丝线加粗、辅助文本提亮（不影响布局）。 */
+@media (prefers-contrast: more) {
+  :root {
+    --line: rgba(255, 255, 255, 0.14);
+    --line-strong: rgba(255, 255, 255, 0.22);
+    --text-2: #c2c7d4;
+    --text-3: #a8aebd;
+  }
+  :root[data-theme="light"] {
+    --line: rgba(15, 20, 40, 0.16);
+    --line-strong: rgba(15, 20, 40, 0.26);
+    --text-2: #414756;
+    --text-3: #565d6d;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

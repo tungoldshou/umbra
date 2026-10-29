@@ -1,0 +1,37 @@
+[package]
+name = "proxyctl-mac"
+version = "0.1.0"
+description = "ProxyCtl for Mac - a native client for proxyctl"
+authors = ["zc"]
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "proxyctl_mac_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "process", "net", "sync", "time", "macros", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+bytes = "1"
+futures-util = "0.3"
+anyhow = "1"
+thiserror = "2"
+dirs = "6"
+once_cell = "1"
+regex = "1"
+libc = "0.2"
+urlencoding = "2"
+
+[profile.release]
+strip = true
