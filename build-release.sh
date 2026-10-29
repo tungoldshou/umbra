@@ -109,7 +109,7 @@ printf '  %-10s %s\n' "输出目录" "$OUT_DIR"
 
 # ---- 前置检查：必需文件都在 ----
 required_files="proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py
-monitor-vps.local.example.json README.md TUN.md install.sh get.sh bin/sing-box"
+helperd.py monitor-vps.local.example.json README.md TUN.md install.sh get.sh bin/sing-box"
 missing=""
 for f in $required_files; do
   [ -f "$REPO_ROOT/$f" ] || missing="$missing $f"
@@ -153,6 +153,7 @@ copy_into subcmd.py
 copy_into watchdog.py
 copy_into monitor-vps.py
 copy_into refresh-free-nodes.py
+copy_into helperd.py
 copy_into monitor-vps.local.example.json
 copy_into README.md
 copy_into TUN.md
@@ -342,10 +343,10 @@ PY
 ok "MANIFEST 与归档内容一致"
 
 # 关键文件必须在
-for f in proxyctl bin/sing-box VERSION MANIFEST.json install.sh; do
+for f in proxyctl helperd.py bin/sing-box VERSION MANIFEST.json install.sh; do
   [ -f "$VERIFY_DIR/$f" ] || die "自检失败：包里缺少 $f"
 done
-ok "关键文件齐全（proxyctl / bin/sing-box / VERSION / MANIFEST.json / install.sh）"
+ok "关键文件齐全（proxyctl / helperd.py / bin/sing-box / VERSION / MANIFEST.json / install.sh）"
 
 # 平台任务目录对得上
 if [ "$OS" = "darwin" ]; then

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  proxyctl 特权助手（root LaunchDaemon 模板）。
+
+	  这不是给 launchd 直接加载的文件：`sudo proxyctl helper install` 会把
+	  __PYTHON__ / __HELPERD__ / __ROOT__ 三个占位符替换成真实路径，再以
+	  0644 root:wheel 写到 /Library/LaunchDaemons/com.zc.proxyctl.helper.plist。
+	  所以仓库里的这份永远保持未渲染状态（构建时也会检查占位符还在）。
+
+	  注意：launchd/install.sh 的用户级 glob 必须跳过本文件 —— 它属于系统域，
+	  装进 ~/Library/LaunchAgents 会因为权限不足而反复失败。
+	-->
+	<key>Label</key>
+	<string>com.zc.proxyctl.helper</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__PYTHON__</string>
+		<string>__HELPERD__</string>
+		<string>serve</string>
+		<string>--root</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>__ROOT__</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/var/log/proxyctl-helper.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/proxyctl-helper.log</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+</dict>
+</plist>

@@ -2853,6 +2853,34 @@ def cmd_agent(args):
             warn("检测到历史遗留的 com.local.proxyctl，跑 proxyctl agent uninstall 清理")
 
 
+def cmd_helper(args):
+    """特权助手（root LaunchDaemon）：装一次，之后 TUN/DNS 等特权操作免密。
+
+    助手本体在 helperd.py：这里只做参数转发，不重复实现任何特权逻辑。
+    懒加载是刻意的 —— 绝大多数命令用不到助手，helperd.py 缺失时也应该只有
+    `helper` 子命令报错，而不是整个 proxyctl 起不来。
+    """
+    action = getattr(args, "action", None) or "status"
+    if str(ROOT) not in sys.path:
+        # 装在 PREFIX 下时 ROOT 就是脚本所在目录（sys.path[0]），但从别处 import
+        # 进来时不一定在；显式补一次，避免"找不到 helperd.py"。
+        sys.path.insert(0, str(ROOT))
+    try:
+        import helperd
+    except ImportError as e:
+        die(f"找不到 helperd.py（安装包不完整？）：{e}")
+    argv = [action]
+    if getattr(args, "uid", None) is not None:
+        argv += ["--uid", str(args.uid)]
+    if getattr(args, "python", None):
+        argv += ["--python", args.python]
+    if getattr(args, "json", False):
+        argv += ["--json"]
+    if getattr(args, "root", False):
+        argv += ["--root"]
+    raise SystemExit(helperd.main(argv))
+
+
 # --------------------------------------------------------------------------- 生命周期命令
 
 def cmd_setup(args):
@@ -3315,7 +3343,8 @@ SNAPSHOT_META = "snapshot.json"
 def _snapshot_items():
     """程序本体：升级时会被替换的文件。数据文件（nodes.json 等）不在其中。"""
     items = [ROOT / "proxyctl", ROOT / "subcmd.py", ROOT / "watchdog.py",
-             ROOT / "monitor-vps.py", ROOT / "refresh-free-nodes.py"]
+             ROOT / "monitor-vps.py", ROOT / "refresh-free-nodes.py",
+             ROOT / "helperd.py"]
     core = ROOT / "bin" / "sing-box"
     if core.exists():
         items.append(core)
@@ -4083,6 +4112,16 @@ def build_parser():
     sp = sub.add_parser("agent", help="开机自启（launchd）")
     sp.add_argument("action", choices=["install", "uninstall", "status"])
     sp.set_defaults(func=cmd_agent)
+
+    sp = sub.add_parser("helper", help="特权助手（装一次，TUN/DNS 免密）")
+    sp.add_argument("action", nargs="?", default="status",
+                    choices=["install", "uninstall", "status", "serve"],
+                    help="install=安装(需 root) / uninstall=卸载(需 root) / status=状态")
+    sp.add_argument("--json", action="store_true", help="status 输出 JSON")
+    sp.add_argument("--uid", type=int, help="install：要授权的用户 uid（默认自动探测）")
+    sp.add_argument("--python", help="install：用哪个 python 解释器跑 proxyctl")
+    sp.add_argument("--root", action="store_true", help="serve：要求以 root 运行（launchd 用）")
+    sp.set_defaults(func=cmd_helper)
 
     # launchd 内部入口，一般不用手动跑
     sp = sub.add_parser("autostart", help="（launchd 内部）开机自动拉起内核")

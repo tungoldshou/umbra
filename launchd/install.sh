@@ -17,10 +17,15 @@ CMD="${1:-install}"
 
 # 注意：com.zc.proxyctl.autostart 不在这里装 —— 它对应 `proxyctl agent install`，
 # 属于"开机自动拉起内核"的可选项，由用户显式决定；本脚本只装常驻的维护任务。
+#
+# com.zc.proxyctl.helper 也必须跳过：它是 root LaunchDaemon（/Library/LaunchDaemons，
+# 0660 root:staff 的 socket），只能由 `sudo proxyctl helper install` 装到系统域。
+# 装进 ~/Library/LaunchAgents 会因为不是 root 而反复启动失败。
 templates=()
 for f in "$ROOT"/launchd/com.zc.proxyctl.*.plist; do
   case "$(basename "$f")" in
     com.zc.proxyctl.autostart.plist) continue ;;
+    com.zc.proxyctl.helper.plist) continue ;;
   esac
   templates+=("$f")
 done

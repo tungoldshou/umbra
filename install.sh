@@ -635,6 +635,14 @@ if [ "$DO_UNINSTALL" = 1 ]; then
   fi
   printf '  保留：系统代理/DNS 设置（卸载后若还开着，先 proxyctl down）\n'
 
+  # 特权助手是系统域 LaunchDaemon（/Library/LaunchDaemons，root:wheel），本脚本没有
+  # root 权限删不掉，也不该在用户级卸载里偷偷 sudo。只提示，让用户显式执行。
+  HELPER_PLIST="/Library/LaunchDaemons/com.zc.proxyctl.helper.plist"
+  if [ -f "$HELPER_PLIST" ]; then
+    warn "检测到特权助手：$HELPER_PLIST"
+    info "它不随安装目录一起删除；先执行：sudo $WRAPPER helper uninstall"
+  fi
+
   if ! looks_like_install "$PREFIX" && [ -e "$PREFIX" ]; then
     die "$PREFIX 存在但不像 proxyctl 安装目录，为安全起见不删" \
         "确认要删请手动执行：rm -rf '$PREFIX'"
@@ -752,7 +760,7 @@ pkg_files() {
     done
     return 0
   fi
-  for f in proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py \
+  for f in proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py helperd.py \
            monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
     if [ -f "$PKG_ROOT/$f" ]; then printf '%s\n' "$f"; fi
   done
