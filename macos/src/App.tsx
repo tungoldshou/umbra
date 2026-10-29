@@ -1,0 +1,183 @@
+// 应用外壳：窗口类型判定、主题与动效同步、hash 路由、全局事件订阅。
+// panel 窗口只渲染面板；主窗口渲染 TopBar + Sidebar + 当前页。
+import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
+import { MotionConfig, motion } from "framer-motion";
+import { Toaster } from "sonner";
+import { USE_MOCK } from "@/lib/backend";
+import type { PageId } from "@/lib/types";
+import { useBackendEvent } from "@/lib/hooks";
+import { detectWindowKind, initialWindowKind } from "@/lib/window";
+import { useDataStore } from "@/stores/data";
+import { useUiStore } from "@/stores/ui";
+import { Sidebar } from "@/components/Sidebar";
+import { TopBar } from "@/components/TopBar";
+import { EmptyState } from "@/components/primitives";
+import { OverviewPage } from "@/pages/Overview";
+import { NodesPage } from "@/pages/Nodes";
+import { ConnectionsPage } from "@/pages/Connections";
+import { TrafficPage } from "@/pages/Traffic";
+import { RulesPage } from "@/pages/Rules";
+import { LogsPage } from "@/pages/Logs";
+import { SettingsPage } from "@/pages/Settings";
+import { Panel } from "@/pages/Panel";
+import "./styles/pages.css";
+
+const PAGES: Record<PageId, () => ReactNode> = {
+  overview: OverviewPage,
+  nodes: NodesPage,
+  connections: ConnectionsPage,
+  traffic: TrafficPage,
+  rules: RulesPage,
+  logs: LogsPage,
+  settings: SettingsPage,
+};
+
+interface BoundaryState {
+  error: Error | null;
+}
+
+/** 页面级错误边界：单个页面崩溃不影响外壳与导航。 */
+class PageBoundary extends Component<{ children: ReactNode; page: PageId }, BoundaryState> {
+  state: BoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): BoundaryState {
+    return { error };
+  }
+
+  componentDidUpdate(prev: { page: PageId }): void {
+    if (prev.page !== this.props.page && this.state.error) this.setState({ error: null });
+  }
+
+  render(): ReactNode {
+    if (this.state.error) {
+      return (
+        <EmptyState
+          title="页面渲染出错"
+          description={this.state.error.message}
+          action={
+            <button type="button" className="btn btn-sm" onClick={() => this.setState({ error: null })}>
+              重试
+            </button>
+          }
+        />
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function useSystemTheme(): "dark" | "light" {
+  const [system, setSystem] = useState<"dark" | "light">(() =>
+    window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+  );
+
+  useEffect(() => {
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event: MediaQueryListEvent) => setSystem(event.matches ? "dark" : "light");
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
+
+  return system;
+}
+
+export default function App() {
+  // Tauri 下窗口 label 只能异步读取：先给 pending，判定完再渲染，避免面板窗口闪一下主壳。
+  const [kind, setKind] = useState<"panel" | "main" | "pending">(initialWindowKind());
+  const page = useUiStore((state) => state.page);
+  const themeMode = useUiStore((state) => state.themeMode);
+  const reduceMotion = useUiStore((state) => state.reduceMotion);
+  const syncFromHash = useUiStore((state) => state.syncFromHash);
+  const setResolvedTheme = useUiStore((state) => state.setResolvedTheme);
+
+  const init = useDataStore((state) => state.init);
+  const applySnapshot = useDataStore((state) => state.applySnapshot);
+  const applyRates = useDataStore((state) => state.applyRates);
+  const applyHelper = useDataStore((state) => state.applyHelper);
+
+  const systemTheme = useSystemTheme();
+  const resolvedTheme = themeMode === "system" ? systemTheme : themeMode;
+
+  // 全局事件：状态、速率、助手。页面级的 connections / logs 各自按需订阅。
+  useBackendEvent("snapshot", applySnapshot);
+  useBackendEvent("traffic", applyRates);
+  useBackendEvent("helper", applyHelper);
+
+  useEffect(() => {
+    if (kind !== "pending") return;
+    let alive = true;
+    void detectWindowKind().then((next) => {
+      if (alive) setKind(next);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [kind]);
+
+  useEffect(() => {
+    void init();
+  }, [init]);
+
+  useEffect(() => {
+    const onHashChange = () => syncFromHash();
+    window.addEventListener("hashchange", onHashChange);
+    if (!window.location.hash) window.history.replaceState(null, "", "#/overview");
+    syncFromHash();
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [syncFromHash]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme;
+    setResolvedTheme(resolvedTheme);
+  }, [resolvedTheme, setResolvedTheme]);
+
+  useEffect(() => {
+    document.documentElement.dataset.reduceMotion = reduceMotion ? "true" : "false";
+  }, [reduceMotion]);
+
+  useEffect(() => {
+    document.documentElement.dataset.mock = USE_MOCK ? "true" : "false";
+  }, []);
+
+  useEffect(() => {
+    if (kind === "panel") document.documentElement.dataset.panel = "true";
+    else delete document.documentElement.dataset.panel;
+  }, [kind]);
+
+  const content = useMemo(() => {
+    const Page = PAGES[page] ?? OverviewPage;
+    return <Page />;
+  }, [page]);
+
+  if (kind === "pending") return <div className="app-splash" aria-hidden="true" />;
+
+  if (kind === "panel") {
+    return (
+      <>
+        <Panel />
+        <Toaster theme={resolvedTheme} position="bottom-center" offset={12} gap={8} />
+      </>
+    );
+  }
+
+  return (
+    <MotionConfig reducedMotion={reduceMotion ? "always" : "never"}>
+      <div className="app-shell">
+        <TopBar />
+        <div className="app-body">
+          <Sidebar />
+          <motion.main
+            key={page}
+            className="page scroll"
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reduceMotion ? 0 : 0.18, ease: [0.22, 0.8, 0.24, 1] }}
+          >
+            <PageBoundary page={page}>{content}</PageBoundary>
+          </motion.main>
+        </div>
+      </div>
+      <Toaster theme={resolvedTheme} position="bottom-right" offset={16} gap={8} />
+    </MotionConfig>
+  );
+}

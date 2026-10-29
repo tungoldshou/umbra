@@ -1,0 +1,5 @@
+{
+ "ok": false,
+ "error": "发布源不可用",
+ "source": "https://github.com/zc/proxyctl/releases/latest/download"
+}

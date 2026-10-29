@@ -1,0 +1,27 @@
+{
+ "version": "0.3.2",
+ "core": "/opt/proxyctl/bin/sing-box",
+ "core_version": "sing-box 1.12.12",
+ "running": true,
+ "pid": 4242,
+ "port": 10808,
+ "api_port": 10813,
+ "active": "node-hy2",
+ "active_server": "203.0.113.10",
+ "tun_configured": true,
+ "tun_ready": true,
+ "dns_misconfigured": [],
+ "ad_block": true,
+ "sysproxy": {
+  "Wi-Fi": {
+   "enabled": false,
+   "server": "127.0.0.1",
+   "port": "10808"
+  },
+  "Ethernet": {
+   "enabled": true,
+   "server": "127.0.0.1",
+   "port": "10808"
+  }
+ }
+}

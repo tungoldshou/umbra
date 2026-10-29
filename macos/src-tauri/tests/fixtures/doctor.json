@@ -1,0 +1,75 @@
+{
+ "ok": true,
+ "problems": 0,
+ "fixable": [],
+ "checks": [
+  {
+   "level": "ok",
+   "message": "内核 sing-box version 1.12.12"
+  },
+  {
+   "level": "info",
+   "message": "内核未公证（Gatekeeper 拒绝 spctl --add）——别在 Finder 里双击它，proxyctl 从终端启动不受影响"
+  },
+  {
+   "level": "ok",
+   "message": "bootstrap DNS 已加密：https://doh.pub/dns-query"
+  },
+  {
+   "level": "ok",
+   "message": "direct DNS 已加密：https://dns.alidns.com/dns-query"
+  },
+  {
+   "level": "ok",
+   "message": "remote DNS 已加密：https://cloudflare-dns.com/dns-query"
+  },
+  {
+   "level": "ok",
+   "message": "生成的 sing-box 配置校验通过"
+  },
+  {
+   "level": "ok",
+   "message": "规则集：geosite-private, geosite-gfw, geosite-cn, geoip-cn, geosite-category-ads-all"
+  },
+  {
+   "level": "ok",
+   "message": "广告拦截：已开启（geosite-category-ads-all 规则集就绪）"
+  },
+  {
+   "level": "ok",
+   "message": "端口 10808 由本工具的实例监听（pid 65721）"
+  },
+  {
+   "level": "info",
+   "message": "系统代理未开启"
+  },
+  {
+   "level": "ok",
+   "message": "TUN 已接管（utun9 有 v6 地址）"
+  },
+  {
+   "level": "ok",
+   "message": "系统 DNS 全部指向 TUN（203.0.113.20）"
+  },
+  {
+   "level": "ok",
+   "message": "config.json 权限 600"
+  },
+  {
+   "level": "ok",
+   "message": "clash api 需要鉴权（10813）"
+  },
+  {
+   "level": "ok",
+   "message": "引导 DoH 可解析节点域名：test.wolf-moose.test-cdn-kkk.com → 203.0.113.21"
+  },
+  {
+   "level": "ok",
+   "message": "日志本次运行无真实报错"
+  },
+  {
+   "level": "info",
+   "message": "另有 44 条会话级 sniff 噪音：同一个 UDP 会话里先发过合法 DNS 查询（会话被 sniff 标记成 dns），之后又在这个会话上发了不合法的包（QNAME 标签非法），hijack-dns 仍按 DNS 解包 → miekg/dns Unpack 失败。会话级 sniff 是 sing-box 的设计，配置层面消不掉；包被丢弃，不泄漏也不影响代理，属已知噪音"
+  }
+ ]
+}

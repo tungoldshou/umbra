@@ -1,0 +1,74 @@
+{
+ "connections": [
+  {
+   "chains": [
+    "node-hy2",
+    "proxy"
+   ],
+   "download": 5583,
+   "id": "a443ea56-2631-4e6c-8724-b115f3b1ec8e",
+   "metadata": {
+    "destinationIP": "203.0.113.22",
+    "destinationPort": "5223",
+    "dnsMode": "normal",
+    "host": "push.example.com",
+    "network": "tcp",
+    "processPath": "",
+    "sourceIP": "172.19.0.1",
+    "sourcePort": "57205",
+    "type": "tun/tun"
+   },
+   "rule": "final",
+   "rulePayload": "",
+   "start": "2026-10-29T00:07:46.774188+08:00",
+   "upload": 31950
+  },
+  {
+   "chains": [
+    "direct"
+   ],
+   "download": 507396,
+   "id": "1050e02b-2b0c-4b44-a149-cd3bf2049a3d",
+   "metadata": {
+    "destinationIP": "203.0.113.23",
+    "destinationPort": "443",
+    "dnsMode": "normal",
+    "host": "api100-eeft-gateway-quic-v6-lf.feishu.cn",
+    "network": "tcp",
+    "processPath": "",
+    "sourceIP": "172.19.0.1",
+    "sourcePort": "57111",
+    "type": "tun/tun"
+   },
+   "rule": "rule_set=geoip-cn => route(direct)",
+   "rulePayload": "",
+   "start": "2026-10-29T00:05:07.50685+08:00",
+   "upload": 761129
+  },
+  {
+   "chains": [
+    "direct"
+   ],
+   "download": 7125,
+   "id": "e0e541a2-c98e-421c-9e5c-71ddd4ec7773",
+   "metadata": {
+    "destinationIP": "203.0.113.24",
+    "destinationPort": "443",
+    "dnsMode": "normal",
+    "host": "lf3-short.ibytedapm.com",
+    "network": "tcp",
+    "processPath": "",
+    "sourceIP": "172.19.0.1",
+    "sourcePort": "56009",
+    "type": "tun/tun"
+   },
+   "rule": "rule_set=geoip-cn => route(direct)",
+   "rulePayload": "",
+   "start": "2026-10-29T02:17:31.120658+08:00",
+   "upload": 3087
+  }
+ ],
+ "downloadTotal": 1234567,
+ "memory": 1024,
+ "uploadTotal": 765432
+}

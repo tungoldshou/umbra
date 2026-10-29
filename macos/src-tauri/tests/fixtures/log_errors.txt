@@ -1,0 +1,41 @@
+本次运行（上次 up 之后）报错分类
+    220× connection: connection download closed: remote error: dial tcp4 addr: i/o timeout
+     81× dns: exchange failed for host. IN A: received a stateless reset
+     62× connection: connection download closed: write udp addr->addr: write: no buffer space available
+     60× dns: exchange failed for host. IN PTR: received a stateless reset
+     36× dns: exchange failed for host. IN A: context deadline exceeded
+     16× router: process DNS packet: write udp addr->addr: write: no buffer space available
+     12× dns: exchange failed for host. IN PTR: write udp addr->addr: write: no buffer space available
+     10× connection: open connection to addr using outbound/direct[direct]: dial tcp addr: i/o timeout
+      7× dns: exchange failed for host. IN A: read tcp addr->addr: read: connection reset by peer
+      4× dns: exchange failed for host. IN A: write udp addr->addr: write: no buffer space available
+      3× connection: connection upload handshake: read payload: read tcp4 addr->addr: use of closed network connection
+
+网络切换噪音（内核自愈，可忽略）
+   2374× connection: open connection to addr using outbound/direct[direct]: dial tcp addr: connect: network is unreachable
+    120× router: process DNS packet: (dial udp addr: connect: network is unreachable | dial udp addr: connect: network is unreachable)
+     96× router: process DNS packet: (write udp addr->addr: write: can't assign requested address | dial udp addr: connect: network is unreachable)
+     83× connection: connection download closed: write udp addr->addr: write: can't assign requested address
+     77× dns: exchange failed for host. IN A: (dial udp addr: connect: network is unreachable | dial udp addr: connect: network is unreachable)
+     71× connection: connection download closed: raw read: can't assign requested address
+     65× dns: exchange failed for host. IN PTR: (write udp addr->addr: write: can't assign requested address | dial udp addr: connect: network is unreachable)
+     49× router: process DNS packet: write udp addr->addr: write: can't assign requested address
+     46× dns: exchange failed for host. IN A: read tcp addr->addr: read: can't assign requested address
+     46× router: process DNS packet: read tcp addr->addr: read: can't assign requested address
+     43× dns: exchange failed for host. IN PTR: (dial udp addr: connect: network is unreachable | dial udp addr: connect: network is unreachable)
+     42× dns: exchange failed for host. IN A: (dial tcp addr: connect: network is unreachable | dial tcp addr: connect: network is unreachable)
+     42× router: process DNS packet: (dial tcp addr: connect: network is unreachable | dial tcp addr: connect: network is unreachable)
+     31× dns: exchange failed for host. IN A: (write udp addr->addr: write: can't assign requested address | dial udp addr: connect: network is unreachable)
+     28× connection: open connection to addr using outbound/hysteria2[node-hy2]: dial udp addr: connect: network is unreachable
+     26× dns: exchange failed for host. IN A: write udp addr->addr: write: can't assign requested address
+     23× dns: exchange failed for host. IN PTR: write udp addr->addr: write: can't assign requested address
+      7× connection: connection upload closed: close tcp addr->addr: shutdown: can't assign requested address
+      1× connection: connection download closed: raw read: no route to host
+
+会话级 sniff 噪音（sing-box 按 UDP 会话标记协议，配置层面消不掉）
+    152× router: process DNS packet: unpack request: bad question name: dns: bad rdata
+        ↳ 同一个 UDP 会话里先发过合法 DNS 查询（会话被 sniff 标记成 dns），之后又在这个会话上发了不合法的包（QNAME 标签非法），hijack-dns 仍按 DNS 解包 → miekg/dns Unpack 失败。会话级 sniff 是 sing-box 的设计，配置层面消不掉；包被丢弃，不泄漏也不影响代理，属已知噪音
+     67× router: process DNS packet: unpack request: bad question name: dns: buffer size too small
+        ↳ 同一个 UDP 会话里先发过合法 DNS 查询（会话被 sniff 标记成 dns），之后又在这个会话上发了被截断的包（声明长度与实际不符）。会话级 sniff 是 sing-box 的设计，配置层面消不掉；包被丢弃，不泄漏也不影响代理，属已知噪音
+
+真实报错 511 条 / 11 类；噪音 3489 条

@@ -1,0 +1,14 @@
+{
+ "ok": true,
+ "proxy_domains": [
+  "cdn.example.com",
+  "static.example.com"
+ ],
+ "direct_domains": [
+  "blocked.example.org",
+  "blocked.example.net",
+  "blocked.example.com",
+  "blocked.example.edu",
+  "blocked.example.io"
+ ]
+}

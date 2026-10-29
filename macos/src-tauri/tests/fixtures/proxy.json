@@ -1,0 +1,21 @@
+{
+ "type": "Selector",
+ "name": "proxy",
+ "udp": true,
+ "history": [
+  {
+   "time": "2026-10-29T02:15:14.932719+08:00",
+   "delay": 721
+  }
+ ],
+ "now": "node-hy2",
+ "all": [
+  "node-ss-01",
+  "node-ss-02",
+  "node-ss-03",
+  "node-ss-04",
+  "node-reality-de",
+  "node-hy2",
+  "node-reality"
+ ]
+}

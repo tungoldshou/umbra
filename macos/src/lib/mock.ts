@@ -1,0 +1,395 @@
+// 浏览器预览（VITE_MOCK=1）与无 Tauri 环境下的假后端。数据取自真实输出并脱敏。
+import type {
+  Bootstrap,
+  ConnectionsPayload,
+  DelayMap,
+  DoctorReport,
+  ExplainResult,
+  HelperState,
+  LogEntry,
+  LogErrors,
+  Node,
+  NodeList,
+  PrivResult,
+  RouteChange,
+  RouteLists,
+  Settings,
+  Snapshot,
+  SwitchResult,
+  TrafficSample,
+  UpdateInfo,
+} from "./types";
+
+const helper: HelperState = {
+  installed: true,
+  running: true,
+  version: "0.1.0",
+  socket: "/var/run/proxyctl-helper.sock",
+  error: null,
+};
+
+const settings: Settings = {
+  root: "/Users/zc/Projects/proxyctl",
+  python: "/opt/homebrew/bin/python3",
+  theme: "dark",
+  tray_title: true,
+  launch_at_login: false,
+  reduce_motion: false,
+  poll: { snapshot: 3, connections: 2, logs: 500 },
+};
+
+const NODES: Node[] = [
+  { name: "vps-hy2", type: "hysteria2", server: "203.0.113.10", port: 20000, disabled: false, up_mbps: 120.5, down_mbps: 480.2, remark: "主力 · 洛杉矶" },
+  { name: "vps-reality", type: "vless", server: "45.77.12.8", port: 443, disabled: false, up_mbps: 80.1, down_mbps: 300.4, remark: "备用 · Reality" },
+  { name: "reality-de", type: "vless", server: "91.107.224.15", port: 443, disabled: false, up_mbps: 60.2, down_mbps: 210.9, remark: "德国 · 法兰克福" },
+  { name: "ssnz63", type: "shadowsocks", server: "203.0.113.63", port: 8388, disabled: true, up_mbps: null, down_mbps: null, remark: "订阅 · 已停用" },
+  { name: "ssnz90", type: "shadowsocks", server: "203.0.113.90", port: 8388, disabled: false, up_mbps: 20.4, down_mbps: 55.8, remark: "订阅 · 日本" },
+];
+
+const DELAYS: DelayMap = {
+  "vps-hy2": 454,
+  "vps-reality": 182,
+  "reality-de": 236,
+  ssnz63: null,
+  ssnz90: 96,
+};
+
+let active = "vps-hy2";
+let running = true;
+
+function snapshot(): Snapshot {
+  return {
+    running,
+    pid: running ? 65721 : null,
+    port: 10808,
+    api_port: 10813,
+    active: running ? active : null,
+    active_server: running ? "203.0.113.10:20000" : null,
+    active_type: running ? "hysteria2" : null,
+    tun_enabled: true,
+    tun_ready: running,
+    tun_iface: running ? "utun9" : null,
+    dns: running ? ["172.19.0.2"] : ["192.168.1.1"],
+    dns_misconfigured: [],
+    ad_block: true,
+    block_quic: true,
+    sysproxy: { en0: { enabled: false, server: "", port: 0 } },
+    uptime_sec: running ? 7_842 : null,
+    version: "0.3.2",
+    core_version: "1.12.12",
+    helper,
+    updated_at: Date.now() / 1000,
+  };
+}
+
+function history(hours: number): TrafficSample[] {
+  const step = 5 * 60 * 1000;
+  const count = Math.min(288, Math.max(12, Math.round((hours * 60) / 5)));
+  const end = Date.now();
+  const samples: TrafficSample[] = [];
+  let down = 19_800_000_000;
+  let up = 3_600_000_000;
+  for (let i = count - 1; i >= 0; i--) {
+    const t = end - i * step;
+    const phase = (i / count) * Math.PI * 2;
+    const downRate = 6.4e6 + Math.sin(phase * 3) * 2.2e6 + Math.random() * 6e5;
+    const upRate = 0.9e6 + Math.cos(phase * 2) * 0.35e6 + Math.random() * 1.2e5;
+    down += downRate * 300;
+    up += upRate * 300;
+    samples.push({
+      at: new Date(t).toISOString(),
+      down,
+      up,
+      conns: 30 + Math.round(Math.abs(Math.sin(phase)) * 60),
+      node: active,
+      delay: DELAYS[active] ?? null,
+      down_rate: downRate,
+      up_rate: upRate,
+    });
+  }
+  return samples;
+}
+
+const HOSTS = [
+  ["github.com", "140.82.112.4", 443, "rule_set=geosite-gfw => route(proxy)", "vps-hy2"],
+  ["api.openai.com", "104.18.33.45", 443, "rule_set=geosite-gfw => route(proxy)", "vps-hy2"],
+  ["www.google.com", "142.250.72.36", 443, "rule_set=geosite-gfw => route(proxy)", "vps-hy2"],
+  ["dns.alidns.com", "223.5.5.5", 443, "rule_set=geoip-cn => route(direct)", "direct"],
+  ["registry.npmmirror.com", "203.107.44.75", 443, "rule_set=geoip-cn => route(direct)", "direct"],
+  ["api.github.com", "140.82.112.6", 443, "rule_set=geosite-gfw => route(proxy)", "vps-hy2"],
+  ["cdn.jsdelivr.net", "151.101.1.229", 443, "rule_set=geosite-gfw => route(proxy)", "vps-hy2"],
+  ["openviking.local", "127.0.0.1", 1933, "process => route(direct)", "direct"],
+];
+
+function connections(): ConnectionsPayload {
+  const list = HOSTS.map(([host, ip, port, rule, chain], i) => ({
+    id: `conn-${i}`,
+    host: String(host),
+    destination_ip: String(ip),
+    destination_port: Number(port),
+    network: "tcp",
+    rule: String(rule),
+    chains: [String(chain), "proxy"],
+    upload: 12_000 + i * 8_500,
+    download: 240_000 + i * 156_000,
+    start: new Date(Date.now() - (i + 1) * 37_000).toISOString(),
+    process_path: i === 0 ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : null,
+  }));
+  return {
+    connections: list,
+    download_total: list.reduce((a, c) => a + c.download, 0),
+    upload_total: list.reduce((a, c) => a + c.upload, 0),
+  };
+}
+
+const LEVELS = ["INFO", "INFO", "INFO", "WARN", "ERROR", "DEBUG"];
+const MESSAGES = [
+  "router: match[1] rule_set=geosite-gfw => route(proxy)",
+  "outbound/hysteria2[vps-hy2]: connection to github.com:443",
+  "inbound/tun[utun9]: new connection from 172.19.0.1:53124",
+  "dns: exchange failed for api.openai.com: context deadline exceeded",
+  "router: match[3] rule_set=geoip-cn => route(direct)",
+  "outbound/direct: connection to 223.5.5.5:443",
+];
+
+function logs(count: number): LogEntry[] {
+  const out: LogEntry[] = [];
+  const base = Date.now();
+  for (let i = count - 1; i >= 0; i--) {
+    const level = LEVELS[i % LEVELS.length];
+    const d = new Date(base - i * 1300);
+    const ts = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(
+      d.getSeconds(),
+    ).padStart(2, "0")}`;
+    out.push({
+      ts,
+      level,
+      message: MESSAGES[i % MESSAGES.length],
+      raw: `${ts} ${level} ${MESSAGES[i % MESSAGES.length]}`,
+    });
+  }
+  return out;
+}
+
+function doctor(): DoctorReport {
+  return {
+    ok: true,
+    problems: [],
+    fixable: [],
+    checks: [
+      { level: "ok", message: "内核 sing-box version 1.12.12" },
+      { level: "ok", message: "TUN 已接管 utun9，系统 DNS 指向 172.19.0.2" },
+      { level: "ok", message: "bootstrap DNS 已加密：https://doh.pub/dns-query" },
+      { level: "ok", message: "Clash API 可访问：127.0.0.1:10813" },
+      { level: "info", message: "内核未公证，proxyctl 从终端启动不受影响" },
+      { level: "ok", message: "广告拦截规则集已加载（geosite:category-ads-all）" },
+    ],
+  };
+}
+
+const listeners = new Map<string, Set<(payload: unknown) => void>>();
+let timer: ReturnType<typeof setInterval> | null = null;
+let rate = { up: 1_240_000, down: 8_420_000 };
+
+function emit(event: string, payload: unknown) {
+  listeners.get(event)?.forEach((cb) => cb(payload));
+}
+
+function startTicker() {
+  if (timer) return;
+  timer = setInterval(() => {
+    rate = {
+      up: Math.max(20_000, rate.up * (0.92 + Math.random() * 0.16)),
+      down: Math.max(80_000, rate.down * (0.9 + Math.random() * 0.2)),
+    };
+    emit("traffic", { up: Math.round(rate.up), down: Math.round(rate.down) });
+    emit("snapshot", snapshot());
+  }, 1000);
+}
+
+export async function bootstrap(): Promise<Bootstrap> {
+  startTicker();
+  return { root: settings.root!, python: settings.python!, version: "0.3.2", core_version: "1.12.12", helper, settings };
+}
+
+export async function getSnapshot(): Promise<Snapshot> {
+  startTicker();
+  return snapshot();
+}
+
+export async function listNodes(): Promise<NodeList> {
+  return { active, nodes: NODES.map((n) => ({ ...n })) };
+}
+
+export async function switchNode(name: string): Promise<SwitchResult> {
+  active = name;
+  return { ok: true, node: name, delay: DELAYS[name] ?? null };
+}
+
+export async function testNodes(names?: string[]): Promise<DelayMap> {
+  const target = names?.length ? names : NODES.map((n) => n.name);
+  const out: DelayMap = {};
+  for (const n of target) out[n] = DELAYS[n] ?? null;
+  return out;
+}
+
+export async function getConnections(): Promise<ConnectionsPayload> {
+  return connections();
+}
+
+export async function trafficHistory(hours: number): Promise<TrafficSample[]> {
+  return history(hours);
+}
+
+// 路由表：mock 下也持久化，保证增删清空在演示中自洽。
+const ROUTE: RouteLists = {
+  proxy_domains: ["googleapis.cn", "gstatic.com", "openai.com"],
+  direct_domains: ["opencode.ai", "z.ai", "openviking.local"],
+};
+
+export async function getRoute(): Promise<RouteLists> {
+  return { proxy_domains: [...ROUTE.proxy_domains], direct_domains: [...ROUTE.direct_domains] };
+}
+
+export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove" | "clear", domains: string[]): Promise<RouteChange> {
+  const key = kind === "proxy" ? "proxy_domains" : "direct_domains";
+  const list = ROUTE[key];
+  if (action === "clear") {
+    const removed = [...list];
+    list.length = 0;
+    return { ok: true, action: `${kind}:clear`, changed: [], unchanged: [], removed };
+  }
+  const changed: string[] = [];
+  const unchanged: string[] = [];
+  for (const domain of domains) {
+    const exists = list.includes(domain);
+    if (action === "add") {
+      if (exists) unchanged.push(domain);
+      else {
+        list.push(domain);
+        changed.push(domain);
+      }
+    } else {
+      if (!exists) unchanged.push(domain);
+      else {
+        list.splice(list.indexOf(domain), 1);
+        changed.push(domain);
+      }
+    }
+  }
+  return { ok: true, action: `${kind}:${action}`, changed, unchanged, removed: [] };
+}
+
+export async function explain(domain: string): Promise<ExplainResult[]> {
+  const proxied = !domain.endsWith(".cn");
+  return [
+    {
+      domain,
+      matched: true,
+      rule_index: proxied ? 1 : 3,
+      reason: proxied ? "rule_set=geosite-gfw" : "rule_set=geoip-cn",
+      action: proxied ? "proxy" : "direct",
+      outbound: proxied ? "proxy" : "direct",
+      exit: proxied ? "vps-hy2 (hysteria2 203.0.113.10:20000)" : "本机直连",
+      verdict: proxied ? "走代理 → vps-hy2 (hysteria2 203.0.113.10:20000)" : "走直连 → 本机",
+    },
+  ];
+}
+
+export async function runDoctor(): Promise<DoctorReport> {
+  return doctor();
+}
+
+export async function doctorFix(): Promise<PrivResult> {
+  return { ok: true, code: 0, out: "已修复 0 项", err: "" };
+}
+
+export async function getLogs(count: number): Promise<LogEntry[]> {
+  startTicker();
+  return logs(count);
+}
+
+export async function getLogErrors(): Promise<LogErrors> {
+  return {
+    groups: [
+      { title: "本次运行报错", lines: ["dns: exchange failed for api.openai.com: context deadline exceeded"] },
+      { title: "网络切换噪音（内核自愈，可忽略）", lines: ["outbound/hysteria2: connection reset by peer"] },
+      { title: "会话级 sniff 噪音", lines: ["sniff: failed to sniff protocol for 172.19.0.1:53124"] },
+    ],
+  };
+}
+
+export async function openLogFolder(): Promise<void> {
+  return;
+}
+
+export async function checkUpdate(): Promise<UpdateInfo> {
+  return { ok: true, up_to_date: true, current: "0.3.2", latest: "0.3.2", target: null };
+}
+
+export async function helperStatus(): Promise<HelperState> {
+  return helper;
+}
+
+export async function helperInstall(): Promise<PrivResult> {
+  return { ok: true, code: 0, out: "特权助手已安装", err: "" };
+}
+
+export async function helperUninstall(): Promise<PrivResult> {
+  return { ok: true, code: 0, out: "特权助手已卸载", err: "" };
+}
+
+export async function privileged(action: string, args: string[] = []): Promise<PrivResult> {
+  if (action === "down") running = false;
+  if (action === "up") running = true;
+  if (action === "enable" || action === "disable") {
+    const target = NODES.find((node) => node.name === args[0]);
+    if (!target) {
+      return { ok: false, code: 2, out: "", err: `节点不存在：${args[0] ?? "?"}` };
+    }
+    target.disabled = action === "disable";
+    if (target.disabled) {
+      target.up_mbps = null;
+      target.down_mbps = null;
+      DELAYS[target.name] = null;
+    }
+    return { ok: true, code: 0, out: `${action} ${target.name} ok`, err: "" };
+  }
+  const suffix = args.length > 0 ? ` ${args.join(" ")}` : "";
+  return { ok: true, code: 0, out: `${action}${suffix} ok`, err: "" };
+}
+
+export async function getSettings(): Promise<Settings> {
+  return settings;
+}
+
+export async function saveSettings(patch: Partial<Settings>): Promise<Settings> {
+  Object.assign(settings, patch);
+  return settings;
+}
+
+export async function openMainWindow(): Promise<void> {
+  return;
+}
+
+export async function quit(): Promise<void> {
+  return;
+}
+
+export async function on(event: string, cb: (payload: unknown) => void): Promise<() => void> {
+  startTicker();
+  if (!listeners.has(event)) listeners.set(event, new Set());
+  listeners.get(event)!.add(cb);
+  if (event === "logs") {
+    const id = setInterval(() => {
+      // 与 logs() 一致使用本地时间，避免 tail 行与历史行时区错位。
+      const l = logs(1)[0];
+      emit("logs", [l]);
+    }, 1600);
+    return () => {
+      clearInterval(id);
+      listeners.get(event)?.delete(cb);
+    };
+  }
+  return () => listeners.get(event)?.delete(cb);
+}

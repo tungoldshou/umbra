@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ProxyCtl 应用图标 · 1024 × 1024
+  构图：石墨圆角方形（Apple macOS 图标网格：1024 画布 / 824 主体 / 圆角 185）
+        + 三段极光信号弧 + 中心点。信号弧从中心点向外扩散，寓意「本机向外的出口」。
+  颜色全部取自 src/styles/tokens.css 的品牌三色：accent #6c8cff / accent-2 #2ed9c3 / accent-3 #b274ff。
+  说明：主体四周留 100px 透明边距，与系统其它 App 图标视觉重量一致；不要裁到画布边缘。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="ProxyCtl">
+  <title>ProxyCtl</title>
+  <defs>
+    <!-- 石墨底：上亮下暗，带一点点冷色倾向，避免纯黑吃掉层次 -->
+    <linearGradient id="graphite" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#1a1f2b" />
+      <stop offset="0.42" stop-color="#111520" />
+      <stop offset="1" stop-color="#07080d" />
+    </linearGradient>
+    <!-- 左上角的一层极光晕，只在边缘可见 -->
+    <radialGradient id="auroraWash" cx="0.18" cy="0.06" r="0.86">
+      <stop offset="0" stop-color="#6c8cff" stop-opacity="0.26" />
+      <stop offset="0.45" stop-color="#6c8cff" stop-opacity="0.06" />
+      <stop offset="1" stop-color="#6c8cff" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="auroraWash2" cx="0.92" cy="0.1" r="0.7">
+      <stop offset="0" stop-color="#b274ff" stop-opacity="0.18" />
+      <stop offset="1" stop-color="#b274ff" stop-opacity="0" />
+    </radialGradient>
+    <!-- 顶部高光：模拟玻璃面的一点点反射 -->
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.14" />
+      <stop offset="0.34" stop-color="#ffffff" stop-opacity="0.03" />
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0" />
+    </linearGradient>
+    <!-- 三段信号弧：蓝 → 蓝青 → 青紫，沿扇形方向推进 -->
+    <linearGradient id="arc1" x1="368" y1="526" x2="528" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#b7c6ff" />
+      <stop offset="1" stop-color="#7c9bff" />
+    </linearGradient>
+    <linearGradient id="arc2" x1="355" y1="449" x2="606" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7c9bff" />
+      <stop offset="1" stop-color="#2ed9c3" />
+    </linearGradient>
+    <linearGradient id="arc3" x1="341" y1="372" x2="684" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2ed9c3" />
+      <stop offset="0.62" stop-color="#57b8e8" />
+      <stop offset="1" stop-color="#b274ff" />
+    </linearGradient>
+    <radialGradient id="core" cx="0.34" cy="0.28" r="0.82">
+      <stop offset="0" stop-color="#ffffff" />
+      <stop offset="0.5" stop-color="#dce5ff" />
+      <stop offset="1" stop-color="#9fb6ff" />
+    </radialGradient>
+    <radialGradient id="coreGlow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#8aa4ff" stop-opacity="0.85" />
+      <stop offset="0.55" stop-color="#6c8cff" stop-opacity="0.3" />
+      <stop offset="1" stop-color="#6c8cff" stop-opacity="0" />
+    </radialGradient>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="26" />
+    </filter>
+    <filter id="dropShadow" x="-30%" y="-30%" width="160%" height="170%">
+      <feDropShadow dx="0" dy="14" stdDeviation="22" flood-color="#000000" flood-opacity="0.45" />
+    </filter>
+  </defs>
+
+  <!-- 主体：824 × 824，圆角 185 -->
+  <g filter="url(#dropShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#graphite)" />
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#auroraWash)" />
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#auroraWash2)" />
+    <!-- 顶部玻璃高光（裁在圆角内） -->
+    <path
+      d="M285 100h454a185 185 0 0 1 185 185v120c-118 44-262 66-412 66s-294-22-412-66V285A185 185 0 0 1 285 100Z"
+      fill="url(#sheen)"
+    />
+    <!-- 内描边：1px 亮线，让主体在深色壁纸上有边界 -->
+    <rect x="101" y="101" width="822" height="822" rx="184" fill="none" stroke="#ffffff" stroke-opacity="0.1" stroke-width="2" />
+  </g>
+
+  <!-- 中心点外发光 -->
+  <circle cx="392" cy="660" r="104" fill="url(#coreGlow)" filter="url(#soft)" />
+
+  <!-- 三段信号弧（同心，从中心点向右上展开 100°） -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M341.3 372.4A292 292 0 0 1 684 660" stroke="url(#arc3)" stroke-width="46" stroke-opacity="0.9" />
+    <path d="M354.8 449.3A214 214 0 0 1 606 660" stroke="url(#arc2)" stroke-width="46" />
+    <path d="M368.4 526.1A136 136 0 0 1 528 660" stroke="url(#arc1)" stroke-width="46" />
+  </g>
+
+  <!-- 中心点 -->
+  <circle cx="392" cy="660" r="58" fill="url(#core)" />
+</svg>
