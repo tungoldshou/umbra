@@ -1,6 +1,6 @@
 # ProxyCtl for macOS · 设计规范 v1
 
-> 版本：0.3.2 · 2026-10-29 · 设计负责人维护
+> 版本：0.3.3 · 2026-10-30 · 设计负责人维护
 > **唯一事实来源**：`macos/src/styles/tokens.css`（颜色/尺寸/动效）、`macos/src/styles/ui.css`（组件原语）。
 > 本文只解释「为什么」与「怎么用」，数值一律以 token 文件为准，不要在这份文档里抄一份数值然后各改各的。
 > 可视稿：`macos/design/preview.html`（`file://` 直接打开，无网络请求、无外部字体），深浅两套主题在同一页切换。
@@ -471,6 +471,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 ```
 
 - 每张卡 = 一个分组，卡内是 `.field` 行：label 左、控件右，行高 44，行间 `--line` 发丝线。
+- 值可能很长时（DNS 列表、网络服务列表、路径）：行会整体换行，值独占一行；列表型值（DNS、网络服务）用 `.field-trail-long` + 每项一个 `.field-item`，逐项一行、左对齐；label 块始终保留 `flex: 1 1 auto; min-width: 0`，允许折行，**不要**让它被长值压成逐字竖排，也**不要**让值横向溢出到相邻卡片。
 - 单列宽度上限 720，不要拉满 890（长输入框很难读）。
 - 助手分组要能表达四态：未安装 / 已安装运行中 / 已安装未运行 / 版本不匹配，各自给一句下一步。
 - 危险操作（卸载助手、清空数据）放最底部，`.btn-danger`，二次确认。
@@ -491,7 +492,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 | 页头 | `.page-header` `.page-eyebrow` `.page-title` `.page-desc` `.page-actions` `.section-hd` `.section-title` `.section-hint` `.toolbar` `.toolbar-spacer` | |
 | 按钮 | `.btn` + `.btn-primary` `.btn-ghost` `.btn-danger` `.btn-ok` `.btn-sm` `.btn-lg` `.btn-block` `.btn-icon` | 只有 `.btn-primary` 有 accent 渐变与投影 |
 | 标签 | `.pill` + `-ok/-warn/-danger/-accent/-muted/-sm`、`.chip` `.chip-accent` `.kbd` `.dot` `.dot-live` `.delay` `.delay-unit` `.status-chips` `.status-chip` | `.dot-live` 2.4s 呼吸，只用在「活着」的状态点 |
-| 表单 | `.field` `.field-label` `.field-hint` `.field-trail` `.input` `.input-group` `.switch` `.checkbox` | `.switch` 是 `<input type="checkbox" class="switch">`，`::after` 做 14px 拇指（Chrome/Tauri 均正常） |
+| 表单 | `.field` `.field-label` `.field-hint` `.field-trail` `.field-trail-long` `.field-item` `.input` `.input-group` `.switch` `.checkbox` | `.switch` 是 `<input type="checkbox" class="switch">`，`::after` 做 14px 拇指（Chrome/Tauri 均正常）；`.field-trail-long` 用于长值行，换行后独占一行，`.field-item` 是其中的列表项（逐项一行、左对齐） |
 | 导航 | `.nav-item` `.nav-count` `.nav-group` `.nav-label` `.brand` `.brand-mark` `.brand-name` `.brand-ver` `.topbar` `.topbar-title` `.topbar-sub` `.topbar-actions` | `.nav-item[data-active="true"]` 左侧 2px 光条 + `--surface-3` 底 |
 | 数据 | `.metric-grid` `.metric-card` `.metric-top` `.metric-label` `.metric-value` `.metric-foot` `.metric-delta` `.rate` `.rate-sm` `.rate-lg` `.rate-pair` `.rate-item` `.rate-head` `.rate-value` `.rate-unit` `.kv` `.kv-k` `.kv-v` `.progress` `.mono` `.num` | `.rate-head[data-dir="down|up"]` 自动带 ↓/↑ 箭头色 |
 | 状态球 | `.state-orb` + `data-size="sm|lg"` + `data-state="offline|error|connecting"` | 3.2s 呼吸；`connecting` 时呼吸变快 |

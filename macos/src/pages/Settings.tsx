@@ -190,18 +190,28 @@ export function SettingsPage() {
               <div className="field-label">DNS</div>
               <div className="field-hint">内核下发的 DNS 服务器</div>
             </div>
-            <div className="field-trail mono">{snapshot && snapshot.dns.length > 0 ? snapshot.dns.join(", ") : "—"}</div>
+            <div className="field-trail mono field-trail-long">
+              {snapshot && snapshot.dns.length > 0
+                ? snapshot.dns.map((server) => (
+                    <span key={server} className="field-item">
+                      {server}
+                    </span>
+                  ))
+                : "—"}
+            </div>
           </div>
           <div className="field">
             <div>
               <div className="field-label">系统代理</div>
               <div className="field-hint">网络服务级别的代理开关，当前仅展示</div>
             </div>
-            <div className="field-trail mono">
-              {snapshot
-                ? Object.entries(snapshot.sysproxy)
-                    .map(([name, state]) => `${name} ${state.enabled ? "开" : "关"}`)
-                    .join(" · ") || "—"
+            <div className="field-trail mono field-trail-long">
+              {snapshot && Object.keys(snapshot.sysproxy).length > 0
+                ? Object.entries(snapshot.sysproxy).map(([name, state]) => (
+                    <span key={name} className="field-item">
+                      {name} {state.enabled ? "开" : "关"}
+                    </span>
+                  ))
                 : "—"}
             </div>
           </div>
