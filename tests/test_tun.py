@@ -32,6 +32,20 @@ REAL_NODES = NODES_FIXTURE.read_text()
 # bin/sing-box 也不进版本库（39MB 的二进制），CI 上没有。有几条用例要走真的
 # start_core/check_config 才能验证「失败回滚、成功落盘」，这里补一个立刻退出的
 # 桩并把路径写进样本配置，让两边行为一致。
+# assets/srss 也不进版本库（几 MB 的规则集）。rule_set_defs 只认本地存在的 .srs，
+# CI 上一个都没有 → 路由里没有 geoip-cn/geosite-gfw，规则顺序的用例会全落空。
+# 这些用例验证的是「谁在谁前面」，与文件是否存在无关，这里补一份固定定义。
+if not (pathlib.Path(getattr(pc, "ASSETS", ROOT / "assets")) / "srss").exists():
+    def _fake_rule_set_defs(cfg):
+        tags = ["geosite-private"]
+        if cfg["client"].get("cn_direct"):
+            tags += ["geosite-gfw", "geosite-cn", "geoip-cn"]
+        if cfg["client"].get("ad_block", True):
+            tags.append("geosite-category-ads-all")
+        return [{"tag": t, "type": "remote", "format": "binary",
+                 "url": f"https://example.invalid/{t}.srs"} for t in tags]
+    pc.rule_set_defs = _fake_rule_set_defs
+
 CORE_STUB = None
 if not (ROOT / "bin" / "sing-box").exists():
     _stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="pc-core-stub-"))
