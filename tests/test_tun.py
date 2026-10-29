@@ -495,9 +495,12 @@ calls = isolate()
 pc.LOG_PATH.write_text("fresh\n")
 pc.rotate_log()
 check(pc.LOG_PATH.exists(), "当天且体积很小 → 不轮转")
-os.utime(pc.LOG_PATH, (1700000000, 1700000000))                # 2023-11-15
+os.utime(pc.LOG_PATH, (1700000000, 1700000000))                # 2023-11-15 +08 / 11-14 UTC
 pc.rotate_log()
-check((pc.RUNTIME / "sing-box-2023-11-15.log").exists(), "跨天 → 归档成 sing-box-YYYY-MM-DD.log")
+# 归档日期取自本地时区的 mtime：CI runner 是 UTC，写死 2023-11-15 会挂
+_stamp_day = pc.datetime.date.fromtimestamp(1700000000).isoformat()
+check((pc.RUNTIME / f"sing-box-{_stamp_day}.log").exists(),
+      "跨天 → 归档成 sing-box-YYYY-MM-DD.log")
 check(not pc.LOG_PATH.exists(), "归档后当前日志让位（下次 up 重新创建）")
 for i in range(10):
     (pc.RUNTIME / f"sing-box-2020-01-{i + 1:02d}.log").write_text("x\n")
@@ -505,7 +508,7 @@ pc.LOG_PATH.write_text("old\n")
 os.utime(pc.LOG_PATH, (1700000000, 1700000000))
 pc.rotate_log()
 check(len(pc.log_archives()) == pc.LOG_KEEP, f"归档裁剪到 LOG_KEEP={pc.LOG_KEEP} 份")
-check((pc.RUNTIME / "sing-box-2023-11-15.1.log").exists(), "同日重复归档不覆盖已有文件")
+check((pc.RUNTIME / f"sing-box-{_stamp_day}.1.log").exists(), "同日重复归档不覆盖已有文件")
 
 # ---------------------------------------------------------------- F15: 报错聚合
 print("\n[F15] log_errors 区分噪音与真实报错，且只统计本次运行")
