@@ -69,11 +69,24 @@ function snapshot(): Snapshot {
     tun_enabled: true,
     tun_ready: running,
     tun_iface: running ? "utun9" : null,
-    dns: running ? ["172.19.0.2"] : ["192.168.1.1"],
+    // 真实形态：DoH 通常是长 URL 且不止一条，系统代理按网络服务逐条列出。
+    // 预览数据取短值会让设置页的长值行永远显示正常，掩盖溢出问题。
+    dns: running
+      ? [
+          "https://cloudflare-dns.com/dns-query",
+          "https://dns.alidns.com/dns-query",
+          "https://doh.pub/dns-query",
+        ]
+      : ["192.168.1.1"],
     dns_misconfigured: [],
     ad_block: true,
     block_quic: true,
-    sysproxy: { en0: { enabled: false, server: "", port: 0 } },
+    sysproxy: {
+      "Belkin USB-C LAN": { enabled: false, server: "", port: 0 },
+      "Thunderbolt Bridge": { enabled: false, server: "", port: 0 },
+      "Wi-Fi": { enabled: true, server: "127.0.0.1", port: 10808 },
+      "iPhone USB": { enabled: false, server: "", port: 0 },
+    },
     uptime_sec: running ? 7_842 : null,
     version: "0.3.2",
     core_version: "1.12.12",
