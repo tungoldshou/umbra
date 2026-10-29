@@ -48,13 +48,19 @@
 
 **含义**：中心点是「本机」，三段弧是「往外走的信号」。不要给它加文字、加箭头、加地球。
 
-导出：
+导出（**只走 `scripts/icons.sh`，别手敲 magick**）：
 
 ```bash
-# 已提供 design/icon-1024.png（1024×1024，透明，由 icon.svg 渲染）
-# 生成 Tauri 全尺寸图标集（交给 rust-dev / 打包脚本）
-pnpm tauri icon macos/design/icon-1024.png
+cd macos && ./scripts/icons.sh
+# icon.svg → design/icon-1024.png → pnpm tauri icon → src-tauri/icons/*（含 icon.icns）
+# 渲染器优先 resvg / rsvg-convert / Chrome headless，并对结果做「非黑校验」
 ```
+
+> ⚠️ 不要用 ImageMagick 直接渲染 `icon.svg`。本机 `magick` 的 svg delegate 指向未安装的
+> `rsvg-convert` 时会**静默回退**到内置 MSVG 渲染器：渐变、外发光、投影全画成纯黑，
+> 出来的 `icon-1024.png` 是个黑圆角方块，打进 `.app` 就是「这个 App 好像没有图标」。
+> 2026-10-29 的图标事故就是这么来的；现在 `scripts/icons.sh` 渲染完会校验亮度/方差，
+> 黑图直接失败退出，不会再静默打包。
 
 ### 2.2 菜单栏模板图标 `design/tray-template.svg`
 

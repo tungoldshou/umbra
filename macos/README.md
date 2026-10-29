@@ -66,6 +66,20 @@ cd macos
 
 流程：`pnpm build` → `pnpm tauri build` → 复制到 `~/Applications/ProxyCtl.app` → ad-hoc 重签 → 去 quarantine → 启动。不做公证、不对外分发。
 
+改了图标源文件 `design/icon.svg` / `design/tray-template*.svg` 之后：
+
+```bash
+./scripts/icons.sh   # 渲染 → 非黑校验（黑图直接失败）→ 生成全套图标到 src-tauri/icons/
+```
+
+只想给**已安装**的 App 换图标、不重新编译：把 `src-tauri/icons/icon.icns` 覆盖到 `~/Applications/ProxyCtl.app/Contents/Resources/icon.icns`，然后
+
+```bash
+codesign --force --deep --sign - ~/Applications/ProxyCtl.app
+touch ~/Applications/ProxyCtl.app && killall Dock
+open ~/Applications/ProxyCtl.app   # Dock / Finder 的图标在 App 重启后才刷新
+```
+
 ## 首次运行与特权助手
 
 1. 启动后菜单栏出现图标，主窗口显示概览。
