@@ -28,6 +28,20 @@ loader.exec_module(pc)
 # CI 上根本不存在；用固定样本还能让本地与 CI 的输入一致。
 NODES_FIXTURE = ROOT / "tests" / "fixtures" / "nodes.sample.json"
 REAL_NODES = NODES_FIXTURE.read_text()
+
+# bin/sing-box 也不进版本库（39MB 的二进制），CI 上没有。有几条用例要走真的
+# start_core/check_config 才能验证「失败回滚、成功落盘」，这里补一个立刻退出的
+# 桩并把路径写进样本配置，让两边行为一致。
+CORE_STUB = None
+if not (ROOT / "bin" / "sing-box").exists():
+    _stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="pc-core-stub-"))
+    _stub = _stub_dir / "sing-box"
+    _stub.write_text("#!/bin/sh\nexit 0\n")
+    _stub.chmod(0o755)
+    CORE_STUB = str(_stub)
+    _cfg = json.loads(REAL_NODES)
+    _cfg["core"]["path"] = CORE_STUB
+    REAL_NODES = json.dumps(_cfg, ensure_ascii=False)
 FAILS = []
 # 有些用例要测 dns_override_on/off 本身，不能把它们桩掉
 REAL_DNS_ON, REAL_DNS_OFF = pc.dns_override_on, pc.dns_override_off
@@ -737,7 +751,10 @@ check(not pc._log_is_noise("dns: exchange failed for host. IN A: read tcp addr->
 # ---------------------------------------------------------------- rules update
 print("\n[rules] 直链已下架 → 回退 geo db 导出；gfw 不凭空生成")
 tmp_rules = pathlib.Path(tempfile.mkdtemp(prefix="pc-rules-"))
-(tmp_rules / "nodes.json").write_text("{}")
+# 桩内核也要写进配置，否则 CI 上 core_path() 指向不存在的 bin/sing-box，
+# export 分支根本进不去（本地有二进制所以看不出来）。
+(tmp_rules / "nodes.json").write_text(
+    json.dumps({"core": {"path": CORE_STUB or str(ROOT / "bin" / "sing-box")}}))
 pc.CFG_PATH = tmp_rules / "nodes.json"
 pc.ASSETS = tmp_rules
 (tmp_rules / "srss").mkdir()
