@@ -54,7 +54,11 @@ pub fn spawn_wake_loop(app: AppHandle) {
 /// - 墙钟往回拨（NTP 校时 / 手动改时间）：不是唤醒，忽略这次跳变；
 /// - 没跳够 `WAKE_GAP`：只是普通心跳；
 /// - 刚自愈过（不足 `COOLDOWN`）：DarkWake 连着来，别重复 reload。
-fn detect_wake(prev: SystemTime, now: SystemTime, since_heal: Option<Duration>) -> Option<Duration> {
+fn detect_wake(
+    prev: SystemTime,
+    now: SystemTime,
+    since_heal: Option<Duration>,
+) -> Option<Duration> {
     let slept = now.duration_since(prev).ok()?;
     if slept < WAKE_GAP {
         return None;
@@ -123,7 +127,10 @@ mod tests {
     fn cooldown_swallows_followup_darkwakes() {
         let prev = base();
         let now = prev + Duration::from_secs(30);
-        assert_eq!(detect_wake(prev, now, Some(COOLDOWN - Duration::from_secs(1))), None);
+        assert_eq!(
+            detect_wake(prev, now, Some(COOLDOWN - Duration::from_secs(1))),
+            None
+        );
         assert_eq!(
             detect_wake(prev, now, Some(COOLDOWN)),
             Some(Duration::from_secs(30))
