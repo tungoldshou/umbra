@@ -45,8 +45,17 @@ fn status_fixture_matches_snapshot_fields() {
     assert_eq!(st.core_version, "1.12.12");
     // 版本号只校验形状（fixture 每次发版都会变，写死会把升级变成假失败）：
     // 形如 x.y.z，且不带 "proxyctl " 前缀。
-    assert!(st.version.chars().all(|c| c.is_ascii_digit() || c == '.'), "版本号带了前缀：{}", st.version);
-    assert_eq!(st.version.split('.').count(), 3, "版本号不是 x.y.z：{}", st.version);
+    assert!(
+        st.version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        "版本号带了前缀：{}",
+        st.version
+    );
+    assert_eq!(
+        st.version.split('.').count(),
+        3,
+        "版本号不是 x.y.z：{}",
+        st.version
+    );
     assert!(st.tun_configured && st.tun_ready);
     // sysproxy.port 在 CLI 里是字符串，必须变成数字
     assert_eq!(st.sysproxy["Wi-Fi"].port, 10808);
