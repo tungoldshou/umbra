@@ -193,7 +193,8 @@ export function ConnectionsPage() {
               <caption className="sr-only">连接列表：主机、命中规则、链路、网络、上下行速率与持续时长</caption>
               {/* 列多且内容长：固定列宽 + nowrap，避免「持续」表头、链路徽章、时长被挤到折行/裁切 */}
               <colgroup>
-                <col />
+                {/* 域名列给个下限：960 单列时它曾被压到 26px（约 2 字符），表格靠 .table-wrap 横向滚动兜底 */}
+                <col style={{ width: 180 }} />
                 <col style={{ width: 200 }} />
                 <col style={{ width: 96 }} />
                 <col style={{ width: 56 }} />

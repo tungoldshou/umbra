@@ -125,7 +125,7 @@ cd macos && ./scripts/icons.sh
 | `--line-strong` | `rgba(255,255,255,.12)` | 需要更明确的分界（输入框、浮层外框） |
 | `--text` | `#f3f4f8` | 主文本（对 `--surface` 15.9:1） |
 | `--text-2` | `#a3a9b8` | 次级文本（7.4:1） |
-| `--text-3` | `#8b91a2` | 辅助文本（4.6:1，仅 ≥ 11px 使用） |
+| `--text-3` | `#8b91a2` / `#606674` | 辅助文本（深色 4.6:1、浅色 4.8:1，仅 ≥ 11px 使用） |
 | `--accent` | `#6c8cff` | 唯一强调色 |
 | `--accent-2` | `#2ed9c3` | 上行 / 成功侧的青 |
 | `--accent-3` | `#b274ff` | 只用于光晕，不做文字与描边 |
@@ -145,8 +145,8 @@ cd macos && ./scripts/icons.sh
 | `--surface` | `#0e1016` | `#ffffff` |
 | `--line` | `7% 白` | `8% 墨（#0f1428）` |
 | `--text` | `#f3f4f8` | `#14161f` |
-| `--accent` | `#6c8cff` | `#4861da` |
-| `--ok` / `--warn` / `--danger` | `#33d6a6` / `#f5c451` / `#ff6b6b` | `#0d7d5e` / `#936615` / `#c13e3e` |
+| `--accent` | `#6c8cff` | `#3b51c4` |
+| `--ok` / `--warn` / `#danger` | `#33d6a6` / `#f5c451` / `#ff6b6b` | `#0a6a50` / `#7d560f` / `#a83232` |
 
 浅色下的 `--ok/--warn/--danger` 全部压暗到白底 **≥ 4.5:1**（实测 ok 4.62 / warn 4.66 / danger 4.86），否则白底上的亮青/亮黄读不出来；深色沿用亮色系。主按钮白字走 `--grad-accent`，深色三段压到 ≥ 5:1、浅色 ≥ 4.5:1。
 
@@ -317,14 +317,14 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 |---|---|
 | 尺寸 | 380 × 560（`--panel-w` / `--panel-h`） |
 | 圆角 | `--radius-xl` 20 |
-| 玻璃 | `--glass` 74% 不透明 + `backdrop-filter: blur(28px) saturate(180%)` |
+| 玻璃 | `--glass-strong` 86%（深）/ 88%（浅）不透明 + `backdrop-filter: blur(28px) saturate(180%)` |
 | 描边 | `--glass-border` 1px 内描边 + 顶部 `--glass-highlight` 高光（模拟玻璃面反射） |
 | 阴影 | `--shadow-panel`：**只向下与左右扩散，顶部不加**（顶部贴着菜单栏，加了会脏） |
 | 挂载 | 菜单栏图标正下方 8px，右边缘距屏幕 12px |
 | 内部分区 | 头部 64 / 主体 435 / 底部 59；左右内边距 16 |
 
 ```
-┌──────────────────────────────┐  ← 圆角 20，玻璃 74% + 28px 模糊
+┌──────────────────────────────┐  ← 圆角 20，玻璃 86–88% + 28px 模糊
 │ ◉  已连接 454ms          ↻ ⋯ │  头部 64
 │    vps-hy2 · hysteria2        │
 ├──────────────────────────────┤
@@ -482,6 +482,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 
 - **块 / 元素**：`.card` / `.card-hd` / `.card-title`，两层，不加第三层。
 - **状态一律用 `data-*`**：`data-active`、`data-on`、`data-live`、`data-tone`、`data-state`、`data-level`、`data-dir`、`data-size`。**不要为状态新造 class**（不要 `.pill--green`、`.node-dot.is-live`）。
+- **小号辅助文字不要用 `opacity` 压暗**（会连同对比度一起压掉），用 `--text-3` 这类已经算过对比度的 token；本轮 `delay-unit` / `sidebar-ver` / 日志 DEBUG 就是这么掉到 3:1 的。
 - **颜色只引用 token**，组件里出现 hex 视为 bug。全文件只有两处例外，且都带注释：`.card-lit` 的遮罩填充色（不参与视觉）、`.brand-mark` 的石墨渐变（品牌资产不随主题反相）。
 
 ### 7.2 清单
@@ -497,7 +498,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 | 数据 | `.metric-grid` `.metric-card` `.metric-top` `.metric-label` `.metric-value` `.metric-foot` `.metric-delta` `.rate` `.rate-sm` `.rate-lg` `.rate-pair` `.rate-item` `.rate-head` `.rate-value` `.rate-unit` `.kv` `.kv-k` `.kv-v` `.progress` `.mono` `.num` | `.rate-head[data-dir="down|up"]` 自动带 ↓/↑ 箭头色；`.kv` 用 `dl`+`dt.kv-k`+`dd.kv-v`（键值对语义），`dd` 的默认缩进已在 CSS 抹平 |
 | 状态球 | `.state-orb` + `data-size="sm|lg"` + `data-state="offline|error|connecting"` | 3.2s 呼吸；`connecting` 时呼吸变快 |
 | 列表行 | `.row` `.row-list` `.row-main` `.row-title` `.row-sub` `.row-trail` `.node-dot` `.node-active` `.log-row` `.log-ts` `.log-level` `.log-msg` `.check-row` `.check-icon` `.rule-card` `.rule-domain` | `.row[data-active="true"]` 内描边高亮；`.log-row` 是 `grid 62px 46px 1fr` |
-| 表格 | `.table` `.segmented` `.segmented-sm` | 表头 10.5px 大写、行高 34、hover 高亮；分段控件 `flex: none` + 按钮 `nowrap`，被压窄时宁可换行也不折字裁切 |
+| 表格 | `.table` `.segmented` `.segmented-sm` | 表头 10.5px 大写、行高 34、hover 高亮；分段控件 `flex: none` + 按钮 `nowrap`，被压窄时宁可换行也不折字裁切；连接表七列固定宽合计 788px，窄窗口在 `.table-wrap` 内横向滚动，不把域名列压成两个字 |
 | 空态 | `.empty` `.empty-title` `.empty-desc` | 空态必须给「下一步动作」，不要只写「暂无数据」 |
 | 浮层 | `.panel` `.panel-hd` `.panel-body` `.panel-foot` `.panel-toggle` `.menu` `.menu-item` `.menu-sep` `.tooltip` `.modal` `.modal-backdrop` | `.modal` 的行内 `width` 只表示期望宽度，CSS `max-width: 100%` 兜底窄窗口 |
 | 工具 | `.scroll` `.drag` `.no-drag` `.sr-only` `.truncate` `.tone-ok/-warn/-danger/-muted/-accent` | |
@@ -624,11 +625,11 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 
 ## 13. 验收清单
 
-- [ ] 主窗口在 1160 × 760 下**没有任何溢出与滚动**；缩到 960 × 640 时侧栏保持 220、内容区不横向滚动。
+- [ ] 主窗口在 1160 × 760 下**没有任何横向溢出与滚动**（纵向滚动允许：内容自然超出一屏）；缩到 960 × 640 时侧栏保持 220、内容区不横向滚动。
 - [ ] 长内容不破局：顶栏的节点名、概览「出口」chip、节点备注、指标值都经得起超长文本 —— 只在该元素内部省略或换行，不把右侧按钮挤出窗口、不跨卡片涂画（`.pill-truncate` / `.status-chip b` / `.node-detail-remark` / `.metric-value` 的省略兜底）。
 - [ ] 所有数字等宽（`tabular-nums`），每秒刷新时布局不抖。
 - [ ] 深浅两套主题都检查过：卡片、输入框、按钮、图表、面板玻璃。
-- [ ] 面板在浅色壁纸与深色壁纸上都能读出边界（玻璃 74% + 28px 模糊 + 1px 描边）。
+- [ ] 面板在浅色壁纸与深色壁纸上都能读出边界（玻璃 86–88% + 28px 模糊 + 1px 描边）。
 - [ ] 没有 emoji，没有纯黑 `#000` 卡片底，没有彩色大块。
 - [ ] `prefers-reduced-motion` 与设置里的「减少动效」开关下都没有任何持续动画。
 - [ ] 键盘可达：Tab 能到所有可交互元素、滚动区可聚焦、模态焦点闭环且关闭后归还；启动/停止有 live region 播报。
@@ -642,7 +643,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 
 1. **上下行共用纵轴**：上行贴着基线看起来「很小」，但这是真实的。如果后续觉得读不出来，正确做法是加一个「上行 ×10」的显式标注，而不是偷偷双轴。
 2. **`--topbar-h` 从 64 改成 52**：与 `trafficLightPosition {y: 20}` 的光学中心对齐。`pages.css` 用的是 `var(--topbar-h)`，会自动跟随。
-3. **面板玻璃在纯色壁纸上会「消失」**：74% 不透明在纯白/纯黑壁纸上几乎看不出玻璃感。这是 macOS 上的常见现象，可接受；不要为了「让玻璃可见」提高不透明度，那会毁掉毛玻璃。
+3. **面板玻璃在纯色壁纸上会「消失」**：86–88% 不透明在纯白/纯黑壁纸上几乎看不出玻璃感。这是 macOS 上的常见现象，可接受；不要为了「让玻璃可见」继续提高不透明度，那会毁掉毛玻璃。
 4. **菜单栏图标 18pt 只用两条弧**：三条弧在 18px 下会糊成一团。App 图标三条、菜单栏两条，是有意的。
 5. **`--accent-3`（紫）不做文字与描边**：它只出现在图标与外发光里。紫字在深色底上对比度不够，且会让「极光」变成「霓虹」。
 
@@ -658,7 +659,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 | 动效 120–320ms，解释因果关系 | 数字位移/缩放动画、呼吸装饰、循环扫光 |
 | 空态写「下一步做什么」 | 空态只写「暂无数据」 |
 | 面板保持 380×560 不滚动 | 往面板里塞新功能把它撑成第二个主窗口 |
-| 浅色主题压暗语义色（ok #0d7d5e，白底 ≥ 4.5:1） | 浅色下继续用 #33d6a6 这类亮色文字 |
+| 浅色主题压暗语义色（ok #0a6a50，白底与 `-soft` 底上都 ≥ 4.5:1） | 浅色下继续用 #33d6a6 这类亮色文字 |
 | 图标统一 lucide 15/18px | 混用 emoji、第三方图标包、彩色图标 |
 
 ---
