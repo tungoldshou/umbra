@@ -472,7 +472,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 
 - 每张卡 = 一个分组，卡内是 `.field` 行：label 左、控件右，行高 44，行间 `--line` 发丝线。
 - 值可能很长时（DNS 列表、网络服务列表、路径）：行会整体换行，值独占一行；列表型值（DNS、网络服务）用 `.field-trail-long` + 每项一个 `.field-item`，逐项一行、左对齐；label 块始终保留 `flex: 1 1 auto; min-width: 0`，允许折行，**不要**让它被长值压成逐字竖排，也**不要**让值横向溢出到相邻卡片。
-- 单列宽度上限 720，不要拉满 890（长输入框很难读）。
+- 单列宽度上限 720，不要拉满 890（长输入框很难读）。单列（`@media (max-width: 1080px)`）由 `.settings-grid` 的 `max-width: 720px` 落实。
 - 助手分组要能表达四态：未安装 / 已安装运行中 / 已安装未运行 / 版本不匹配，各自给一句下一步。
 - 危险操作（卸载助手、清空数据）放最底部，`.btn-danger`，二次确认。
 
@@ -481,7 +481,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 ### 7.1 命名约定
 
 - **块 / 元素**：`.card` / `.card-hd` / `.card-title`，两层，不加第三层。
-- **状态一律用 `data-*`**：`data-active`、`data-tone`、`data-state`、`data-level`、`data-dir`、`data-size`。**不要为状态新造 class**（不要 `.pill--green`）。
+- **状态一律用 `data-*`**：`data-active`、`data-on`、`data-tone`、`data-state`、`data-level`、`data-dir`、`data-size`。**不要为状态新造 class**（不要 `.pill--green`）。
 - **颜色只引用 token**，组件里出现 hex 视为 bug。全文件只有两处例外，且都带注释：`.card-lit` 的遮罩填充色（不参与视觉）、`.brand-mark` 的石墨渐变（品牌资产不随主题反相）。
 
 ### 7.2 清单
@@ -491,15 +491,15 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 | 表面 | `.card` `.card-hd` `.card-title` `.card-sub` `.card-body` `.card-tight` `.card-interactive` `.card-lit` `.divider` `.divider-v` | `.card-lit` 自带 `position: relative`，给 `::after` 极光描边兜底（不加会被 `inset: 0` 逃逸到外层） |
 | 页头 | `.page-header` `.page-eyebrow` `.page-title` `.page-desc` `.page-actions` `.section-hd` `.section-title` `.section-hint` `.toolbar` `.toolbar-spacer` | |
 | 按钮 | `.btn` + `.btn-primary` `.btn-ghost` `.btn-danger` `.btn-ok` `.btn-sm` `.btn-lg` `.btn-block` `.btn-icon` | 只有 `.btn-primary` 有 accent 渐变与投影 |
-| 标签 | `.pill` + `-ok/-warn/-danger/-accent/-muted/-sm`、`.chip` `.chip-accent` `.kbd` `.dot` `.dot-live` `.delay` `.delay-unit` `.status-chips` `.status-chip` | `.dot-live` 2.4s 呼吸，只用在「活着」的状态点 |
-| 表单 | `.field` `.field-label` `.field-hint` `.field-trail` `.field-trail-long` `.field-item` `.input` `.input-group` `.switch` `.checkbox` | `.switch` 是 `<input type="checkbox" class="switch">`，`::after` 做 14px 拇指（Chrome/Tauri 均正常）；`.field-trail-long` 用于长值行，换行后独占一行，`.field-item` 是其中的列表项（逐项一行、左对齐） |
-| 导航 | `.nav-item` `.nav-count` `.nav-group` `.nav-label` `.brand` `.brand-mark` `.brand-name` `.brand-ver` `.topbar` `.topbar-title` `.topbar-sub` `.topbar-actions` | `.nav-item[data-active="true"]` 左侧 2px 光条 + `--surface-3` 底 |
+| 标签 | `.pill` + `-ok/-warn/-danger/-accent/-muted/-sm`、`.pill-truncate`、`.chip` `.chip-accent` `.kbd` `.dot` `.dot-live` `.delay` `.delay-unit` `.status-chips` `.status-chip` | `.dot-live` 2.4s 呼吸，只用在「活着」的状态点；`.pill-truncate` 用于内容可能很长的胶囊（如顶栏出口节点名），配内部 `.truncate` 省略，超宽也**不能**把右侧动作挤出窗口；`.status-chip` 的值（`<b>`）同理在 chip 内省略 |
+| 表单 | `.field` `.field-label` `.field-hint` `.field-trail` `.field-trail-long` `.field-item` `.input` `.input-group` `.switch` `.checkbox` | `.switch` 是 `<input type="checkbox" class="switch">`，`::after` 做 14px 拇指（Chrome/Tauri 均正常）；`.field` 最小行高 44（§7.7），第一个子元素必须是 label 块；`.field-trail-long` 用于长值行，换行后独占一行，`.field-item` 是其中的列表项（逐项一行、左对齐） |
+| 导航 | `.nav-item` `.nav-count` `.nav-group` `.nav-label` `.brand` `.brand-mark` `.brand-name` `.brand-ver` `.topbar` `.topbar-title` `.topbar-sub` `.topbar-actions` | `.nav-item[data-active="true"]` 左侧 2px 光条 + `--surface-3` 底；`.topbar-actions` 固定不收缩，顶栏放不下时只截断长内容（`.pill-truncate`），按钮永远留在窗口内 |
 | 数据 | `.metric-grid` `.metric-card` `.metric-top` `.metric-label` `.metric-value` `.metric-foot` `.metric-delta` `.rate` `.rate-sm` `.rate-lg` `.rate-pair` `.rate-item` `.rate-head` `.rate-value` `.rate-unit` `.kv` `.kv-k` `.kv-v` `.progress` `.mono` `.num` | `.rate-head[data-dir="down|up"]` 自动带 ↓/↑ 箭头色 |
 | 状态球 | `.state-orb` + `data-size="sm|lg"` + `data-state="offline|error|connecting"` | 3.2s 呼吸；`connecting` 时呼吸变快 |
 | 列表行 | `.row` `.row-list` `.row-main` `.row-title` `.row-sub` `.row-trail` `.node-dot` `.node-active` `.log-row` `.log-ts` `.log-level` `.log-msg` `.check-row` `.check-icon` `.rule-card` `.rule-domain` | `.row[data-active="true"]` 内描边高亮；`.log-row` 是 `grid 62px 46px 1fr` |
-| 表格 | `.table` `.segmented` `.segmented-sm` | 表头 10.5px 大写、行高 34、hover 高亮 |
+| 表格 | `.table` `.segmented` `.segmented-sm` | 表头 10.5px 大写、行高 34、hover 高亮；分段控件 `flex: none` + 按钮 `nowrap`，被压窄时宁可换行也不折字裁切 |
 | 空态 | `.empty` `.empty-title` `.empty-desc` | 空态必须给「下一步动作」，不要只写「暂无数据」 |
-| 浮层 | `.panel` `.panel-hd` `.panel-body` `.panel-foot` `.menu` `.menu-item` `.menu-sep` `.tooltip` | |
+| 浮层 | `.panel` `.panel-hd` `.panel-body` `.panel-foot` `.panel-toggle` `.menu` `.menu-item` `.menu-sep` `.tooltip` `.modal` `.modal-backdrop` | `.modal` 的行内 `width` 只表示期望宽度，CSS `max-width: 100%` 兜底窄窗口 |
 | 工具 | `.scroll` `.drag` `.no-drag` `.sr-only` `.truncate` `.tone-ok/-warn/-danger/-muted/-accent` | |
 
 ### 7.3 用法示例
@@ -624,6 +624,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 ## 13. 验收清单
 
 - [ ] 主窗口在 1160 × 760 下**没有任何溢出与滚动**；缩到 960 × 640 时侧栏保持 220、内容区不横向滚动。
+- [ ] 长内容不破局：顶栏的节点名、概览「出口」chip、节点备注、指标值都经得起超长文本 —— 只在该元素内部省略或换行，不把右侧按钮挤出窗口、不跨卡片涂画（`.pill-truncate` / `.status-chip b` / `.node-detail-remark` / `.metric-value` 的省略兜底）。
 - [ ] 所有数字等宽（`tabular-nums`），每秒刷新时布局不抖。
 - [ ] 深浅两套主题都检查过：卡片、输入框、按钮、图表、面板玻璃。
 - [ ] 面板在浅色壁纸与深色壁纸上都能读出边界（玻璃 74% + 28px 模糊 + 1px 描边）。

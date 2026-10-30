@@ -46,6 +46,8 @@
   justify-content: space-between;
   gap: 12px;
   padding: 16px 18px 0;
+  /* 卡头右侧动作（toolbar / 分段控件）放不下时整块换行，而不是横向溢出被裁掉 */
+  flex-wrap: wrap;
 }
 .card-title {
   font-size: 15px;
@@ -336,6 +338,12 @@
   padding: 0 7px;
   font-size: 10px;
 }
+/* 出口胶囊：节点名可能很长，超宽时由内部 .truncate 省略，
+   不能把右侧的顶栏动作挤出窗口（.topbar 不换行、.app-shell 会裁掉）。 */
+.pill-truncate {
+  min-width: 0;
+  max-width: 22ch;
+}
 /* 呼吸点：状态 pill 前的 5px 圆点 */
 .dot {
   width: 5px;
@@ -459,6 +467,10 @@
   color: var(--text-2);
   font-size: 11px;
   white-space: nowrap;
+  /* 值可能是很长的节点名/接口名：chip 最宽不超过容器，由 <b> 内部省略，
+     否则会冲出 .card.hero 被 overflow:hidden 裁掉（文字断在半个字） */
+  min-width: 0;
+  max-width: 100%;
 }
 .status-chip svg {
   width: 12px;
@@ -471,6 +483,10 @@
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0;
+  /* overflow:hidden 让 <b> 的自动最小尺寸变成 0，长值才能被省略而不是撑破 chip */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .status-chip[data-tone="ok"] svg {
   color: var(--ok);
@@ -532,6 +548,8 @@
   justify-content: space-between;
   gap: 6px 16px;
   padding: 11px 0;
+  /* DESIGN §7.7：行高 44。长值行换行后自然更高，不需要另行处理 */
+  min-height: 44px;
   /* 值过宽时换到自己一行，而不是把 label 挤成逐字竖排或撑破卡片 */
   flex-wrap: wrap;
 }
@@ -757,6 +775,8 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  /* 顶栏是 nowrap 的一行：动作区不参与收缩，长节点名只会截断自己，不会把按钮挤出窗口 */
+  flex: none;
 }
 
 /* ============================================================
@@ -776,6 +796,10 @@
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
   color: var(--text);
+  /* 兜底：值异常长时省略，而不是溢出到相邻格 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mono {
   font-family: var(--font-mono);
@@ -1274,6 +1298,8 @@
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
+  /* 分段控件不能被父级 flex 压窄：压窄后按钮文字会折行、被 24px 高度裁掉 */
+  flex: none;
 }
 .segmented > button {
   height: 24px;
@@ -1285,6 +1311,8 @@
   font: inherit;
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex: none;
   transition:
     background var(--dur-1) var(--ease-out),
     color var(--dur-1) var(--ease-out);

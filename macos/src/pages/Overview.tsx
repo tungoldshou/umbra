@@ -238,7 +238,7 @@ export function OverviewPage() {
                 label="出口"
                 value={activeNode ? activeNode.name : "—"}
                 tone={activeNode ? "ok" : "off"}
-                title={snapshot?.active_server ?? undefined}
+                title={activeNode ? [activeNode.name, snapshot?.active_server].filter(Boolean).join(" · ") : undefined}
               />
               <span className="status-chip" title="当前节点延迟">
                 <Timer aria-hidden="true" />
