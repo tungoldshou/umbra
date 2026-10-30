@@ -106,9 +106,13 @@ export function TopBar() {
       </span>
 
       {activeNode && (
-        <span className="pill pill-accent no-drag" title={`${activeNode.type} · ${activeNode.server}:${activeNode.port}`}>
+        <span
+          className="pill pill-accent pill-truncate no-drag"
+          title={`${activeNode.name} · ${activeNode.type} · ${activeNode.server}:${activeNode.port}`}
+        >
           <Server aria-hidden="true" />
-          {activeNode.name}
+          {/* 节点名可长可短：超宽时在胶囊内省略，避免把右侧动作挤出顶栏 */}
+          <span className="truncate">{activeNode.name}</span>
         </span>
       )}
 

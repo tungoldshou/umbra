@@ -167,6 +167,7 @@
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .card-hd-action {
@@ -175,6 +176,8 @@
   gap: 8px;
   margin-left: auto;
   min-width: 0;
+  /* 动作区不收缩：卡头放不下时由 .card-hd 整体换行 */
+  flex: none;
 }
 
 .card-hd-action .toolbar {
@@ -305,6 +308,7 @@
   font-weight: 650;
   letter-spacing: -0.01em;
   line-height: 22px;
+  min-width: 0;
 }
 
 .hero-sub {
@@ -620,6 +624,12 @@
 .node-detail-remark {
   font-size: 11px;
   color: var(--text-3);
+  /* 备注是用户自填的，可能很长：省略而不是把整行工具条挤换行 */
+  flex: none;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ============================================================ 分流规则 */
@@ -843,6 +853,9 @@
   display: flex;
   flex-direction: column;
   width: min(480px, 100%);
+  /* 宽度由 JSX 的行内 style 决定（width 像素值），这里只兜底窄窗口：
+     行内 width 仍生效，但 max-width 永远赢，不会横向溢出 */
+  max-width: 100%;
   max-height: calc(100vh - 48px);
   border: var(--hairline) solid var(--line-strong);
   border-radius: var(--radius-lg);
@@ -1290,7 +1303,7 @@ html[data-panel][data-mock="true"] body::before {
   color: var(--text);
 }
 
-.panel-toggle.is-on {
+.panel-toggle[data-on="true"] {
   border-color: var(--accent-line);
   background: var(--accent-softer);
   color: var(--accent);
@@ -1314,10 +1327,16 @@ html[data-panel][data-mock="true"] body::before {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  /* .grid-2-1 / .grid-2 是 display:grid，column-count 对 grid 无效：直接改列模板 */
   .grid-2-1,
-  .grid-2,
+  .grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 设置页是 multicol，column-count 有效；单列时按 DESIGN §7.7 限制宽度，不要拉满 */
   .settings-grid {
     column-count: 1;
+    max-width: 720px;
   }
 
   .card.hero {

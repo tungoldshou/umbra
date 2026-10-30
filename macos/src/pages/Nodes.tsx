@@ -263,7 +263,11 @@ export function NodesPage() {
                         {node.disabled ? "启用节点" : "停用节点"}
                       </button>
                       <ToolbarSpacer />
-                      {node.remark && <span className="node-detail-remark">{node.remark}</span>}
+                      {node.remark && (
+                        <span className="node-detail-remark" title={node.remark}>
+                          {node.remark}
+                        </span>
+                      )}
                     </div>
                   </div>
                 }

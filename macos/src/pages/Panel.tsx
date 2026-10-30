@@ -3,7 +3,7 @@
 import { ArrowDownToLine, ArrowUpFromLine, ChevronRight, ExternalLink, LogOut, Minus, Zap } from "lucide-react";
 import { useMemo } from "react";
 import { useBackendEvent } from "@/lib/hooks";
-import { cx, formatDuration, formatRate, delayTone } from "@/lib/format";
+import { formatDuration, formatRate, delayTone } from "@/lib/format";
 import { hideCurrentWindow, openMainWindow, quitApp } from "@/lib/window";
 import { useDataStore, selectActiveNode } from "@/stores/data";
 import { DelayPill, RateNumber, Sparkline, StateOrb } from "@/components/primitives";
@@ -164,7 +164,8 @@ export function Panel() {
           <div className="panel-toggles">
             <button
               type="button"
-              className={cx("panel-toggle", running && "is-on")}
+              className="panel-toggle"
+              data-on={running ? "true" : undefined}
               disabled={busy != null}
               onClick={() => void togglePower()}
             >
@@ -173,7 +174,8 @@ export function Panel() {
             </button>
             <button
               type="button"
-              className={cx("panel-toggle", snapshot?.tun_enabled && "is-on")}
+              className="panel-toggle"
+              data-on={snapshot?.tun_enabled ? "true" : undefined}
               disabled={busy != null}
               onClick={() => void runPriv(snapshot?.tun_enabled ? "stop" : "restartTun")}
             >
