@@ -7,6 +7,8 @@ nodes.json.bak*
 subs.json
 free-nodes/
 monitor-vps.local.json
+# 例外：Rust 契约测试用的假数据 fixture（203.0.113.x 文档地址，无真实凭据）
+!macos/src-tauri/tests/fixtures/nodes.json
 
 # 内核二进制，体积大；用 proxyctl setup 从 v2rayN 目录复制
 bin/

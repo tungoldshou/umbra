@@ -1,0 +1,67 @@
+{
+ "core": "/opt/proxyctl/bin/sing-box",
+ "client": {
+  "mixed_port": 10808,
+  "api_port": 10813,
+  "listen": "127.0.0.1",
+  "system_proxy": true,
+  "bypass": [
+   "127.0.0.1"
+  ],
+  "bootstrap_dns": "https://doh.pub/dns-query",
+  "direct_dns": "https://dns.alidns.com/dns-query",
+  "remote_dns": "https://cloudflare-dns.com/dns-query",
+  "log_level": "warn",
+  "cn_direct": true,
+  "ad_block": true,
+  "block_quic": true,
+  "direct_domains": [
+   "blocked.example.org",
+   "blocked.example.net"
+  ],
+  "proxy_domains": [
+   "cdn.example.com",
+   "static.example.com"
+  ],
+  "tun": {
+   "enabled": true,
+   "dns_addr": "172.19.0.2",
+   "block_ipv6": true
+  }
+ },
+ "nodes": [
+  {
+   "name": "node-hy2",
+   "type": "hysteria2",
+   "server": "203.0.113.10",
+   "port": 20000,
+   "password": "fake-password-do-not-leak",
+   "up_mbps": 100,
+   "down_mbps": 500,
+   "remark": "示例节点"
+  },
+  {
+   "name": "node-reality",
+   "type": "vless",
+   "server": "203.0.113.11",
+   "port": 443,
+   "uuid": "00000000-0000-0000-0000-000000000000",
+   "public_key": "FAKE-PUBLIC-KEY",
+   "remark": "示例节点 2"
+  },
+  {
+   "name": "node-ss-01",
+   "type": "shadowsocks",
+   "server": "203.0.113.12",
+   "port": 19999,
+   "password": "fake-ss-password",
+   "disabled": true,
+   "remark": "已停用"
+  }
+ ],
+ "active": "node-hy2",
+ "prefer": [
+  "node-hy2",
+  "node-reality"
+ ]
+}
