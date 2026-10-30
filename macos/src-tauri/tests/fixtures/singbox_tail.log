@@ -1,0 +1,12 @@
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:05:09 [31mERROR[0m [[38;5;38m1360090902[0m 1m30s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:18:07 [31mERROR[0m [[38;5;35m162885098[0m 1m18s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:18:07 [31mERROR[0m [[38;5;35m162885098[0m 1m18s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:18:08 [31mERROR[0m [[38;5;35m162885098[0m 1m19s] router: process DNS packet: unpack request: bad question name: dns: bad rdata
++0800 2026-10-29 02:18:08 [31mERROR[0m [[38;5;35m162885098[0m 1m19s] router: process DNS packet: unpack request: bad question name: dns: bad rdata

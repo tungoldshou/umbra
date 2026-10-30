@@ -4,6 +4,8 @@ src-tauri/target/
 src-tauri/gen/
 .DS_Store
 *.log
+# 例外：契约测试要读的日志 fixture（内容只有 DNS 报错，无凭据）
+!src-tauri/tests/fixtures/singbox_tail.log
 design/screens/*.tmp.png
 # tauri icon 的 Windows 资产（本项目只出 macOS app）
 src-tauri/icons/Square*.png
