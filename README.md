@@ -219,6 +219,15 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
   客户端 App 用**墙钟跳变**检测睡眠（进程睡着时 `Instant` 停走、`SystemTime` 照走，1s 心跳看到
   跳变 ≥5s 即判定），醒来自动调一次并推 `power` 事件给前端弹「已从睡眠恢复」。全部走用户级
   clash api —— 不需要 root，也不碰特权助手。
+- **发版当天实测（2026-10-30 14:20）**：
+  - 助手从 0.3.2 重拉到 0.3.3 走 `launchctl kickstart -k system/com.zc.proxyctl.helper`，需要 root
+    （非 root 直接 `Operation not permitted`）；launchd 按 `KeepAlive` 重拉后 **< 1 秒** socket 即可连接
+    （新进程启动与 socket birth 落在同一秒，pid 49863 → 23206），App 的 15s ping 同一秒恢复，
+    重启后审计日志 `"ok": false` 记录数为 0。从授权框到 `helper status` 报 0.3.3 共 6.7 s，
+    其中 6.2 s 是等系统授权框输密码，不是启动耗时。
+  - 唤醒路径不经过助手，实测：冻结 App 进程 6 秒再解冻，`runtime/wake.json` **270 ms** 后更新
+    （`slept: 6, reloaded: true`）；`proxyctl wake --gap 6` 单独跑 **0.20 s**；等 1s 心跳的最坏情况约 1.2 s。
+    日志里对应两行 `--- wake ...：睡了 6s，已重载传输层 ---`，内核 pid 未变（热重载不重启进程）。
 
 ### 0.3.2（2026-10-23）
 
