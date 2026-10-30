@@ -143,6 +143,7 @@ export function TrafficPage() {
               formatAxis={formatBytes}
               formatTime={(at) => formatTimeShort(new Date(at).toISOString())}
               emptyHint="暂无采样"
+              label="实时流量趋势：下行与上行"
             />
           )}
         </Card>

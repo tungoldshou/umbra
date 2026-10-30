@@ -384,10 +384,10 @@ export function Skeleton({ rows = 3, className }: { rows?: number; className?: s
 
 export function Kv({ k, v, title }: { k: ReactNode; v: ReactNode; title?: string }) {
   return (
-    <div className="kv" title={title}>
-      <span className="kv-k">{k}</span>
-      <span className="kv-v">{v}</span>
-    </div>
+    <dl className="kv" title={title}>
+      <dt className="kv-k">{k}</dt>
+      <dd className="kv-v">{v}</dd>
+    </dl>
   );
 }
 

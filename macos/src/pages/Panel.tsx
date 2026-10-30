@@ -58,15 +58,15 @@ export function Panel() {
   }
 
   return (
-    <div className="panel drag" data-running={running}>
+    <main className="panel drag" aria-label="菜单栏面板" data-running={running}>
       <div className="panel-hd">
         <StateOrb state={running ? "online" : "offline"} size="sm" />
         <div className="panel-title-block no-drag">
-          <div className="panel-title">
+          <h1 className="panel-title">
             {running ? "已连接" : "已停止"}
             <span className="panel-sep" aria-hidden="true" />
             <span className="panel-node-name">{snapshot?.active ?? "未选择节点"}</span>
-          </div>
+          </h1>
           <div className="panel-sub mono">
             {snapshot
               ? running
@@ -216,6 +216,6 @@ export function Panel() {
       <div className="panel-meta mono">
         {activeNode ? `${activeNode.type} · ${formatRate(rates.down)}` : "—"} · v{snapshot?.version ?? "—"}
       </div>
-    </div>
+    </main>
   );
 }

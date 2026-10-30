@@ -481,7 +481,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 ### 7.1 命名约定
 
 - **块 / 元素**：`.card` / `.card-hd` / `.card-title`，两层，不加第三层。
-- **状态一律用 `data-*`**：`data-active`、`data-on`、`data-tone`、`data-state`、`data-level`、`data-dir`、`data-size`。**不要为状态新造 class**（不要 `.pill--green`）。
+- **状态一律用 `data-*`**：`data-active`、`data-on`、`data-live`、`data-tone`、`data-state`、`data-level`、`data-dir`、`data-size`。**不要为状态新造 class**（不要 `.pill--green`、`.node-dot.is-live`）。
 - **颜色只引用 token**，组件里出现 hex 视为 bug。全文件只有两处例外，且都带注释：`.card-lit` 的遮罩填充色（不参与视觉）、`.brand-mark` 的石墨渐变（品牌资产不随主题反相）。
 
 ### 7.2 清单
@@ -494,7 +494,7 @@ UI 一律 SF Pro / PingFang SC；**所有会跳动的数字**（速率、延迟�
 | 标签 | `.pill` + `-ok/-warn/-danger/-accent/-muted/-sm`、`.pill-truncate`、`.chip` `.chip-accent` `.kbd` `.dot` `.dot-live` `.delay` `.delay-unit` `.status-chips` `.status-chip` | `.dot-live` 2.4s 呼吸，只用在「活着」的状态点；`.pill-truncate` 用于内容可能很长的胶囊（如顶栏出口节点名），配内部 `.truncate` 省略，超宽也**不能**把右侧动作挤出窗口；`.status-chip` 的值（`<b>`）同理在 chip 内省略 |
 | 表单 | `.field` `.field-label` `.field-hint` `.field-trail` `.field-trail-long` `.field-item` `.input` `.input-group` `.switch` `.checkbox` | `.switch` 是 `<input type="checkbox" class="switch">`，`::after` 做 14px 拇指（Chrome/Tauri 均正常）；`.field` 最小行高 44（§7.7），第一个子元素必须是 label 块；`.field-trail-long` 用于长值行，换行后独占一行，`.field-item` 是其中的列表项（逐项一行、左对齐） |
 | 导航 | `.nav-item` `.nav-count` `.nav-group` `.nav-label` `.brand` `.brand-mark` `.brand-name` `.brand-ver` `.topbar` `.topbar-title` `.topbar-sub` `.topbar-actions` | `.nav-item[data-active="true"]` 左侧 2px 光条 + `--surface-3` 底；`.topbar-actions` 固定不收缩，顶栏放不下时只截断长内容（`.pill-truncate`），按钮永远留在窗口内 |
-| 数据 | `.metric-grid` `.metric-card` `.metric-top` `.metric-label` `.metric-value` `.metric-foot` `.metric-delta` `.rate` `.rate-sm` `.rate-lg` `.rate-pair` `.rate-item` `.rate-head` `.rate-value` `.rate-unit` `.kv` `.kv-k` `.kv-v` `.progress` `.mono` `.num` | `.rate-head[data-dir="down|up"]` 自动带 ↓/↑ 箭头色 |
+| 数据 | `.metric-grid` `.metric-card` `.metric-top` `.metric-label` `.metric-value` `.metric-foot` `.metric-delta` `.rate` `.rate-sm` `.rate-lg` `.rate-pair` `.rate-item` `.rate-head` `.rate-value` `.rate-unit` `.kv` `.kv-k` `.kv-v` `.progress` `.mono` `.num` | `.rate-head[data-dir="down|up"]` 自动带 ↓/↑ 箭头色；`.kv` 用 `dl`+`dt.kv-k`+`dd.kv-v`（键值对语义），`dd` 的默认缩进已在 CSS 抹平 |
 | 状态球 | `.state-orb` + `data-size="sm|lg"` + `data-state="offline|error|connecting"` | 3.2s 呼吸；`connecting` 时呼吸变快 |
 | 列表行 | `.row` `.row-list` `.row-main` `.row-title` `.row-sub` `.row-trail` `.node-dot` `.node-active` `.log-row` `.log-ts` `.log-level` `.log-msg` `.check-row` `.check-icon` `.rule-card` `.rule-domain` | `.row[data-active="true"]` 内描边高亮；`.log-row` 是 `grid 62px 46px 1fr` |
 | 表格 | `.table` `.segmented` `.segmented-sm` | 表头 10.5px 大写、行高 34、hover 高亮；分段控件 `flex: none` + 按钮 `nowrap`，被压窄时宁可换行也不折字裁切 |
