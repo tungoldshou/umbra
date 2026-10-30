@@ -10,7 +10,6 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { PageId } from "@/lib/types";
-import { cx } from "@/lib/format";
 import { useDataStore } from "@/stores/data";
 import { useUiStore } from "@/stores/ui";
 
@@ -84,7 +83,7 @@ export function Sidebar() {
 
       <div className="sidebar-foot">
         <div className="sidebar-status">
-          <span className={cx("node-dot", running ? "is-live" : undefined)} data-tone={running ? "ok" : "muted"} />
+          <span className="node-dot" data-live={running ? "true" : undefined} data-tone={running ? "ok" : "muted"} />
           <span className="sidebar-status-text">{running ? "内核运行中" : "内核已停止"}</span>
         </div>
         <div className="sidebar-status">
@@ -96,15 +95,18 @@ export function Sidebar() {
         </div>
       </div>
 
-      <button
-        type="button"
-        className="nav-item"
-        data-active={page === "settings" ? "true" : undefined}
-        onClick={() => navigate("settings")}
-      >
-        <SettingsIcon aria-hidden="true" />
-        <span>设置</span>
-      </button>
+      <nav aria-label="系统">
+        <button
+          type="button"
+          className="nav-item"
+          data-active={page === "settings" ? "true" : undefined}
+          aria-current={page === "settings" ? "page" : undefined}
+          onClick={() => navigate("settings")}
+        >
+          <SettingsIcon aria-hidden="true" />
+          <span>设置</span>
+        </button>
+      </nav>
     </aside>
   );
 }

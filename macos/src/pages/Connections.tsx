@@ -190,6 +190,7 @@ export function ConnectionsPage() {
         ) : (
           <div className="table-wrap scroll" tabIndex={0} role="region" aria-label="连接列表">
             <table className="table">
+              <caption className="sr-only">连接列表：主机、命中规则、链路、网络、上下行速率与持续时长</caption>
               {/* 列多且内容长：固定列宽 + nowrap，避免「持续」表头、链路徽章、时长被挤到折行/裁切 */}
               <colgroup>
                 <col />
@@ -202,13 +203,13 @@ export function ConnectionsPage() {
               </colgroup>
               <thead>
                 <tr>
-                  <th>主机</th>
-                  <th>规则</th>
-                  <th>链路</th>
-                  <th>网络</th>
-                  <th className="right">上行</th>
-                  <th className="right">下行</th>
-                  <th className="right">持续</th>
+                  <th scope="col">主机</th>
+                  <th scope="col">规则</th>
+                  <th scope="col">链路</th>
+                  <th scope="col">网络</th>
+                  <th scope="col" className="right">上行</th>
+                  <th scope="col" className="right">下行</th>
+                  <th scope="col" className="right">持续</th>
                 </tr>
               </thead>
               <tbody>

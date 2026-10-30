@@ -924,6 +924,8 @@
   justify-content: space-between;
   gap: 12px;
   padding: 7px 0;
+  /* dl 默认有 margin，dd 默认有 40px 起始缩进，这里都抹平 */
+  margin: 0;
 }
 .kv + .kv {
   border-top: 1px solid var(--line-soft);
@@ -935,6 +937,7 @@
 }
 .kv-v {
   min-width: 0;
+  margin: 0;
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 500;

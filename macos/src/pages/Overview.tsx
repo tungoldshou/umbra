@@ -46,6 +46,14 @@ const SERIES: AreaChartSeries[] = [
   { key: "up", label: "上行", tone: "up" },
 ];
 
+// 体检行的级别不能只靠颜色/图标区分，读屏要能听到「警告 / 错误」这类词。
+const CHECK_LEVEL_LABEL: Record<string, string> = {
+  ok: "通过",
+  info: "提示",
+  warn: "警告",
+  error: "错误",
+};
+
 function checkIcon(level: DoctorCheck["level"]) {
   switch (level) {
     case "warn":
@@ -372,6 +380,7 @@ export function OverviewPage() {
             formatAxis={formatBytes}
             formatTime={(at) => formatTimeShort(new Date(at).toISOString())}
             emptyHint={trafficStatus === "loading" ? "正在读取流量历史…" : "暂无流量采样"}
+            label="24 小时流量趋势：下行与上行"
           />
         </Card>
 
@@ -426,6 +435,7 @@ export function OverviewPage() {
                     <span className="check-icon" data-level={check.level}>
                       <Icon aria-hidden="true" />
                     </span>
+                    <span className="sr-only">{CHECK_LEVEL_LABEL[check.level] ?? "提示"}：</span>
                     <span>{check.message}</span>
                   </div>
                 );

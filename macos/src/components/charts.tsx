@@ -29,6 +29,8 @@ interface AreaChartProps {
   formatTime: (at: number) => string;
   /** 空态文案 */
   emptyHint?: string;
+  /** 无障碍名称（图里画的是什么），默认「流量趋势图」 */
+  label?: string;
   className?: string;
   gridLines?: number;
 }
@@ -65,6 +67,7 @@ export function AreaChart({
   formatAxis,
   formatTime,
   emptyHint = "暂无采样数据",
+  label,
   className,
   gridLines = 4,
 }: AreaChartProps) {
@@ -200,7 +203,7 @@ export function AreaChart({
     >
       {width > 0 && pts.length >= 2 ? (
         <>
-          <svg className="chart-svg" width={width} height={height} role="img" aria-label="流量趋势图">
+          <svg className="chart-svg" width={width} height={height} role="img" aria-label={label ?? "流量趋势图"}>
             <defs>
               {series.map((item) => (
                 <linearGradient key={item.key} id={`area-${gid}-${item.key}`} x1="0" y1="0" x2="0" y2="1">
