@@ -291,6 +291,57 @@ pub struct PrivResult {
     pub err: String,
 }
 
+// ---------------------------------------------------------------- 睡眠唤醒
+
+/// 一次唤醒自愈的结果（`power` 事件的负载）。
+///
+/// 字段来自 `proxyctl wake --json`（`slept` 由 Rust 侧的墙钟跳变算出来），
+/// 前端 `types.ts` 里的 `WakeOutcome` 必须逐字对应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WakeOutcome {
+    /// 这次睡了多久（秒）。
+    pub slept: u64,
+    /// 配置有没有真的热重载（false = 内核没跑 / 配置坏了 / 被 20s 节流）。
+    pub reloaded: bool,
+    /// 被丢掉的日志字节数。
+    pub trimmed: u64,
+    /// 跳过重载的原因；成功时为空串。
+    pub skipped: String,
+    /// 出错信息；正常时为空串。
+    pub error: String,
+}
+
+impl WakeOutcome {
+    /// 解析 `proxyctl wake --json` 的输出。缺字段就按「没做」处理，不报错。
+    pub fn from_json(value: &serde_json::Value, slept: u64) -> Self {
+        Self {
+            slept,
+            reloaded: value
+                .get("reloaded")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            trimmed: value.get("trimmed").and_then(|v| v.as_u64()).unwrap_or(0),
+            skipped: value
+                .get("skipped")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            error: String::new(),
+        }
+    }
+
+    /// 调用失败：保留睡眠时长，把错误原样带给前端。
+    pub fn failed(slept: u64, error: impl Into<String>) -> Self {
+        Self {
+            slept,
+            reloaded: false,
+            trimmed: 0,
+            skipped: String::new(),
+            error: error.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +374,42 @@ mod tests {
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["a"], 120);
         assert!(v["b"].is_null());
+    }
+
+    #[test]
+    fn wake_outcome_takes_what_proxyctl_reports() {
+        let v = serde_json::json!({
+            "ok": true,
+            "core": true,
+            "reloaded": true,
+            "trimmed": 12_345,
+            "skipped": "",
+            "slept": 30,
+        });
+        let w = WakeOutcome::from_json(&v, 30);
+        assert_eq!(w.slept, 30);
+        assert!(w.reloaded);
+        assert_eq!(w.trimmed, 12_345);
+        assert!(w.skipped.is_empty());
+        assert!(w.error.is_empty());
+    }
+
+    #[test]
+    fn wake_outcome_tolerates_throttled_and_missing_fields() {
+        // 被 20s 节流时 proxyctl 只回 skipped，没有 reloaded/trimmed。
+        let v = serde_json::json!({ "ok": true, "skipped": "距上次唤醒重载不足 20s" });
+        let w = WakeOutcome::from_json(&v, 5);
+        assert!(!w.reloaded);
+        assert_eq!(w.trimmed, 0);
+        assert_eq!(w.skipped, "距上次唤醒重载不足 20s");
+
+        let failed = WakeOutcome::failed(8, "boom");
+        assert!(!failed.reloaded);
+        assert_eq!(failed.error, "boom");
+        // 序列化字段名必须与 types.ts 的 WakeOutcome 逐字一致。
+        let json = serde_json::to_value(&failed).unwrap();
+        for key in ["slept", "reloaded", "trimmed", "skipped", "error"] {
+            assert!(json.get(key).is_some(), "缺少字段 {key}");
+        }
     }
 }

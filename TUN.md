@@ -284,6 +284,26 @@ LaunchServices**，所以 `sudo proxyctl up --tun` 完全不受影响。
 4. 从浏览器下载的发布包解压后可能带 quarantine，`install.sh` 会**先查 xattr 再决定跑不跑**
    内核 —— 带隔离就直接给 `xattr -d com.apple.quarantine <路径>` 提示，不会把安装脚本挂住。
 
+## 睡眠唤醒：报错刷屏的真相与自愈（2026-10-30）
+
+macOS 电池模式下 1 分钟无操作就睡，系统还会隔几分钟 DarkWake 做维护。每次网卡消失，排队中的
+DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to internet`）；醒来后旧 QUIC
+连接半死，继续报 `can't assign requested address` / `stateless reset`。2026-10-30 那份日志里
+3,742 条报错有 3,714 条（99.3%）落在睡眠/唤醒前后 90 秒内 —— 内核没坏，这是 macOS 的省电路径，
+不是代理故障。
+
+处置分两层（0.3.3）：
+
+1. **内核层 `proxyctl wake`**：热重载配置重建 hy2 的 QUIC 与 DoH 的 http2 连接，顺手把日志压回
+   `client.log_max_mb`（默认 8MB）。20s 内重复唤醒只做一次（DarkWake 会连着来），结果写
+   `runtime/wake.json`，成功时日志里留 `--- wake <时间>：睡了 Ns，已重载传输层 ---` 标记。
+2. **客户端层 `macos/src-tauri/src/power.rs`**：1s 心跳比对墙钟（睡着时 `Instant` 停走、
+   `SystemTime` 照走），跳变 ≥5s 判定刚睡醒 → 调 `proxyctl wake` → 推 `power` 事件弹
+   「已从睡眠恢复」。刻意不用 NSWorkspace/IOKit：不加新依赖、不写 unsafe，也不需要 root。
+
+排查时手动跑一次 `./proxyctl wake --json`；日志体积先用 `./proxyctl log-trim --dry-run --json` 看。
+**注意**：自愈只让后续请求早点走新连接，不会重放睡眠期间已经失败的那批请求。
+
 ## 已知边界
 
 - 多播规则（`224.0.0.0/4`、`ff00::/8`）实际不命中——sing-box 不装多播路由，AirDrop/mDNS 走 en0 本来就正常。

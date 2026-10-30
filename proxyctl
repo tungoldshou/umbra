@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -64,6 +64,10 @@ CFG_PATH = ROOT / "nodes.json"
 PID_PATH = RUNTIME / "sing-box.pid"
 LOG_PATH = RUNTIME / "sing-box.log"
 LOG_KEEP = 7                     # 按天归档，保留最近 7 份
+LOG_MAX_BYTES = 8_000_000        # 单份日志上限（约 8MB）：超了原地截断，见 trim_log
+LOG_TRIM_RATIO = 0.75            # 截断后保留上限的这个比例，别写两行就再截一次
+WAKE_PATH = RUNTIME / "wake.json"    # 上次唤醒自愈的时间与结果
+WAKE_RELOAD_MIN_GAP = 20         # 两次唤醒重载至少隔这么多秒（DarkWake 会连着触发）
 OVERRIDE_PATH = RUNTIME / "overrides.json"
 SYSPROXY_STATE = RUNTIME / "sysproxy_backup.json"
 API_SECRET_PATH = RUNTIME / "api_secret"
@@ -205,6 +209,7 @@ DEFAULT_CFG = {
         "direct_dns": "https://dns.alidns.com/dns-query",
         "remote_dns": "https://cloudflare-dns.com/dns-query",
         "log_level": "warn",
+        "log_max_mb": 8,          # 单份日志上限（0 = 不限制），见 trim_log
         "cn_direct": True,
         "ad_block": True,
         "block_quic": True,
@@ -881,6 +886,88 @@ def rotate_log():
             pass
 
 
+def log_cap_bytes(cfg=None):
+    """单份日志上限（字节）。nodes.json 的 `client.log_max_mb` 可调，0 = 不限制。
+
+    默认 8MB，保证「内核连续跑一个月」也有上界。注意它和 rotate_log 的分工：
+    归档只在 up 时跑（运行中的内核握着 inode，改名等于丢日志），所以运行期的
+    体积控制只能靠原地截断，也就是下面的 trim_log。
+    """
+    mb = (cfg or {}).get("client", {}).get("log_max_mb", LOG_MAX_BYTES / 1_000_000)
+    try:
+        mb = float(mb)
+    except (TypeError, ValueError):
+        mb = LOG_MAX_BYTES / 1_000_000
+    if mb <= 0:
+        return 0
+    return int(mb * 1_000_000)
+
+
+def _append_log_marker(text):
+    """往内核日志末尾补一行自己的标记。
+
+    用独立 fd + O_APPEND 打开，内核那边的写入不会被打断（单次 write 只有一个
+    writer 时是原子的，最坏情况是和内核某行交错，不会损坏已有内容）。
+    """
+    try:
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, f"\n--- {text} ---\n".encode())
+        finally:
+            os.close(fd)
+        handback(LOG_PATH)
+    except OSError:
+        pass
+
+
+def trim_log(max_bytes=None, cfg=None, quiet=True, dry_run=False):
+    """把超限的日志原地截断到「最近一部分」，返回丢弃的字节数（0 = 没动）。
+
+    为什么不能像 rotate_log 那样改名：内核进程还握着这个 inode，改名后它继续写旧
+    文件，新文件永远空着 = 日志丢了。这里是 truncate + 重写尾部，写端是 O_APPEND，
+    下次落盘自动接到新 EOF 后面，日志继续正常滚动。
+
+    代价：截断前后那几毫秒里内核可能正在写，最多丢最后一行。相比「22MB 一直长」
+    这个代价可以接受。
+    """
+    if max_bytes is None:
+        max_bytes = log_cap_bytes(cfg)
+    if max_bytes <= 0 or not LOG_PATH.exists():
+        return 0
+    try:
+        size = LOG_PATH.stat().st_size
+    except OSError:
+        return 0
+    if size <= max_bytes:
+        return 0
+    # 至少留 64KB（上限本身很小时按一半留），别把日志截成空文件
+    keep = max(int(max_bytes * LOG_TRIM_RATIO), min(64 * 1024, max_bytes // 2))
+    try:
+        with LOG_PATH.open("rb") as f:
+            f.seek(max(size - keep, 0))
+            data = f.read()
+    except OSError:
+        return 0
+    nl = data.find(b"\n")
+    if nl >= 0:
+        data = data[nl + 1:]          # 从整行开始，别留半行
+    dropped = size - len(data)
+    if dry_run:
+        return dropped
+    head = (f"\n--- log trimmed {time.strftime('%Y-%m-%d %H:%M:%S')}："
+            f"丢弃 {dropped / 1_000_000:.1f} MB，单文件上限 {max_bytes / 1_000_000:.0f} MB ---\n")
+    try:
+        with LOG_PATH.open("wb") as f:
+            f.write(head.encode())
+            f.write(data)
+    except OSError:
+        return 0
+    if not quiet:
+        ok(f"日志已截断：丢弃 {dropped / 1_000_000:.1f} MB，"
+           f"保留最近 {len(data) / 1_000_000:.1f} MB")
+    return dropped
+
+
 def _strip_log_line(line):
     """去掉 ANSI 颜色码、时间戳前缀与 trace id，便于同类错误聚合。"""
     line = re.sub(r"\x1b\[[0-9;]*m", "", line)
@@ -1008,6 +1095,8 @@ def start_core(cfg, quiet=False):
     RUNTIME.mkdir(parents=True, exist_ok=True)
     handback(RUNTIME)
     rotate_log()
+    # 跨天没归档成功（比如今天已经写过 20MB+）时也把体积压回上限，别带着巨日志启动
+    trim_log(cfg=cfg)
     # 0600：日志里有 "exchange failed for <域名>" 这类行，等于访问记录。
     # 同机其他用户能读 0644 的日志 = 能看你访问了哪些站点。
     logf = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -2783,6 +2872,123 @@ def cmd_log(args):
     out("\n".join(lines[-args.lines:]))
 
 
+def _try_load_cfg():
+    """后台动作（唤醒自愈 / 压日志）不该因为 nodes.json 坏了就整体失败。"""
+    if not CFG_PATH.exists():
+        return None
+    try:
+        return load_cfg()
+    except SystemExit:
+        return None
+
+
+def cmd_log_trim(args):
+    """把日志压回体积上限（运行中也安全：原地截断，内核继续往同一个 inode 写）。"""
+    cfg = _try_load_cfg()
+    max_bytes = int(args.max_mb * 1_000_000) if args.max_mb else log_cap_bytes(cfg)
+    before = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+    dropped = trim_log(max_bytes=max_bytes, cfg=cfg, quiet=True, dry_run=args.dry_run)
+    after = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+    if getattr(args, "json", False):
+        out(json.dumps({"ok": True, "before": before, "size": after, "cap": max_bytes,
+                        "dropped": dropped, "dry_run": bool(args.dry_run)},
+                       ensure_ascii=False))
+        return
+    if getattr(args, "quiet", False):
+        return
+    if dropped == 0:
+        info(f"日志 {before / 1_000_000:.1f} MB，没超上限 {max_bytes / 1_000_000:.0f} MB，不动")
+    elif args.dry_run:
+        info(f"能压掉 {dropped / 1_000_000:.1f} MB（--dry-run 没动文件）")
+    else:
+        ok(f"日志已从 {before / 1_000_000:.1f} MB 压到 {after / 1_000_000:.1f} MB")
+
+
+def cmd_wake(args):
+    """睡眠唤醒后的自愈：重建内核的传输层，顺手把日志压回上限。
+
+    为什么需要：合盖/省电睡眠时进程被整体冻结，醒来时 hy2 的 QUIC 会话、DoH 的
+    http2 连接多半已经半死，内核会拿一堆死连接重试（日志里就是醒来后那几百条
+    `no route to internet` / `can't assign requested address`）。走 clash api 热重载
+    一次，outbound 全部重建，死连接就清掉了 —— 和 reload 一样**不需要 root**、
+    不重启进程、不断已建立的连接。
+
+    由 ProxyCtl.app 在检测到系统从睡眠回来时调用（也可以手动跑）。
+    """
+    as_json = getattr(args, "json", False)
+    quiet = getattr(args, "quiet", False)
+    cfg = _try_load_cfg()
+    now = time.time()
+    gap = max(float(getattr(args, "gap", 0) or 0), 0.0)
+
+    trimmed = 0
+    if not getattr(args, "no_trim", False):
+        trimmed = trim_log(cfg=cfg)
+
+    try:
+        state = json.loads(WAKE_PATH.read_text())
+    except (OSError, ValueError):
+        state = {}
+    pid = running_pid()
+    reloaded, why = False, ""
+    if not pid:
+        why = "内核没在跑"
+    elif getattr(args, "no_reload", False):
+        why = "带 --no-reload"
+    elif cfg is None:
+        why = "读不到 nodes.json"
+    elif now - float(state.get("last_reload") or 0) < WAKE_RELOAD_MIN_GAP:
+        why = f"距上次唤醒重载不足 {WAKE_RELOAD_MIN_GAP}s"
+    else:
+        try:
+            okcfg, o = check_config(cfg)
+            if not okcfg:
+                why = f"配置校验失败，没动运行中的实例：{(o or '').strip()[:120]}"
+            else:
+                api_put("/configs?force=true", {"path": str(RUNTIME / "config.json")},
+                        api_port=eff_api_port(cfg), timeout=15)
+                reloaded = True
+        except urllib.error.HTTPError as e:
+            why = f"重载被内核拒绝（HTTP {e.code}）"
+        except Exception as e:      # 后台动作：一次失败只记原因，不退出
+            why = f"重载失败：{e}"
+
+    if reloaded:
+        state["last_reload"] = now
+    state.update({
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "slept": round(gap),
+        "reloaded": reloaded,
+        "trimmed": trimmed,
+        "count": int(state.get("count") or 0) + 1,
+    })
+    try:
+        secure_write(WAKE_PATH, json.dumps(state, ensure_ascii=False) + "\n", 0o600)
+        handback(WAKE_PATH)
+    except OSError:
+        pass
+
+    if reloaded:
+        _append_log_marker(
+            f"wake {time.strftime('%Y-%m-%d %H:%M:%S')}：睡了 {round(gap)}s，已重载传输层"
+            + (f"，日志丢弃 {trimmed // 1024} KB" if trimmed else ""))
+    if as_json:
+        out(json.dumps({"ok": True, "core": bool(pid), "reloaded": reloaded,
+                        "trimmed": trimmed, "skipped": why, "slept": round(gap)},
+                       ensure_ascii=False))
+        return
+    if quiet:
+        return
+    if reloaded:
+        ok(f"唤醒自愈完成：已重载配置（内核 pid {pid} 没重启），睡了约 {round(gap)}s")
+        if trimmed:
+            info(f"日志顺手压掉 {trimmed / 1_000_000:.1f} MB")
+    else:
+        warn(f"唤醒自愈跳过重载：{why or '未请求'}")
+        if trimmed:
+            info(f"日志顺手压掉 {trimmed / 1_000_000:.1f} MB")
+
+
 # --------------------------------------------------------------------------- launchd 自启
 
 def cmd_autostart(args):
@@ -4108,6 +4314,24 @@ def build_parser():
     sp.add_argument("-n", "--lines", type=int, default=40)
     sp.add_argument("-e", "--errors", action="store_true", help="按类别聚合本次运行的报错")
     sp.set_defaults(func=cmd_log)
+
+    sp = sub.add_parser("log-trim", help="把日志压回体积上限（运行中也能安全截断）")
+    sp.add_argument("--max-mb", type=float,
+                    help=f"单文件上限 MB（默认取 nodes.json client.log_max_mb="
+                         f"{DEFAULT_CFG['client']['log_max_mb']}）")
+    sp.add_argument("--dry-run", action="store_true", help="只算能压多少，不动文件")
+    sp.add_argument("-q", "--quiet", action="store_true")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_log_trim)
+
+    sp = sub.add_parser("wake", help="睡眠唤醒后自愈（重载传输层 + 压日志）")
+    sp.add_argument("--gap", type=float, default=0,
+                    help="客户端测到的睡眠秒数，只记进 wake.json，不影响行为")
+    sp.add_argument("--no-reload", action="store_true", help="只压日志，不碰内核")
+    sp.add_argument("--no-trim", action="store_true", help="只重载，不压日志")
+    sp.add_argument("-q", "--quiet", action="store_true")
+    sp.add_argument("--json", action="store_true", help="输出 JSON")
+    sp.set_defaults(func=cmd_wake)
 
     sp = sub.add_parser("agent", help="开机自启（launchd）")
     sp.add_argument("action", choices=["install", "uninstall", "status"])

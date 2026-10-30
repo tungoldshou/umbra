@@ -6,7 +6,7 @@
 //! - `clash` / `helper` / `logs` / `sys`：三条数据来源（Clash API、特权助手 socket、内核日志、系统信息）；
 //! - `state`：进程内缓存（Tauri managed state）；
 //! - `commands`：24 个 `#[tauri::command]`；
-//! - `events` / `tray`：后台轮询推事件、菜单栏托盘。
+//! - `events` / `power` / `tray`：后台轮询推事件、睡眠唤醒自愈、菜单栏托盘。
 //!
 //! 生命周期约定：**关窗口不退进程**（托盘常驻），只有托盘「退出」或前端 `quit_app` 才真的退出。
 
@@ -19,6 +19,7 @@ pub mod error;
 pub mod events;
 pub mod helper;
 pub mod logs;
+pub mod power;
 pub mod settings;
 pub mod state;
 pub mod sys;
@@ -84,6 +85,12 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
+            // 纯菜单栏模式（macOS）：不出现在 Dock / ⌘Tab，只留菜单栏托盘图标。
+            // 放在建托盘和显示窗口之前，省得 Dock 图标闪一下。
+            // 其余行为一概不变——关窗口仍只是收进托盘，⌘Q 与托盘「退出」仍是真退出。
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             let handle = app.handle().clone();
 
             // 托盘先建：即使下面探测失败，用户也还有入口。
@@ -96,6 +103,9 @@ pub fn run() {
 
             // 事件循环全部跑在 tauri 的 async runtime 上，出错只打日志不退出。
             events::spawn_all(handle.clone());
+
+            // 睡眠唤醒自愈：墙钟跳变检测 + `proxyctl wake`（热重载传输层、压日志）。
+            power::spawn_wake_loop(handle.clone());
 
             // 启动即显示主窗口：双击 App 后如果只有菜单栏图标，用户会以为没启动。
             // 关掉窗口只是收进托盘（见上面的 CloseRequested），所以这里不需要「只开一次」。

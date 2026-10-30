@@ -208,6 +208,13 @@ def main():
         log("上一次看门狗还在跑，跳过", quiet=True)
         return 0
 
+    # 日志体积上限：内核在整个运行期握着日志文件，rotate_log 只在 up 时跑得动，
+    # 所以这里每轮（默认 2h）顺手压一次，免得单份日志又长回 20MB+。
+    # 失败只记一笔，不影响后续体检（老版本 proxyctl 没有这个子命令时也一样）。
+    rc, trim_out = run([PROXYCTL, "log-trim", "--quiet"], timeout=30)
+    if rc != 0:
+        log(f"日志压缩跳过（忽略）：{trim_out.strip()[:200]}", quiet=True)
+
     if a.subs_only:
         return update_due_subs(quiet)
 
