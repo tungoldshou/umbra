@@ -1,4 +1,5 @@
 // 窗口级动作。浏览器 mock 下全部是安全空操作。
+import type { PageId } from "./types";
 import { backend, IS_TAURI } from "./backend";
 
 export async function hideCurrentWindow(): Promise<void> {
@@ -11,9 +12,10 @@ export async function hideCurrentWindow(): Promise<void> {
   }
 }
 
-export async function openMainWindow(): Promise<void> {
+/** 打开主窗口；带 `page` 时顺带把主窗口切到那一页（跨窗口改 hash 只在后端做）。 */
+export async function openMainWindow(page?: PageId): Promise<void> {
   try {
-    await backend.openMainWindow();
+    await backend.openMainWindow(page);
   } catch {
     // 忽略：主窗口可能已在前台
   }

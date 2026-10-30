@@ -14,6 +14,7 @@ import type {
   LogEntry,
   LogErrors,
   NodeList,
+  PageId,
   PrivResult,
   RouteChange,
   RouteLists,
@@ -109,8 +110,10 @@ export const backend = {
   saveSettings: (patch: Partial<Settings>): Promise<Settings> =>
     USE_MOCK ? mock.saveSettings(patch) : invoke<Settings>("save_settings", { patch }),
 
-  openMainWindow: (): Promise<void> =>
-    USE_MOCK ? mock.openMainWindow() : invoke<void>("open_main_window"),
+  openMainWindow: (page?: PageId): Promise<void> =>
+    USE_MOCK
+      ? mock.openMainWindow(page)
+      : invoke<void>("open_main_window", { page: page ?? null }),
 
   quit: (): Promise<void> => (USE_MOCK ? mock.quit() : invoke<void>("quit_app")),
 

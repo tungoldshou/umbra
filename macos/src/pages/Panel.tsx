@@ -6,7 +6,6 @@ import { useBackendEvent } from "@/lib/hooks";
 import { cx, formatDuration, formatRate, delayTone } from "@/lib/format";
 import { hideCurrentWindow, openMainWindow, quitApp } from "@/lib/window";
 import { useDataStore, selectActiveNode } from "@/stores/data";
-import { useUiStore } from "@/stores/ui";
 import { DelayPill, RateNumber, Sparkline, StateOrb } from "@/components/primitives";
 import { PRIV_LABEL, powerAction } from "@/lib/actions";
 import { toastOk } from "@/lib/errors";
@@ -23,7 +22,6 @@ export function Panel() {
   const applySnapshot = useDataStore((state) => state.applySnapshot);
   const applyRates = useDataStore((state) => state.applyRates);
   const activeNode = useDataStore(selectActiveNode);
-  const navigate = useUiStore((state) => state.navigate);
 
   useBackendEvent("snapshot", applySnapshot);
   useBackendEvent("traffic", applyRates);
@@ -119,10 +117,7 @@ export function Panel() {
             <button
               type="button"
               className="btn btn-sm btn-ghost"
-              onClick={() => {
-                navigate("nodes");
-                void openMainWindow();
-              }}
+              onClick={() => void openMainWindow("nodes")}
             >
               全部
               <ChevronRight aria-hidden="true" />
@@ -197,10 +192,7 @@ export function Panel() {
             <button
               type="button"
               className="panel-toggle"
-              onClick={() => {
-                navigate("settings");
-                void openMainWindow();
-              }}
+              onClick={() => void openMainWindow("settings")}
             >
               <ExternalLink aria-hidden="true" />
               <span>打开设置</span>

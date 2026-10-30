@@ -10,6 +10,7 @@ import type {
   LogErrors,
   Node,
   NodeList,
+  PageId,
   PrivResult,
   RouteChange,
   RouteLists,
@@ -381,8 +382,9 @@ export async function saveSettings(patch: Partial<Settings>): Promise<Settings> 
   return settings;
 }
 
-export async function openMainWindow(): Promise<void> {
-  return;
+/** 浏览器预览里没有第二个窗口，就把"打开主窗口"退化成当前窗口跳页。 */
+export async function openMainWindow(page?: PageId): Promise<void> {
+  if (page && window.location.hash !== `#/${page}`) window.location.hash = `#/${page}`;
 }
 
 export async function quit(): Promise<void> {
