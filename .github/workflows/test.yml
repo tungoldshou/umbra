@@ -56,3 +56,57 @@ jobs:
           bash -n launchd/install.sh
           bash -n install.sh
           bash -n build-release.sh
+
+  # Mac 客户端（macos/，Tauri 2 + React 19）的门禁：Rust 侧 fmt / clippy / test，
+  # 前端侧 tsc / eslint / vitest / vite build。上面的 test job 只管 Python 和脚本，
+  # 客户端代码原来完全没进 CI，这个 job 补上。
+  macos-client:
+    name: macOS 客户端（Rust + 前端）
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: macos/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        working-directory: macos
+        run: pnpm install --frozen-lockfile
+
+      - name: 前端门禁（类型 / lint / 单测 / 构建）
+        working-directory: macos
+        run: |
+          pnpm typecheck
+          pnpm lint
+          pnpm test
+          pnpm build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: macos/src-tauri -> target
+
+      - name: Rust 格式（cargo fmt --check）
+        working-directory: macos/src-tauri
+        run: cargo fmt --all --check
+
+      - name: Rust lint（clippy -D warnings）
+        working-directory: macos/src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust 单测（cargo test）
+        working-directory: macos/src-tauri
+        run: cargo test
