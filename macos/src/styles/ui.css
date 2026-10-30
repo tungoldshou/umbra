@@ -597,6 +597,10 @@
   gap: 2px;
   text-align: left;
   line-height: 16px;
+  /* 长值行是 <ul>/<li>（列表语义在 flex 上会丢，所以用真正的列表元素） */
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 /* 长值行里的列表项：过长的单项在行内折行，不横向溢出 */
 .field-item {

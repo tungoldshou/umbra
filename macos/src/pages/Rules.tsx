@@ -145,6 +145,7 @@ export function RulesPage() {
             <input
               className="input"
               type="text"
+              aria-label="测试域名"
               placeholder="例如 api.openai.com"
               value={domain}
               onChange={(event) => setDomain(event.target.value)}
@@ -243,6 +244,7 @@ export function RulesPage() {
                   <input
                     className="input"
                     type="text"
+                    aria-label={`加入强制${KIND_LABEL[kind]}域名`}
                     placeholder={`加入强制${KIND_LABEL[kind]}域名`}
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
