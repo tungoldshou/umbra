@@ -1,5 +1,5 @@
 {
- "version": "0.3.2",
+ "version": "0.3.3",
  "core": "/opt/proxyctl/bin/sing-box",
  "core_version": "sing-box 1.12.12",
  "running": true,

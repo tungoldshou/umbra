@@ -4,7 +4,9 @@
 不碰真实系统：所有 networksetup / sing-box / 进程操作都被替换成桩。
 跑法：python3 tests/test_tun.py
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -1223,6 +1225,78 @@ check(bool(_api_calls) and _api_calls[-1][0] == "/configs?force=true", "走 PUT 
 check(_api_calls[-1][1] == {"path": str(pc.RUNTIME / "config.json")}, "重载带上 config.json 路径")
 check(_api_calls[-1][2] == 11111, "重载用 override 里的 api 端口")
 pc.running_pid, pc.check_config, pc.api_put, pc.eff_api_port = _saved_reload
+
+# ---------------------------------------------------------------- 日志体积上限 / 唤醒自愈
+print("\n日志体积上限")
+_trim_tmp = pathlib.Path(tempfile.mkdtemp())
+pc.RUNTIME = _trim_tmp
+pc.LOG_PATH = _trim_tmp / "sing-box.log"
+pc.WAKE_PATH = _trim_tmp / "wake.json"
+pc.LOG_PATH.write_text("".join(f"ERROR {i:05d} padding padding padding\n" for i in range(20000)))
+_before = pc.LOG_PATH.stat().st_size
+_dropped = pc.trim_log(max_bytes=500_000)
+_after = pc.LOG_PATH.stat().st_size
+_text = pc.LOG_PATH.read_text()
+_lines = [l for l in _text.splitlines() if l]
+check(_dropped > 0 and _after < _before, f"超限日志原地截断：{_before} → {_after}")
+check(_after <= 500_000, "截断后体积回到上限以内")
+check(_lines[-1].startswith("ERROR 19999"), "保留的是最近那段日志（前面的丢了）")
+check(_lines[0].startswith("--- log trimmed"), "截断处留了一行标记，历史去哪了有据可查")
+check(_lines[1].startswith("ERROR "), "从整行开始截，不留半行")
+check(pc.trim_log(max_bytes=1_000_000) == 0, "没超上限时不动文件")
+pc.LOG_PATH.write_text("y\n" * 300_000)
+_snap = pc.LOG_PATH.read_bytes()
+check(pc.trim_log(max_bytes=100_000, dry_run=True) > 0, "--dry-run 能算出可压缩量")
+check(pc.LOG_PATH.read_bytes() == _snap, "--dry-run 不写文件")
+check(pc.trim_log(max_bytes=0) == 0, "上限设 0 = 不限制（不动文件）")
+check(pc.log_cap_bytes({"client": {"log_max_mb": 3}}) == 3_000_000,
+      "上限从 nodes.json 的 client.log_max_mb 读")
+check(pc.log_cap_bytes({"client": {"log_max_mb": 0}}) == 0, "log_max_mb=0 = 不限制")
+check(pc.log_cap_bytes({}) == pc.LOG_MAX_BYTES, "没配置时用默认上限")
+pc.build_parser().parse_args(["log-trim", "-q", "--json"])
+
+print("\n唤醒自愈")
+pc.CFG_PATH = _trim_tmp / "nodes.json"
+pc.CFG_PATH.write_text(REAL_NODES)
+_pc_wake_calls = []
+
+
+def _fake_wake_api(path, payload, api_port=None, timeout=6, secret=None):
+    _pc_wake_calls.append((path, payload, api_port))
+    return 204, ""
+
+
+pc.api_put = _fake_wake_api
+pc.eff_api_port = lambda cfg=None: 11111
+pc.check_config = lambda cfg: (True, "")
+pc.running_pid = lambda: 4242
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "300"]))
+_wake_json = json.loads(_buf.getvalue().strip().splitlines()[-1])
+check(_wake_json["ok"] is True and _wake_json["core"] is True, "唤醒结果返回 ok/core（客户端据此弹提示）")
+check(_wake_json["reloaded"] is True, "唤醒后有内核就跑一次热重载")
+check(_pc_wake_calls and _pc_wake_calls[-1][0] == "/configs?force=true",
+      "唤醒走 PUT /configs?force=true（进程不重启、连接不断）")
+check(_pc_wake_calls[-1][1] == {"path": str(pc.RUNTIME / "config.json")}, "重载的是运行中的 config.json")
+_state = json.loads(pc.WAKE_PATH.read_text())
+check(_state["slept"] == 300 and _state["count"] == 1, "睡眠时长与次数记到 wake.json")
+check("--- wake" in pc.LOG_PATH.read_text(), "唤醒后在日志里留一行标记，日志页能看见")
+_pc_wake_calls.clear()
+with contextlib.redirect_stdout(io.StringIO()):
+    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "15"]))
+check(_pc_wake_calls == [], "20s 内重复唤醒不重复重载（DarkWake 会连着触发）")
+pc.running_pid = lambda: None
+_pc_wake_calls.clear()
+with contextlib.redirect_stdout(io.StringIO()):
+    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json"]))
+check(_pc_wake_calls == [], "内核没跑时不打 API")
+pc.running_pid = lambda: 4242
+pc.WAKE_PATH.unlink(missing_ok=True)
+_pc_wake_calls.clear()
+with contextlib.redirect_stdout(io.StringIO()):
+    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--no-reload"]))
+check(_pc_wake_calls == [], "--no-reload 只压日志、不碰内核")
 
 print()
 if FAILS:

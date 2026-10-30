@@ -203,4 +203,24 @@ export interface AppError {
   hint: string | null;
 }
 
-export type BackendEvent = "traffic" | "snapshot" | "connections" | "logs" | "helper";
+/** 睡眠唤醒自愈结果（Rust `power.rs` 的 `power` 事件负载，对应 dto.rs 的 WakeOutcome）。 */
+export interface WakeOutcome {
+  /** 这次睡了多久（秒）。 */
+  slept: number;
+  /** 配置有没有真的热重载（false = 内核没跑 / 配置坏了 / 被节流）。 */
+  reloaded: boolean;
+  /** 被丢掉的日志字节数。 */
+  trimmed: number;
+  /** 跳过重载的原因；成功时为空串。 */
+  skipped: string;
+  /** 出错信息；正常时为空串。 */
+  error: string;
+}
+
+export type BackendEvent =
+  | "traffic"
+  | "snapshot"
+  | "connections"
+  | "logs"
+  | "helper"
+  | "power";

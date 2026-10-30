@@ -50,7 +50,7 @@ import time
 from pathlib import Path
 
 # 与 proxyctl 的 VERSION 同步：安装时写进 state，用来判断"助手是不是这套程序的"。
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 
 # 仓库/安装目录：helperd.py 与 proxyctl 永远在同一层，所以从这里反推即可。
 # 不把 ROOT 写进 plist 参数里，是为了让"仓库搬家后重跑 install"成为唯一需要做的事。

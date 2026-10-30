@@ -4,7 +4,9 @@ import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
 import { MotionConfig, motion } from "framer-motion";
 import { Toaster } from "sonner";
 import { USE_MOCK } from "@/lib/backend";
-import type { PageId } from "@/lib/types";
+import type { PageId, WakeOutcome } from "@/lib/types";
+import { formatBytes } from "@/lib/format";
+import { toastInfo, toastOk } from "@/lib/errors";
 import { useBackendEvent } from "@/lib/hooks";
 import { detectWindowKind, initialWindowKind } from "@/lib/window";
 import { useDataStore } from "@/stores/data";
@@ -91,6 +93,7 @@ export default function App() {
   const setResolvedTheme = useUiStore((state) => state.setResolvedTheme);
 
   const init = useDataStore((state) => state.init);
+  const loadSnapshot = useDataStore((state) => state.loadSnapshot);
   const applySnapshot = useDataStore((state) => state.applySnapshot);
   const applyRates = useDataStore((state) => state.applyRates);
   const applyHelper = useDataStore((state) => state.applyHelper);
@@ -102,6 +105,26 @@ export default function App() {
   useBackendEvent("snapshot", applySnapshot);
   useBackendEvent("traffic", applyRates);
   useBackendEvent("helper", applyHelper);
+
+  // 睡眠唤醒自愈（Rust power.rs）：热重载完刷一帧，并告诉用户「刚断过」。
+  // 没重载（内核没跑 / 被 20s 节流）就当无事发生——半夜 DarkWake 每几分钟一次，
+  // 每次都弹提示会闹翻天。
+  useBackendEvent("power", (payload) => {
+    const wake = payload as WakeOutcome | null;
+    if (!wake) return;
+    void loadSnapshot();
+    if (wake.error) {
+      toastInfo("从睡眠恢复时出了点小问题", wake.error);
+      return;
+    }
+    if (!wake.reloaded) return;
+    toastOk(
+      "已从睡眠恢复",
+      wake.trimmed > 0
+        ? `传输层已重连，顺手压缩了 ${formatBytes(wake.trimmed)} 日志`
+        : "传输层已重连，连接不再走死路",
+    );
+  });
 
   useEffect(() => {
     if (kind !== "pending") return;

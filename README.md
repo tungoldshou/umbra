@@ -4,7 +4,7 @@ macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Pyt
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
 
-- 版本：0.3.2（`./proxyctl -V`）
+- 版本：0.3.3（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -75,6 +75,8 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl tune [node]` | 实测 hysteria2 的 up/down_mbps 最优值并写回 nodes.json |
 | `proxyctl doctor` | 体检：内核/DNS 加密/配置/规则集/端口/系统代理 + TUN 接管、系统 DNS、config.json 权限、clash api 鉴权、日志真实报错（有真实问题才算失败） |
 | `proxyctl log [--errors]` | 看日志；`--errors` 把本次运行的报错按类别聚合，并区分「网络切换噪音」 |
+| `proxyctl log-trim [--max-mb N]` | 把内核日志原地压回体积上限（`nodes.json → client.log_max_mb`，默认 8MB） |
+| `proxyctl wake [--gap N]` | 睡眠唤醒自愈：热重载重建 hy2/DoH 连接 + 压日志（客户端 App 自动调用） |
 | `proxyctl stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
 | `proxyctl explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
 | `proxyctl allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥；默认就地热重载，`--restart` 走完整重启） |
@@ -201,6 +203,22 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+### 0.3.3（2026-10-30）
+
+- **查清 2026-10-30 凌晨那 3,700 条报错**：全部来自 macOS 电池模式下的睡眠/唤醒抖动 —— 空闲 1 分钟就睡，
+  系统每几分钟 DarkWake 一次；网卡一消失，排队中的 DNS / dial 整批报 `network is unreachable`、
+  `no route to internet`，醒来后半死的 QUIC 连接再补 `can't assign requested address`、`stateless reset`。
+  99.3% 的报错落在睡眠/唤醒前后 90 秒内，内核本身没坏，出口链路也一直是通的。
+- **日志体积上限**（`nodes.json → client.log_max_mb`，默认 8MB，0 = 不限制）：原来的轮转只在
+  `proxyctl up` 时做，连着跑一个月都不触发，日志就这样长到 22MB。新增 `proxyctl log-trim`，
+  可以**原地截断**（内核一直握着 inode，rename 只会让它继续写进已删除的旧文件）：候选尾部按整行
+  起点裁齐，截断处留一行 `--- log trimmed ... ---` 说明丢了多少；`up` 与看门狗每轮都会顺手压一次。
+- **唤醒自愈**（`proxyctl wake`）：热重载配置重建 hy2 的 QUIC / DoH 的 http2 连接，顺手压日志；
+  20 秒内重复唤醒不重复重载（一次睡眠后 DarkWake 会连着来），结果写进 `runtime/wake.json`。
+  客户端 App 用**墙钟跳变**检测睡眠（进程睡着时 `Instant` 停走、`SystemTime` 照走，1s 心跳看到
+  跳变 ≥5s 即判定），醒来自动调一次并推 `power` 事件给前端弹「已从睡眠恢复」。全部走用户级
+  clash api —— 不需要 root，也不碰特权助手。
 
 ### 0.3.2（2026-10-23）
 
