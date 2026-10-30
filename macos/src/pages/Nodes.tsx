@@ -161,6 +161,7 @@ export function NodesPage() {
               <input
                 className="input"
                 type="search"
+                aria-label="搜索节点"
                 placeholder="搜索名称、协议、地址"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -209,7 +210,7 @@ export function NodesPage() {
                       </div>
                       <div className="kv">
                         <span className="kv-k">服务器</span>
-                        <span className="kv-v">
+                        <span className="kv-v" title={`${node.server}:${node.port}`}>
                           {node.server}:{node.port}
                         </span>
                       </div>

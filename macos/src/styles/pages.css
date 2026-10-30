@@ -175,7 +175,6 @@
   align-items: center;
   gap: 8px;
   margin-left: auto;
-  min-width: 0;
   /* 动作区不收缩：卡头放不下时由 .card-hd 整体换行 */
   flex: none;
 }
@@ -515,9 +514,44 @@
   color: inherit;
 }
 
-.row.node-row:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+/* 行内铺满的透明按钮：承接整行点击，行内容浮在它上面（见 NodeRow.tsx 注释）。
+   这样行本身不再是 button，开关/展开也就不再嵌在 button 里。 */
+.row.node-row {
+  position: relative;
+}
+
+.node-row-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.node-row-hit[aria-disabled="true"] {
+  cursor: default;
+}
+
+.node-row-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.node-row > :not(.node-row-hit) {
+  position: relative;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.node-row .node-switch,
+.node-row .node-expand {
+  pointer-events: auto;
 }
 
 .row-title-line {

@@ -53,8 +53,10 @@ a {
 }
 
 :focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  /* 用 outline 而不是 box-shadow：box-shadow 会被 .segmented>button[data-active]
+     这类更高特异性的规则盖掉（焦点环消失）。需要特殊焦点样式的组件自己覆盖。 */
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 ::-webkit-scrollbar {

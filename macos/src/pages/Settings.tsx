@@ -190,30 +190,34 @@ export function SettingsPage() {
               <div className="field-label">DNS</div>
               <div className="field-hint">内核下发的 DNS 服务器</div>
             </div>
-            <div className="field-trail mono field-trail-long">
-              {snapshot && snapshot.dns.length > 0
-                ? snapshot.dns.map((server) => (
-                    <span key={server} className="field-item">
-                      {server}
-                    </span>
-                  ))
-                : "—"}
-            </div>
+            {snapshot && snapshot.dns.length > 0 ? (
+              <ul className="field-trail mono field-trail-long">
+                {snapshot.dns.map((server) => (
+                  <li key={server} className="field-item">
+                    {server}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="field-trail mono">—</div>
+            )}
           </div>
           <div className="field">
             <div>
               <div className="field-label">系统代理</div>
               <div className="field-hint">网络服务级别的代理开关，当前仅展示</div>
             </div>
-            <div className="field-trail mono field-trail-long">
-              {snapshot && Object.keys(snapshot.sysproxy).length > 0
-                ? Object.entries(snapshot.sysproxy).map(([name, state]) => (
-                    <span key={name} className="field-item">
-                      {name} {state.enabled ? "开" : "关"}
-                    </span>
-                  ))
-                : "—"}
-            </div>
+            {snapshot && Object.keys(snapshot.sysproxy).length > 0 ? (
+              <ul className="field-trail mono field-trail-long">
+                {Object.entries(snapshot.sysproxy).map(([name, state]) => (
+                  <li key={name} className="field-item">
+                    {name} {state.enabled ? "开" : "关"}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="field-trail mono">—</div>
+            )}
           </div>
           <div className="field">
             <div>
@@ -235,8 +239,8 @@ export function SettingsPage() {
         <Card title="内核" subtitle="内核版本与维护操作">
           <Kv k="内核版本" v={boot.core_version} />
           <Kv k="应用版本" v={boot.version} />
-          <Kv k="安装目录" v={boot.root} />
-          <Kv k="Python 运行时" v={boot.python} />
+          <Kv k="安装目录" v={boot.root} title={boot.root} />
+          <Kv k="Python 运行时" v={boot.python} title={boot.python} />
           <Kv k="运行时长" v={snapshot ? formatDuration(snapshot.uptime_sec) : "—"} />
           <div className="settings-actions">
             <button type="button" className="btn btn-sm" disabled={busy != null} onClick={() => void runPriv("restart")}>

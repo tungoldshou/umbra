@@ -162,6 +162,7 @@ export function LogsPage() {
               <input
                 className="input"
                 type="search"
+                aria-label="搜索日志"
                 placeholder="搜索日志内容"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -216,6 +217,9 @@ export function LogsPage() {
             <div className="log-wrap">
               <div
                 className="log-view scroll"
+                tabIndex={0}
+                role="log"
+                aria-label="运行日志"
                 data-paused={paused}
                 ref={viewRef}
                 onScroll={() => {

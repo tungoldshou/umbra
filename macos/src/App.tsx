@@ -34,6 +34,16 @@ const PAGES: Record<PageId, () => ReactNode> = {
   settings: SettingsPage,
 };
 
+const PAGE_LABEL: Record<PageId, string> = {
+  overview: "概览",
+  nodes: "节点",
+  connections: "连接",
+  traffic: "流量",
+  rules: "分流规则",
+  logs: "日志",
+  settings: "设置",
+};
+
 interface BoundaryState {
   error: Error | null;
 }
@@ -97,6 +107,9 @@ export default function App() {
   const applySnapshot = useDataStore((state) => state.applySnapshot);
   const applyRates = useDataStore((state) => state.applyRates);
   const applyHelper = useDataStore((state) => state.applyHelper);
+  // 读屏播报用：只在状态真的变了才更新 live region 文本（review3 #9）。
+  const hasSnapshot = useDataStore((state) => state.snapshot != null);
+  const running = useDataStore((state) => state.snapshot?.running ?? false);
 
   const systemTheme = useSystemTheme();
   const resolvedTheme = themeMode === "system" ? systemTheme : themeMode;
@@ -186,12 +199,21 @@ export default function App() {
   return (
     <MotionConfig reducedMotion={reduceMotion ? "always" : "never"}>
       <div className="app-shell">
+        {/* 全局状态播报：启动/停止是用户动作的直接结果，用 polite 播报一次即可。
+            别给每秒刷新的延迟/速率也加 aria-live，否则读屏会被刷屏。 */}
+        <div className="sr-only" role="status" aria-live="polite">
+          {hasSnapshot ? (running ? "代理运行中" : "代理已停止") : ""}
+        </div>
         <TopBar />
         <div className="app-body">
           <Sidebar />
           <motion.main
             key={page}
             className="page scroll"
+            role="main"
+            aria-label={PAGE_LABEL[page]}
+            /* 可滚动区域必须可聚焦，键盘用户才能用方向键/PageDown 滚动内容 */
+            tabIndex={0}
             initial={{ opacity: 0, y: 6 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: reduceMotion ? 0 : 0.18, ease: [0.22, 0.8, 0.24, 1] }}

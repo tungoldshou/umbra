@@ -144,6 +144,7 @@ export function ConnectionsPage() {
               <input
                 className="input"
                 type="search"
+                aria-label="搜索连接"
                 placeholder="搜索主机、规则、进程"
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
@@ -187,7 +188,7 @@ export function ConnectionsPage() {
             }
           />
         ) : (
-          <div className="table-wrap scroll">
+          <div className="table-wrap scroll" tabIndex={0} role="region" aria-label="连接列表">
             <table className="table">
               {/* 列多且内容长：固定列宽 + nowrap，避免「持续」表头、链路徽章、时长被挤到折行/裁切 */}
               <colgroup>
