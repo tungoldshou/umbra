@@ -769,15 +769,37 @@ fn apply_autostart(app: &AppHandle, enable: bool) {
     }
 }
 
+/// 前端 hash 路由允许的页面（与 `App.tsx` / `stores/ui.ts` 里的 PAGES 对齐）。
+/// 面板传上来的 page 要过一遍白名单再 eval，免得外来的字符串拼进 JS。
+const MAIN_PAGES: [&str; 7] = [
+    "overview",
+    "nodes",
+    "connections",
+    "traffic",
+    "rules",
+    "logs",
+    "settings",
+];
+
+/// 打开主窗口；`page` 非空时顺带把主窗口切到那一页。
+///
+/// 面板（label=panel）和主窗口是两个独立 webview，各自一份 `location.hash`：
+/// 面板里调 `navigate()` 只改自己的 hash，主窗口收不到。所以跳页必须在这里直接
+/// eval 主窗口的 hash（App.tsx 监听 hashchange，改 hash 比发事件稳）。
 #[tauri::command]
-pub async fn open_main_window(app: AppHandle) -> AppResult<()> {
-    if let Some(w) = app.get_webview_window("main") {
-        w.show().map_err(AppError::from)?;
-        w.set_focus().map_err(AppError::from)?;
-        Ok(())
-    } else {
-        Err(AppError::not_found("主窗口不存在（窗口可能已被关闭）"))
+pub async fn open_main_window(app: AppHandle, page: Option<String>) -> AppResult<()> {
+    let Some(w) = app.get_webview_window("main") else {
+        return Err(AppError::not_found("主窗口不存在（窗口可能已被关闭）"));
+    };
+    w.show().map_err(AppError::from)?;
+    w.set_focus().map_err(AppError::from)?;
+    if let Some(page) = page.filter(|p| MAIN_PAGES.contains(&p.as_str())) {
+        let js = format!("window.location.hash = '#/{page}';");
+        if let Err(e) = w.eval(&js) {
+            eprintln!("[proxyctl] 主窗口跳转 {page} 失败：{e}");
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
