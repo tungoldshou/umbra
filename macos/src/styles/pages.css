@@ -145,7 +145,6 @@
   padding: 2px 4px;
   font-size: 10px;
   color: var(--text-3);
-  opacity: 0.75;
 }
 
 .node-dot[data-live="true"] {
@@ -1403,6 +1402,8 @@ html[data-panel][data-mock="true"] body::before {
 /* 连接表格：列多、内容长，固定布局 + nowrap，避免表头折行与时长被裁切 */
 .table-wrap .table {
   table-layout: fixed;
+  /* 七列固定宽度合计 788px：窄窗口（960 单列）下让表格横向滚动，不把域名列压成两个字符 */
+  min-width: 788px;
 }
 
 .table-wrap .table th,
