@@ -1,6 +1,6 @@
-// 通用原语：只拼装 ui.css 的语义 class，不写死颜色/尺寸。
-// 页面里凡是「卡片 / 指标 / 标签 / 空态 / 页头」都从这里取，保证视觉一致。
-import { useId, type ButtonHTMLAttributes, type ReactNode } from "react";
+// 通用原语 v0.4（近单色）：只拼装 ui.css 的语义 class，不写死颜色/尺寸。
+// 页面里凡是「卡片 / 指标条 / 胶囊 / 空态 / 页头」都从这里取，保证视觉一致。
+import { type ButtonHTMLAttributes, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, ArrowDown, ArrowUp, RotateCw } from "lucide-react";
 import { cx, delayTone, formatRateParts } from "@/lib/format";
@@ -17,7 +17,7 @@ interface CardProps {
   bodyClassName?: string;
   /** 无 header 时的紧凑内边距 */
   tight?: boolean;
-  /** 极光描边（hero / 当前节点） */
+  /** @deprecated 极光描边已移除，保留 prop 仅为兼容；等价于强一档描边 */
   lit?: boolean;
   /** hover 反馈（可点击卡片） */
   interactive?: boolean;
@@ -41,8 +41,38 @@ export function Card({ title, subtitle, action, children, className, bodyClassNa
   );
 }
 
+/* ------------------------------------------------------------ 指标条 */
+
+/** 指标条容器：单卡多格，格子之间只有发丝线。 */
+export function StatStrip({ children, className }: { children: ReactNode; className?: string }) {
+  return <div className={cx("stat-strip", className)}>{children}</div>;
+}
+
+interface StatProps {
+  label: ReactNode;
+  value: ReactNode;
+  unit?: string;
+  foot?: ReactNode;
+  className?: string;
+}
+
+/** 指标条里的一格：小标签 + 等宽数值 + 可选脚注。 */
+export function Stat({ label, value, unit, foot, className }: StatProps) {
+  return (
+    <div className={cx("stat", className)}>
+      <span className="stat-label">{label}</span>
+      <span className="stat-value">
+        {value}
+        {unit && <span className="stat-unit">{unit}</span>}
+      </span>
+      {foot != null && <span className="stat-foot">{foot}</span>}
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ 指标 */
 
+/** @deprecated 新页面请用 StatStrip + Stat；这里保留无卡片样式兜底。 */
 interface MetricProps {
   label: string;
   value: ReactNode;
@@ -68,19 +98,28 @@ export function Metric({ label, value, unit, icon: Icon, foot, className }: Metr
   );
 }
 
-/* -------------------------------------------------------------- 状态光球 */
+/* -------------------------------------------------------------- 状态圆点 */
 
+export type StatusTone = "ok" | "warn" | "danger" | "accent" | "muted";
 export type OrbState = "online" | "offline" | "error" | "connecting";
 
-export function StateOrb({ state = "online", size = "md" }: { state?: OrbState; size?: "sm" | "md" | "lg" }) {
+/** 6px 状态圆点：静态，不带光晕/呼吸动画。 */
+export function StatusDot({ tone = "muted", size = "md" }: { tone?: StatusTone; size?: "sm" | "md" }) {
   return (
     <span
-      className="state-orb"
-      data-state={state === "online" ? undefined : state}
-      data-size={size === "md" ? undefined : size}
+      className="dot"
+      data-tone={tone === "muted" ? undefined : tone}
+      style={size === "sm" ? { width: 5, height: 5 } : undefined}
       aria-hidden="true"
     />
   );
+}
+
+/** @deprecated 发光球已废弃，等价于 StatusDot。 */
+export function StateOrb({ state = "online" }: { state?: OrbState; size?: "sm" | "md" | "lg" }) {
+  const tone: StatusTone =
+    state === "online" ? "ok" : state === "connecting" ? "accent" : state === "error" ? "danger" : "muted";
+  return <StatusDot tone={tone} />;
 }
 
 /* ---------------------------------------------------------------- 速率 */
@@ -93,7 +132,7 @@ interface RateNumberProps {
   icon?: boolean;
 }
 
-/** 单个方向的速率：↑/↓ + 数值 + 单位（数字等宽，避免跳动）。 */
+/** 单个方向的速率：↑/↓ + 数值 + 单位（等宽数字，避免跳动）。 */
 export function RateNumber({ value, direction, label, size = "md", icon = true }: RateNumberProps) {
   const parts = formatRateParts(value);
   const Icon = direction === "up" ? ArrowUp : ArrowDown;
@@ -174,16 +213,27 @@ interface SparklineProps {
   className?: string;
 }
 
-export function Sparkline({ data, width = 132, height = 34, tone = "down", fill = true, className }: SparklineProps) {
-  const gid = useId().replace(/:/g, "");
+export function Sparkline({ data, width = 132, height = 34, tone = "down", fill = false, className }: SparklineProps) {
   const values = data.length > 1 ? data : [0, 0];
-  const max = Math.max(...values, 1);
+  /*
+   * 34px 高的迷你曲线只画线、不画面积：面积从 0 起填会把整个框涂成实心色带，
+   * 从 min 起填又会让 ±10% 的小波动被放大成「心跳异常」。领域取 min/max 各留
+   * 20% 余量，形状信息就够用了；数据完全水平时画中线。
+   */
+  const max = Math.max(...values);
+  const min = Math.min(...values);
+  const flat = max - min <= Math.max(max, 1) * 0.002;
+  const pad = flat ? Math.max(max, 1) * 0.5 : (max - min) * 0.2;
+  const hi = max + pad;
+  const lo = Math.max(0, min - pad);
+  const range = hi - lo || 1;
   const stepX = width / Math.max(values.length - 1, 1);
-  const y = (v: number) => height - (Math.max(v, 0) / max) * (height - 2) - 1;
+  const y = (v: number) => height - ((Math.max(v, 0) - lo) / range) * (height - 2) - 1;
   const line = values.map((v, i) => `${i === 0 ? "M" : "L"}${(i * stepX).toFixed(2)},${y(v).toFixed(2)}`).join(" ");
   const area = `${line} L${width},${height} L0,${height} Z`;
   const stroke = tone === "up" ? "var(--chart-up)" : tone === "accent" ? "var(--accent)" : "var(--chart-down)";
-  const fillColor = tone === "up" ? "var(--chart-up)" : tone === "accent" ? "var(--accent)" : "var(--chart-down)";
+  const fillColor =
+    tone === "up" ? "var(--chart-fill-up)" : tone === "accent" ? "var(--accent-softer)" : "var(--chart-fill-down)";
 
   return (
     <svg
@@ -192,18 +242,13 @@ export function Sparkline({ data, width = 132, height = 34, tone = "down", fill 
       preserveAspectRatio="none"
       aria-hidden="true"
     >
-      <defs>
-        <linearGradient id={`spark-${gid}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={fillColor} stopOpacity="0.26" />
-          <stop offset="100%" stopColor={fillColor} stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      {fill && <path d={area} fill={`url(#spark-${gid})`} />}
+      {/* 完全水平的数据不画面积，否则是一条能当矩形看的实心色带 */}
+      {fill && !flat && <path d={area} fill={fillColor} />}
       <path
         d={line}
         fill="none"
         stroke={stroke}
-        strokeWidth="1.5"
+        strokeWidth="1.25"
         strokeLinejoin="round"
         strokeLinecap="round"
         vectorEffect="non-scaling-stroke"
@@ -242,17 +287,18 @@ export function Switch({ checked, onChange, disabled, label, tone, className }: 
 /* -------------------------------------------------------------- 页头 */
 
 interface PageHeaderProps {
+  /** @deprecated 已移除英文 eyebrow 小标（去装饰化）；传了也不渲染 */
   eyebrow?: string;
   title: string;
   desc?: ReactNode;
   actions?: ReactNode;
 }
 
-export function PageHeader({ eyebrow, title, desc, actions }: PageHeaderProps) {
+/** 紧凑页头：标题与说明同一行，右侧动作。 */
+export function PageHeader({ title, desc, actions }: PageHeaderProps) {
   return (
     <header className="page-header">
       <div className="page-header-main">
-        {eyebrow && <div className="page-eyebrow">{eyebrow}</div>}
         <h1 className="page-title">{title}</h1>
         {desc && <p className="page-desc">{desc}</p>}
       </div>
@@ -301,6 +347,7 @@ export function Segmented<T extends string | number>({ value, options, onChange,
 
 /* ------------------------------------------------------------- 状态条 */
 
+/** 行内「图标 + 标签 + 值」，无胶囊底色；用于状态摘要行。 */
 export function StatusChip({
   icon: Icon,
   label,

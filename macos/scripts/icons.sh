@@ -70,6 +70,18 @@ PY
   fi
 }
 
+# XML 合法性先验：注释里的 `--` 会让 Chrome 渲染出「error page」，而错误页不是黑图，
+# 非黑校验拦不住它，最后会拿一张错误页去生成 icns。这里先卡住。
+if [ -f "$SVG" ]; then
+  python3 - "$SVG" <<'PYXML'
+import sys, xml.etree.ElementTree as ET
+try:
+    ET.parse(sys.argv[1])
+except ET.ParseError as exc:
+    sys.exit(f"✘ {sys.argv[1]} 不是合法 SVG/XML：{exc}")
+PYXML
+fi
+
 if [ -f "$SVG" ]; then
   used=$(render_svg "$SVG" "$OUT" "$PX")
   verify_not_black "$OUT"

@@ -1,6 +1,6 @@
-// 手写 SVG 面积图：渐变面积 + 横向网格 + hover 十字线与数值提示。
+// 手写 SVG 面积图：扁平面积 + 横向网格 + hover 十字线与数值提示（v0.4 起无渐变）。
 // 不引图表库（不新增依赖），宽度由容器实测，坐标按像素绘制保证线条清晰。
-import { useId, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { cx } from "@/lib/format";
 import { useMeasure } from "@/lib/hooks";
 
@@ -24,7 +24,7 @@ interface AreaChartProps {
   /** 数值格式化（提示框） */
   formatValue: (value: number) => string;
   /** y 轴刻度格式化，默认与 formatValue 相同 */
-  formatAxis?: (value: number) => string;
+  formatAxis?: (value: number, max: number) => string;
   /** 时间轴格式化 */
   formatTime: (at: number) => string;
   /** 空态文案 */
@@ -40,11 +40,13 @@ const PAD = { top: 12, right: 10, bottom: 22, left: 48 };
 /** 把最大值抬到 1/2/5 × 10^k 的整刻度，避免 y 轴出现 6.37 MB 这种刻度。 */
 function niceCeil(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 1;
-  // 轴标签用 formatBytes（1024 进制），所以上限也按 1/2/4/8 × 2^k 取整，
+  // 轴标签用 formatBytes（1024 进制），所以上限也按 1/1.5/2/3/4/6/8 × 2^k 取整，
   // 否则会出现「轴顶 4.8 MB、峰值 2.0 MB/s」这种看着自相矛盾的组合。
+  // 1.5/3/6 这几档是为了让 8.7 MB/s 的峰值落在 12 MB 轴顶（73%），
+  // 而不是被抬到 16 MB 让图上方空掉三分之一。
   const exp = Math.floor(Math.log2(value));
   const base = Math.pow(2, exp);
-  for (const step of [1, 2, 4, 8]) {
+  for (const step of [1, 1.5, 2, 3, 4, 6, 8]) {
     const candidate = step * base;
     if (candidate >= value) return candidate;
   }
@@ -71,7 +73,6 @@ export function AreaChart({
   className,
   gridLines = 4,
 }: AreaChartProps) {
-  const gid = useId().replace(/:/g, "");
   const [wrapRef, size] = useMeasure<HTMLDivElement>();
   const [hover, setHover] = useState<number | null>(null);
 
@@ -103,7 +104,7 @@ export function AreaChart({
     for (const point of pts) {
       for (const item of series) peak = Math.max(peak, point.values[item.key] ?? 0);
     }
-    return niceCeil(peak);
+    return niceCeil(peak * 1.06);
   }, [pts, series]);
 
   // 机器休眠会留下几小时到几天的空洞：超过 max(15 分钟, 3×中位间隔) 就断开，
@@ -204,15 +205,6 @@ export function AreaChart({
       {width > 0 && pts.length >= 2 ? (
         <>
           <svg className="chart-svg" width={width} height={height} role="img" aria-label={label ?? "流量趋势图"}>
-            <defs>
-              {series.map((item) => (
-                <linearGradient key={item.key} id={`area-${gid}-${item.key}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={toneFill(item.tone)} stopOpacity="1" />
-                  <stop offset="100%" stopColor={toneFill(item.tone)} stopOpacity="0" />
-                </linearGradient>
-              ))}
-            </defs>
-
             {/* 横向网格 + y 轴刻度 */}
             {ticks.map((tick, index) => {
               const y = yAt(tick);
@@ -220,7 +212,7 @@ export function AreaChart({
                 <g key={`grid-${index}`}>
                   <line x1={PAD.left} y1={y} x2={PAD.left + innerW} y2={y} stroke="var(--chart-grid)" strokeWidth="1" />
                   <text x={PAD.left - 8} y={y + 3.5} textAnchor="end" className="chart-axis-text">
-                    {(formatAxis ?? formatValue)(tick)}
+                    {(formatAxis ?? formatValue)(tick, max)}
                   </text>
                 </g>
               );
@@ -229,12 +221,12 @@ export function AreaChart({
             {/* 面积 + 折线（按休眠空洞分段，避免跨空洞连线） */}
             {paths.map((item) => (
               <g key={item.key}>
-                {item.area && <path d={item.area} fill={`url(#area-${gid}-${item.base})`} stroke="none" />}
+                {item.area && <path d={item.area} fill={toneFill(item.tone)} stroke="none" />}
                 <path
                   d={item.line}
                   fill="none"
                   stroke={toneColor(item.tone)}
-                  strokeWidth="1.6"
+                  strokeWidth="1.25"
                   strokeLinejoin="round"
                   strokeLinecap="round"
                 />
@@ -270,9 +262,9 @@ export function AreaChart({
                     cx={hoverX}
                     cy={yAt(hoverPoint.values[item.key] ?? 0)}
                     r="3"
-                    fill="var(--bg)"
+                    fill="var(--surface)"
                     stroke={toneColor(item.tone)}
-                    strokeWidth="1.6"
+                    strokeWidth="1.5"
                   />
                 ))}
               </g>

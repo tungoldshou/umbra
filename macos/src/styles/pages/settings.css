@@ -1,0 +1,75 @@
+/* 设置页：两列纵向堆叠（左=通用/连接，右=内核/助手/数据与更新/关于）。
+   分组动作行、关于块、页脚说明；不引入阴影、渐变或第二种强调色。 */
+
+.settings-page .grid-2 {
+  align-items: start;
+}
+
+/* 卡片底部的按钮行：上接最后一条设置项的发丝线。 */
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+}
+
+/* 关于：24px 单色描边品牌图形 + 名称版本。 */
+.about-block {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 8px;
+}
+
+.about-mark {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  color: var(--text-2);
+}
+
+.about-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.about-name {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.about-ver {
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.about-desc {
+  margin: 0;
+  padding-bottom: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+/* 页脚说明：一行 11.5px 弱化文本，不加卡片。 */
+.settings-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 2px;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-3);
+}
+
+.settings-foot svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}

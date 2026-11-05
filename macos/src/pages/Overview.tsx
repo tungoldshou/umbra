@@ -1,45 +1,51 @@
 // 概览：一眼看清「现在通不通、出口是谁、跑得多快、链路健康吗」。
-// 数据全部来自 data store；本页只做事件订阅（traffic/snapshot）与展示。
+// 数据全部来自 data store；实时快照 / 速率事件已由 App 全局订阅，本页只读，不重复订阅。
+import "@/styles/pages/overview.css";
+
 import { useMemo } from "react";
 import {
   AlertTriangle,
-  ArrowDownToLine,
-  ArrowUpFromLine,
+  ArrowRightLeft,
   CheckCircle2,
   Copy,
-  FolderOpen,
   Gauge,
+  Globe,
   Info,
   Power,
   RefreshCw,
   RotateCw,
-  Timer,
+  ShieldCheck,
   Wrench,
   XCircle,
 } from "lucide-react";
-import { backend } from "@/lib/backend";
-import { copyText, useBackendEvent } from "@/lib/hooks";
+import { copyText, useMeasure } from "@/lib/hooks";
 import { toastError, toastOk } from "@/lib/errors";
-import { PRIV_LABEL, powerAction } from "@/lib/actions";
-import { cx, formatBytes, formatDuration, formatRate, formatTimeShort } from "@/lib/format";
+import { powerAction } from "@/lib/actions";
+import { byteAxisLabel, cx, formatBytes, formatCount, formatDuration, formatRate, formatTimeShort, sumCounterDeltas } from "@/lib/format";
 import { useDataStore } from "@/stores/data";
 import { useUiStore } from "@/stores/ui";
 import type { DoctorCheck } from "@/lib/types";
 import {
   Card,
   DelayPill,
+  EmptyState,
   ErrorState,
-  Metric,
+  IconButton,
   PageHeader,
   RateNumber,
-  SectionHead,
   Skeleton,
   Sparkline,
-  StateOrb,
+  Stat,
+  StatStrip,
   StatusChip,
+  StatusDot,
 } from "@/components/primitives";
-import { AreaChart, type AreaChartPoint, type AreaChartSeries } from "@/components/charts";
-import { NodeRow } from "@/components/NodeRow";
+import {
+  AreaChart,
+  ChartLegend,
+  type AreaChartPoint,
+  type AreaChartSeries,
+} from "@/components/charts";
 
 const SERIES: AreaChartSeries[] = [
   { key: "down", label: "下行", tone: "down" },
@@ -67,11 +73,49 @@ function checkIcon(level: DoctorCheck["level"]) {
   }
 }
 
+/** 把 "537 GB" 拆成数值与单位，让统计条里的单位小一号弱化。 */
+function bytesParts(bytes: number): { value: string; unit: string } {
+  const text = formatBytes(bytes);
+  const cut = text.lastIndexOf(" ");
+  if (cut < 0) return { value: text, unit: "" };
+  return { value: text.slice(0, cut), unit: text.slice(cut + 1) };
+}
+
+/** 24 小时流量卡：图表高度由卡片实际高度决定，所以 useMeasure 必须和图表同生共死。 */
+function FlowChart({ points, subtitle, emptyHint }: { points: AreaChartPoint[]; subtitle: string; emptyHint: string }) {
+  const [chartRef, chartSize] = useMeasure<HTMLDivElement>();
+  const chartHeight = Math.max(Math.round(chartSize.height), 200);
+
+  return (
+    <Card
+      title="24 小时流量"
+      subtitle={subtitle}
+      action={<ChartLegend series={SERIES} />}
+      className="fill"
+      bodyClassName="ov-chart-body"
+    >
+      <div className="ov-chart" ref={chartRef}>
+        <AreaChart
+          points={points}
+          series={SERIES}
+          height={chartHeight}
+          formatValue={formatRate}
+          formatAxis={byteAxisLabel}
+          formatTime={(at) => formatTimeShort(new Date(at).toISOString())}
+          emptyHint={emptyHint}
+          label="24 小时流量趋势：下行与上行"
+        />
+      </div>
+    </Card>
+  );
+}
+
 export function OverviewPage() {
   const snapshot = useDataStore((state) => state.snapshot);
   const snapshotStatus = useDataStore((state) => state.snapshotStatus);
   const nodes = useDataStore((state) => state.nodes);
   const delays = useDataStore((state) => state.delays);
+  const testing = useDataStore((state) => state.testing);
   const rates = useDataStore((state) => state.rates);
   const rateHistory = useDataStore((state) => state.rateHistory);
   const traffic = useDataStore((state) => state.traffic);
@@ -79,24 +123,19 @@ export function OverviewPage() {
   const doctor = useDataStore((state) => state.doctor);
   const doctorStatus = useDataStore((state) => state.doctorStatus);
   const busy = useDataStore((state) => state.busy);
-  const boot = useDataStore((state) => state.boot);
 
-  const applyRates = useDataStore((state) => state.applyRates);
-  const applySnapshot = useDataStore((state) => state.applySnapshot);
   const runPriv = useDataStore((state) => state.runPriv);
   const testNodes = useDataStore((state) => state.testNodes);
-  const switchNode = useDataStore((state) => state.switchNode);
   const loadTraffic = useDataStore((state) => state.loadTraffic);
   const loadDoctor = useDataStore((state) => state.loadDoctor);
   const navigate = useUiStore((state) => state.navigate);
 
-  // 实时速率 + 状态推送（1s / 3s 由后端节流，这里只负责落地）
-  useBackendEvent("traffic", applyRates);
-  useBackendEvent("snapshot", applySnapshot);
-
   const running = snapshot?.running ?? false;
-  const activeNode = nodes?.nodes.find((node) => node.name === nodes.active) ?? null;
-  const activeDelay = nodes?.active ? (delays[nodes.active] ?? null) : null;
+  const helper = snapshot?.helper ?? null;
+  const activeName = nodes?.active ?? snapshot?.active ?? null;
+  const activeNode = nodes?.nodes.find((node) => node.name === activeName) ?? null;
+  const activeType = activeNode?.type ?? snapshot?.active_type ?? null;
+  const activeDelay = activeName ? (delays[activeName] ?? null) : null;
 
   const samples = useMemo(
     () => [...traffic].sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime()),
@@ -113,18 +152,30 @@ export function OverviewPage() {
   );
 
   const stats = useMemo(() => {
-    if (samples.length === 0) return { downTotal: 0, upTotal: 0, peakDown: 0, peakUp: 0, avgDown: 0 };
-    const first = samples[0];
+    if (samples.length === 0) {
+      return {
+        downTotal: 0,
+        upTotal: 0,
+        peakDown: 0,
+        peakUp: 0,
+        avgDown: 0,
+        avgUp: 0,
+        conns: null as number | null,
+        peakConns: 0,
+      };
+    }
     const last = samples[samples.length - 1];
-    const peakDown = Math.max(...samples.map((sample) => sample.down_rate));
-    const peakUp = Math.max(...samples.map((sample) => sample.up_rate));
-    const avgDown = samples.reduce((sum, sample) => sum + sample.down_rate, 0) / samples.length;
+    // 内核重启会让累计计数器归零，逐段累加比 last - first 可靠（见 sumCounterDeltas）
+    const totals = sumCounterDeltas(samples);
     return {
-      downTotal: Math.max(0, last.down - first.down),
-      upTotal: Math.max(0, last.up - first.up),
-      peakDown,
-      peakUp,
-      avgDown,
+      downTotal: totals.down,
+      upTotal: totals.up,
+      peakDown: Math.max(...samples.map((sample) => sample.down_rate)),
+      peakUp: Math.max(...samples.map((sample) => sample.up_rate)),
+      avgDown: samples.reduce((sum, sample) => sum + sample.down_rate, 0) / samples.length,
+      avgUp: samples.reduce((sum, sample) => sum + sample.up_rate, 0) / samples.length,
+      conns: last.conns,
+      peakConns: Math.max(...samples.map((sample) => sample.conns)),
     };
   }, [samples]);
 
@@ -134,21 +185,42 @@ export function OverviewPage() {
     return Math.round(values.reduce((sum, value) => sum + value, 0) / values.length);
   }, [delays]);
 
-  const recentNodes = useMemo(() => {
-    if (!nodes) return [];
-    const list = [...nodes.nodes];
-    list.sort((a, b) => {
-      if (a.name === nodes.active) return -1;
-      if (b.name === nodes.active) return 1;
-      if (a.disabled !== b.disabled) return a.disabled ? 1 : -1;
-      return (delays[a.name] ?? Number.MAX_SAFE_INTEGER) - (delays[b.name] ?? Number.MAX_SAFE_INTEGER);
-    });
-    return list.slice(0, 4);
-  }, [nodes, delays]);
-
   const sparkData = useMemo(() => rateHistory.map((point) => point.down), [rateHistory]);
 
-  const orbState = !snapshot ? "offline" : running ? (snapshot.tun_ready ? "online" : "connecting") : "offline";
+  const sysproxyOn = snapshot
+    ? Object.entries(snapshot.sysproxy)
+        .filter(([, value]) => value.enabled)
+        .map(([name, value]) => ({ name, server: value.server, port: value.port }))
+    : [];
+
+  // 内核停止时 TUN / DNS 都不再由内核接管，别让 chips 与顶栏「TUN 未就绪」自相矛盾
+  const tunValue = !running
+    ? "未运行"
+    : (snapshot?.tun_iface ?? (snapshot?.tun_enabled ? "已启用" : "未启用"));
+  const tunTone = !running ? "off" : snapshot?.tun_ready ? "ok" : snapshot?.tun_enabled ? "warn" : "off";
+  const sysproxyValue =
+    sysproxyOn.length === 0
+      ? "未开启"
+      : sysproxyOn.length === 1
+        ? sysproxyOn[0].name
+        : `${sysproxyOn[0].name} 等 ${sysproxyOn.length} 个`;
+  const dnsValue = !running
+    ? "未接管"
+    : snapshot?.dns.length
+      ? `加密 · ${snapshot.dns.length} 个上游`
+      : "系统默认";
+  const dnsTone = !running
+    ? "off"
+    : snapshot?.dns_misconfigured.length
+      ? "warn"
+      : snapshot?.dns.length
+        ? "ok"
+        : "off";
+  const helperValue = helper ? (helper.running ? "就绪" : helper.installed ? "已安装未运行" : "未安装") : "未安装";
+  const helperTone = helper?.running ? "ok" : helper?.installed ? "warn" : "off";
+
+  const downBytes = bytesParts(stats.downTotal);
+  const upBytes = bytesParts(stats.upTotal);
 
   const handlePower = () => {
     void runPriv(powerAction(running));
@@ -162,48 +234,179 @@ export function OverviewPage() {
     else toastError({ code: "clipboard", message: "复制失败", hint: "请手动复制 " + address });
   };
 
-  const handleOpenLogs = async () => {
-    try {
-      await backend.openLogFolder();
-    } catch (error) {
-      toastError(error, "无法打开日志目录");
-    }
-  };
-
   if (snapshotStatus === "loading" && !snapshot) {
     return (
-      <div className="page-body">
-        <PageHeader eyebrow="OVERVIEW" title="概览" desc="正在读取运行状态…" />
-        <Skeleton rows={4} />
+      <div className="page-body overview-page">
+        <PageHeader title="概览" desc="正在读取运行状态…" />
+        <Skeleton rows={5} />
       </div>
     );
   }
 
   if (snapshotStatus === "error" && !snapshot) {
     return (
-      <div className="page-body">
-        <PageHeader eyebrow="OVERVIEW" title="概览" />
-        <ErrorState message="无法读取运行状态，请确认内核与特权助手是否正常。" onRetry={() => void useDataStore.getState().loadSnapshot()} />
+      <div className="page-body overview-page">
+        <PageHeader title="概览" />
+        <ErrorState
+          message="无法读取运行状态，请确认内核与特权助手是否正常。"
+          onRetry={() => void useDataStore.getState().loadSnapshot()}
+        />
       </div>
     );
   }
 
   return (
-    <div className="page-body">
+    <div className="page-body fill overview-page">
       <PageHeader
-        eyebrow="OVERVIEW"
         title="概览"
-        desc="实时出口、链路质量与近 24 小时流量。数据每秒刷新，切页自动退订。"
+        desc={
+          !snapshot
+            ? "正在读取运行状态…"
+            : running
+              ? `运行中 · 出口 ${activeName ?? "—"} · ${activeType ?? "未知类型"}`
+              : "已停止 · 启动后自动接管 TUN 与系统代理"
+        }
         actions={
           <>
-            <button type="button" className="btn" onClick={() => void testNodes()} disabled={busy != null}>
+            <button type="button" className="btn" onClick={() => void testNodes()} disabled={busy != null || testing}>
               <Gauge aria-hidden="true" />
               测速
             </button>
-            <button type="button" className="btn" onClick={() => void loadTraffic(24)} disabled={trafficStatus === "loading"}>
-              <RefreshCw aria-hidden="true" />
-              刷新
-            </button>
+            <IconButton
+              icon={RefreshCw}
+              label="刷新流量"
+              onClick={() => void loadTraffic(24)}
+              disabled={trafficStatus === "loading"}
+            />
+          </>
+        }
+      />
+
+      {/* ------------------------------------------------------ 状态卡 */}
+      <Card bodyClassName="ov-status">
+        <div className="ov-status-row">
+          <div className="ov-state">
+            <div className="ov-state-line">
+              <StatusDot tone={running ? (snapshot?.tun_ready ? "ok" : "warn") : "muted"} />
+              <span className="ov-state-title">{running ? "运行中" : "已停止"}</span>
+              <span className="ov-state-meta">
+                {running ? `已运行 ${formatDuration(snapshot?.uptime_sec ?? null)}` : "内核未运行"}
+              </span>
+            </div>
+            <div className="ov-state-sub">
+              {running && snapshot ? (
+                <>
+                  <span className="truncate">
+                    PID {snapshot.pid ?? "—"} · 端口 {snapshot.port ?? "—"}
+                  </span>
+                  <IconButton
+                    icon={Copy}
+                    label="复制代理地址"
+                    className="ov-copy"
+                    onClick={() => void handleCopy()}
+                  />
+                </>
+              ) : (
+                <span className="ov-state-hint">启动后自动接管 TUN 与系统代理</span>
+              )}
+            </div>
+          </div>
+
+          <div className="ov-exit">
+            <span className="ov-label">当前出口</span>
+            <div className="ov-exit-line">
+              <b className="ov-exit-name" data-muted={activeName ? "false" : "true"} title={activeName ?? undefined}>
+                {activeName ?? "未选择节点"}
+              </b>
+              <span className="ov-exit-meta">
+                {activeType ?? "—"}
+                <span aria-hidden="true">·</span>
+                <DelayPill delay={activeDelay} pending={testing} title="当前出口延迟" />
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => navigate("nodes")}
+                title="前往节点页切换出口"
+              >
+                <ArrowRightLeft aria-hidden="true" />
+                切换
+              </button>
+            </div>
+          </div>
+
+          <div className="ov-rates">
+            <div className="rate-pair">
+              <RateNumber direction="down" value={rates.down} />
+              <RateNumber direction="up" value={rates.up} />
+            </div>
+            <div className="ov-spark">
+              <span className="ov-label">近 60 秒下行</span>
+              <div className="ov-spark-plot">
+                <Sparkline data={sparkData} width={128} height={26} tone="down" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="ov-status-row ov-status-row2">
+          <div className="status-chips">
+            <StatusChip
+              icon={Wrench}
+              label="TUN"
+              value={tunValue}
+              tone={tunTone}
+              title={snapshot?.tun_iface ? `TUN 接口 ${snapshot.tun_iface}` : "TUN 未就绪"}
+            />
+            <StatusChip
+              icon={Globe}
+              label="系统代理"
+              value={sysproxyValue}
+              tone={sysproxyOn.length ? "ok" : "off"}
+              title={
+                sysproxyOn.length
+                  ? sysproxyOn.map((item) => `${item.name} · ${item.server}:${item.port}`).join("\n")
+                  : "系统代理未开启"
+              }
+            />
+            <StatusChip
+              icon={Info}
+              label="DNS"
+              value={dnsValue}
+              tone={dnsTone}
+              title={
+                snapshot
+                  ? [
+                      snapshot.dns.length ? `DoH：${snapshot.dns.join("\n")}` : "系统默认 DNS",
+                      snapshot.dns_misconfigured.length
+                        ? `异常：${snapshot.dns_misconfigured.join(", ")}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join("\n")
+                  : undefined
+              }
+            />
+            <StatusChip
+              icon={ShieldCheck}
+              label="特权助手"
+              value={helperValue}
+              tone={helperTone}
+              title={helper?.version ? `特权助手 v${helper.version}` : (helper?.error ?? "特权助手状态未知")}
+            />
+          </div>
+          <div className="ov-status-actions">
+            {running && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void runPriv("restartTun")}
+                disabled={busy != null}
+              >
+                <RotateCw aria-hidden="true" />
+                重启
+              </button>
+            )}
             <button
               type="button"
               className={cx("btn", running ? "btn-danger" : "btn-primary")}
@@ -211,294 +414,122 @@ export function OverviewPage() {
               disabled={busy != null}
             >
               <Power aria-hidden="true" />
-              {running ? "停止内核" : "启动内核"}
+              {running ? "停止" : "启动"}
             </button>
-          </>
-        }
-      />
-
-      {/* ---------------------------------------------------------- hero */}
-      <section className="card card-lit hero">
-        <div className="hero-status">
-          <StateOrb state={orbState} size="lg" />
-          <div className="hero-status-main">
-            <div className="hero-title">
-              {running ? "代理运行中" : "代理已停止"}
-              <span className={cx("pill", running ? "pill-ok" : "pill-muted")}>
-                <span className={running ? "dot dot-live" : "dot"} />
-                {running ? "ONLINE" : "OFFLINE"}
-              </span>
-            </div>
-            <div className="hero-sub">
-              {running ? (
-                <>
-                  已运行 <b className="mono">{formatDuration(snapshot?.uptime_sec ?? null)}</b>
-                  {snapshot?.pid ? <span className="mono"> · PID {snapshot.pid}</span> : null}
-                  {snapshot?.port ? <span className="mono"> · 端口 {snapshot.port}</span> : null}
-                </>
-              ) : (
-                <>内核未运行，启动后自动接管 TUN 与系统代理。</>
-              )}
-            </div>
-            <div className="status-chips">
-              <StatusChip
-                icon={Power}
-                label="出口"
-                value={activeNode ? activeNode.name : "—"}
-                tone={activeNode ? "ok" : "off"}
-                title={activeNode ? [activeNode.name, snapshot?.active_server].filter(Boolean).join(" · ") : undefined}
-              />
-              <span className="status-chip" title="当前节点延迟">
-                <Timer aria-hidden="true" />
-                <span>延迟</span>
-                <DelayPill delay={activeDelay} />
-              </span>
-              <StatusChip
-                icon={Wrench}
-                label="TUN"
-                value={snapshot?.tun_iface ?? (snapshot?.tun_enabled ? "已启用" : "未启用")}
-                tone={snapshot?.tun_ready ? "ok" : snapshot?.tun_enabled ? "warn" : "off"}
-                title={snapshot?.tun_ready ? "TUN 已就绪" : "TUN 未就绪"}
-              />
-              <StatusChip
-                icon={Info}
-                label="DNS"
-                value={snapshot?.dns.length ? `加密 · ${snapshot.dns.length} 个上游` : "系统默认"}
-                tone={snapshot?.dns_misconfigured.length ? "warn" : snapshot?.dns.length ? "ok" : "off"}
-                title={
-                  snapshot
-                    ? [
-                        snapshot.dns.length ? `DoH：${snapshot.dns.join("\n")}` : "系统默认 DNS",
-                        snapshot.dns_misconfigured.length ? `异常：${snapshot.dns_misconfigured.join(", ")}` : "",
-                      ]
-                        .filter(Boolean)
-                        .join("\n")
-                    : undefined
-                }
-              />
-            </div>
           </div>
         </div>
+      </Card>
 
-        <div className="hero-rates">
-          <div className="rate-pair">
-            <RateNumber direction="down" value={rates.down} size="lg" />
-            <RateNumber direction="up" value={rates.up} size="lg" />
-          </div>
-          <div className="hero-spark">
-            <div className="hero-spark-hd">
-              <span>近 60 秒下行</span>
-              <span className="mono">{formatRate(stats.avgDown)}</span>
-            </div>
-            <Sparkline data={sparkData} width={200} height={52} tone="down" />
-          </div>
-        </div>
-
-        <div className="hero-actions">
-          <button
-            type="button"
-            className={cx("btn", running ? "btn-danger" : "btn-primary", "btn-lg")}
-            onClick={handlePower}
-            disabled={busy != null}
-          >
-            <Power aria-hidden="true" />
-            {running ? "停止" : "启动"}
-          </button>
-          <button
-            type="button"
-            className="btn btn-lg"
-            onClick={() => void runPriv(running ? "restartTun" : "start")}
-            disabled={busy != null}
-          >
-            <RotateCw aria-hidden="true" />
-            {running ? "重启" : "启动 TUN"}
-          </button>
-          <button type="button" className="btn btn-lg" onClick={handleCopy} disabled={!snapshot}>
-            <Copy aria-hidden="true" />
-            复制代理地址
-          </button>
-        </div>
-      </section>
-
-      {/* -------------------------------------------------------- metrics */}
-      <div className="metric-grid">
-        <Metric
-          icon={ArrowDownToLine}
+      {/* ------------------------------------------------------ 指标条 */}
+      <StatStrip>
+        <Stat
           label="24 小时下行"
-          value={formatBytes(stats.downTotal)}
-          foot={<span className="mono">峰值 {formatRate(stats.peakDown)}</span>}
+          value={downBytes.value}
+          unit={downBytes.unit}
+          foot={`峰值 ${formatRate(stats.peakDown)}`}
         />
-        <Metric
-          icon={ArrowUpFromLine}
+        <Stat
           label="24 小时上行"
-          value={formatBytes(stats.upTotal)}
-          foot={<span className="mono">峰值 {formatRate(stats.peakUp)}</span>}
+          value={upBytes.value}
+          unit={upBytes.unit}
+          foot={`峰值 ${formatRate(stats.peakUp)}`}
         />
-        <Metric
-          icon={Gauge}
+        <Stat
           label="平均延迟"
           value={avgDelay == null ? "—" : String(avgDelay)}
           unit={avgDelay == null ? undefined : "ms"}
           foot={
             <span>
-              当前 <DelayPill delay={activeDelay} />
+              当前 <DelayPill delay={activeDelay} pending={testing} />
             </span>
           }
         />
-        <Metric
-          icon={Timer}
+        <Stat
+          label="连接数"
+          value={stats.conns == null ? "—" : formatCount(stats.conns)}
+          unit={stats.conns == null ? undefined : "个"}
+          foot={stats.conns == null ? "暂无采样" : `峰值 ${formatCount(stats.peakConns)} 个`}
+        />
+        <Stat
           label="运行时长"
-          value={running ? formatDuration(snapshot?.uptime_sec ?? null) : "未运行"}
-          foot={<span className="mono">更新于 {snapshot ? formatTimeShort(new Date(snapshot.updated_at * 1000).toISOString()) : "—"}</span>}
+          value={running ? formatDuration(snapshot?.uptime_sec ?? null) : "—"}
+          foot={
+            running && snapshot
+              ? `更新于 ${formatTimeShort(new Date(snapshot.updated_at * 1000).toISOString())}`
+              : "内核未运行"
+          }
         />
-      </div>
+      </StatStrip>
 
-      {/* ----------------------------------------------------- 图表 + 节点 */}
-      <div className="grid-2-1">
-        <Card
-          title="24 小时流量"
-          subtitle={`下行均值 ${formatRate(stats.avgDown)} · 采样 ${traffic.length} 个点`}
-          action={
-            <span className="chart-legend">
-              {SERIES.map((item) => (
-                <span key={item.key} className="chart-legend-item">
-                  <span
-                    className="chart-legend-dot"
-                    style={{ background: item.tone === "up" ? "var(--chart-up)" : "var(--chart-down)" }}
-                  />
-                  <span className="chart-legend-label">{item.label}</span>
-                </span>
-              ))}
-            </span>
-          }
-        >
-          <AreaChart
-            points={points}
-            series={SERIES}
-            height={216}
-            formatValue={formatRate}
-            formatAxis={formatBytes}
-            formatTime={(at) => formatTimeShort(new Date(at).toISOString())}
-            emptyHint={trafficStatus === "loading" ? "正在读取流量历史…" : "暂无流量采样"}
-            label="24 小时流量趋势：下行与上行"
-          />
-        </Card>
+      {/* ------------------------------------------------ 24h 流量 + 体检 */}
+      <div className="grid-2-1 fill">
+        <FlowChart
+          points={points}
+          subtitle={`均值 ↓${formatRate(stats.avgDown)} ↑${formatRate(stats.avgUp)} · ${samples.length} 采样点`}
+          emptyHint={trafficStatus === "loading" ? "正在读取流量历史…" : "暂无流量采样"}
+        />
 
         <Card
-          title="节点"
-          subtitle={nodes ? `${nodes.nodes.length} 个节点 · 当前 ${nodes.active ?? "无"}` : "读取中…"}
-          action={
-            <button type="button" className="btn btn-sm btn-ghost" onClick={() => navigate("nodes")}>
-              全部节点
-            </button>
-          }
-        >
-          {recentNodes.length === 0 ? (
-            <Skeleton rows={4} />
-          ) : (
-            <div className="row-list node-list-compact">
-              {recentNodes.map((node) => (
-                <NodeRow
-                  key={node.name}
-                  node={node}
-                  active={node.name === nodes?.active}
-                  delay={delays[node.name] ?? null}
-                  busy={busy != null}
-                  onSwitch={() => void switchNode(node.name)}
-                />
-              ))}
-            </div>
-          )}
-        </Card>
-      </div>
-
-      {/* --------------------------------------------------- 体检 + 操作条 */}
-      <div className="grid-2">
-        <Card
-          title="体检摘要"
-          subtitle={doctor ? (doctor.ok ? "未发现需要处理的问题" : `${doctor.problems.length} 项待处理`) : "读取中…"}
-          action={
-            <button type="button" className="btn btn-sm" onClick={() => void loadDoctor()} disabled={doctorStatus === "loading"}>
-              <RefreshCw aria-hidden="true" />
-              重跑
-            </button>
+          className="ov-doctor-card fill"
+          bodyClassName="ov-doctor-body"
+          title="体检"
+          subtitle={
+            doctor
+              ? doctor.ok
+                ? "未发现异常"
+                : `${doctor.problems.length} 项待处理`
+              : doctorStatus === "loading"
+                ? "正在体检…"
+                : "暂无体检数据"
           }
         >
           {doctorStatus === "loading" && !doctor ? (
-            <Skeleton rows={4} />
-          ) : doctor ? (
-            <div className="check-list">
-              {doctor.checks.slice(0, 5).map((check, index) => {
-                const Icon = checkIcon(check.level);
-                return (
-                  <div key={index} className="check-row" data-level={check.level}>
-                    <span className="check-icon" data-level={check.level}>
-                      <Icon aria-hidden="true" />
-                    </span>
-                    <span className="sr-only">{CHECK_LEVEL_LABEL[check.level] ?? "提示"}：</span>
-                    <span>{check.message}</span>
-                  </div>
-                );
-              })}
-              {doctor.fixable.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void runPriv("doctorFix")}
-                  disabled={busy != null}
-                >
-                  <Wrench aria-hidden="true" />
-                  一键修复 {doctor.fixable.length} 项
-                </button>
-              )}
+            <div className="ov-doctor-list">
+              <Skeleton rows={5} />
             </div>
+          ) : doctor ? (
+            doctor.checks.length === 0 ? (
+              <div className="ov-doctor-list">
+                <EmptyState icon={Info} title="暂无体检项" description="可点击右下角重新体检。" />
+              </div>
+            ) : (
+              <div className="ov-doctor-list">
+                {doctor.checks.map((check, index) => {
+                  const Icon = checkIcon(check.level);
+                  return (
+                    <div key={index} className="check-row" data-level={check.level}>
+                      <span className="check-icon" data-level={check.level}>
+                        <Icon aria-hidden="true" />
+                      </span>
+                      <span className="sr-only">{CHECK_LEVEL_LABEL[check.level] ?? "提示"}：</span>
+                      <span>{check.message}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            )
           ) : (
-            <ErrorState message="体检数据不可用" onRetry={() => void loadDoctor()} />
+            <div className="ov-doctor-list">
+              <ErrorState message="体检数据不可用" onRetry={() => void loadDoctor()} />
+            </div>
           )}
-        </Card>
-
-        <Card title="快捷操作" subtitle="常用动作，无需离开概览">
-          <div className="action-grid">
-            <button type="button" className="btn" onClick={() => void testNodes()} disabled={busy != null || !running}>
-              <Gauge aria-hidden="true" />
-              全部测速
-            </button>
+          <div className="ov-doctor-foot">
+            <span className="ov-doctor-hint">
+              {doctor
+                ? doctor.fixable.length
+                  ? `${doctor.fixable.length} 项可自动修复`
+                  : `共 ${doctor.checks.length} 项检查`
+                : "—"}
+            </span>
             <button
               type="button"
-              className="btn"
-              onClick={() => void runPriv("restart")}
-              disabled={busy != null || !running}
+              className="btn btn-sm btn-primary"
+              onClick={() => void runPriv("doctorFix")}
+              disabled={busy != null || doctorStatus === "loading"}
             >
-              <RotateCw aria-hidden="true" />
-              重启内核
-            </button>
-            <button type="button" className="btn" onClick={() => void runPriv("repair")} disabled={busy != null}>
               <Wrench aria-hidden="true" />
-              TUN 自救
+              体检并修复
             </button>
-            <button type="button" className="btn" onClick={handleOpenLogs}>
-              <FolderOpen aria-hidden="true" />
-              日志目录
-            </button>
-          </div>
-          <SectionHead title="当前状态" hint={busy ? (PRIV_LABEL[busy as keyof typeof PRIV_LABEL] ?? busy) : "空闲"} />
-          <div className="kv">
-            <span className="kv-k">内核版本</span>
-            <span className="kv-v">{snapshot?.core_version ?? "—"}</span>
-          </div>
-          <div className="kv">
-            <span className="kv-k">API 端口</span>
-            <span className="kv-v">{snapshot?.api_port ?? "—"}</span>
-          </div>
-          <div className="kv">
-            <span className="kv-k">特权助手</span>
-            <span className="kv-v">{snapshot?.helper.installed ? (snapshot.helper.running ? "已就绪" : "已安装未运行") : "未安装"}</span>
-          </div>
-          <div className="kv">
-            <span className="kv-k">轮询间隔</span>
-            <span className="kv-v">
-              快照 {boot?.settings.poll.snapshot ?? 3}s · 连接 {boot?.settings.poll.connections ?? 2}s
-            </span>
           </div>
         </Card>
       </div>

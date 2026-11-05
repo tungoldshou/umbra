@@ -1,0 +1,252 @@
+/* 分流规则页 v0.4：全宽探测 + 两张强制列表。
+ * 只有发丝线、灰阶与单蓝；不写死颜色，全部取 tokens.css。 */
+
+/* ============================================================ 探测卡 */
+
+.probe-toolbar > .input-group.probe-input {
+  flex: 0 0 420px;
+  max-width: 420px;
+}
+
+.probe-toolbar .btn-primary:disabled {
+  /* 禁用态统一转中性：空输入时不该留一颗半透明的蓝按钮。 */
+  opacity: 1;
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+.probe-totals {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.probe-totals .chip b {
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.probe-results {
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.probe-table td {
+  font-size: 11.5px;
+}
+
+.probe-table td.probe-cell-domain {
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.probe-rule {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+}
+
+.probe-rule-id {
+  color: var(--text-3);
+  flex: none;
+}
+
+.probe-rule-out {
+  color: var(--text-3);
+}
+
+.probe-rule-empty {
+  color: var(--text-3);
+}
+
+.probe-cell-verdict {
+  text-align: right;
+}
+
+.probe-cell-verdict .pill {
+  margin-left: auto;
+}
+
+.probe-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 17px;
+}
+
+.probe-empty svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+/* ============================================================ 强制列表 */
+
+.rule-hd-count {
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.rule-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rule-add-row > .input-group {
+  flex: 1;
+  min-width: 0;
+}
+
+.rule-add-row .btn {
+  flex: none;
+}
+
+.rule-list {
+  display: flex;
+  flex-direction: column;
+  margin: 8px -12px 0;
+  max-height: 232px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* 撑满版式：先给页面确定高度，列表卡才能拿到剩余空间；
+ * 否则域名一多，flex 的 auto 基会退化成内容高度，把整页撑高。 */
+.page-body.rules-page {
+  height: 100%;
+  min-height: 0;
+}
+
+.rules-page > .grid-2.fill {
+  /* 列表只有几条时不要硬撑到窗口底部：留白会变成卡内空洞。 */
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+/* 列表卡向下延伸到底部，列表在卡内滚动。 */
+.grid-2.fill > .card.fill > .card-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.rule-list.fill {
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: 232px;
+}
+
+.rule-note {
+  margin: 10px -12px 0;
+  padding: 8px 12px 0;
+  border-top: var(--hairline) solid var(--line-soft);
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-3);
+}
+
+.rule-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  min-width: 0;
+  padding: 0 12px;
+  border-bottom: var(--hairline) solid var(--line-soft);
+}
+
+.rule-item:last-child {
+  border-bottom: 0;
+}
+
+.rule-item:hover {
+  background: var(--hover);
+}
+
+.rule-domain {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rule-remove {
+  flex: none;
+  opacity: 0;
+  color: var(--text-3);
+}
+
+.rule-item:hover .rule-remove,
+.rule-item:focus-within .rule-remove {
+  opacity: 1;
+}
+
+.rule-empty {
+  margin-top: 8px;
+  padding: 10px 0 6px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 17px;
+}
+
+/* 清空确认弹窗里的说明 */
+.modal-note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* 判定顺序：把「为什么这样分流」摊开成一排，顺便给页面收个尾。 */
+.rule-order {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rule-order-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-md);
+}
+
+.rule-order-item b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rule-order-item span {
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-3);
+}

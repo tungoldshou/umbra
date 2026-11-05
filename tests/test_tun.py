@@ -15,6 +15,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 from importlib.machinery import SourceFileLoader
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1190,11 +1191,13 @@ check(pc.core_quarantined(_fake_core) is False, "非 macOS 上没有 quarantine 
 check(pc.core_notarized(_fake_core) is True, "非 macOS 上不判公证")
 pc.platform_os, pc.sh = _saved_pf
 
-print("\n[F33] reload：只换规则、不重启内核、不需要 root")
-_saved_reload = (pc.running_pid, pc.check_config, pc.api_put, pc.eff_api_port)
+print("\n[F33] reload：内核真支持才热重载；空实现必须明确报错，不能谎报成功")
+_saved_reload = (pc.running_pid, pc.check_config, pc.api_put, pc.api_get, pc.eff_api_port)
 isolate()
 pc.eff_api_port = lambda cfg=None: 11111
 _api_calls = []
+_probe = str(pc.RUNTIME / pc.RELOAD_PROBE_NAME)
+_real = str(pc.RUNTIME / "config.json")
 
 
 def fake_api_put(path, payload, api_port=None, timeout=6, secret=None):
@@ -1219,12 +1222,90 @@ try:
 except SystemExit:
     _exited = True
 check(_exited and _api_calls == [], "配置校验失败就不去动运行中的实例")
+
+# sing-box 1.12.x：PUT /configs 是空实现，连不存在的路径都回 204 → 必须明确失败
 pc.check_config = lambda cfg: (True, "")
-_j = pc.cmd_reload(pc.build_parser().parse_args(["reload", "--json"]))
-check(bool(_api_calls) and _api_calls[-1][0] == "/configs?force=true", "走 PUT /configs?force=true")
-check(_api_calls[-1][1] == {"path": str(pc.RUNTIME / "config.json")}, "重载带上 config.json 路径")
-check(_api_calls[-1][2] == 11111, "重载用 override 里的 api 端口")
-pc.running_pid, pc.check_config, pc.api_put, pc.eff_api_port = _saved_reload
+_so, _se = io.StringIO(), io.StringIO()
+_exited = False
+with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(_se):
+    try:
+        pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
+    except SystemExit:
+        _exited = True
+_text = _so.getvalue() + _se.getvalue()
+check(_exited, "空实现内核上 reload 非零退出（不再假成功）")
+check("不支持热重载" in _text and "重启内核" in _text, "报错说清「不支持」并给出重启办法")
+check("已热重载" not in _text, "绝不打印「已热重载」")
+check(_api_calls == [("/configs?force=true", {"path": _probe}, 11111)],
+      "只发了探测请求（一定不存在的路径），没对 config.json 发无意义的 PUT")
+
+_so = io.StringIO()
+_exited = False
+with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(io.StringIO()):
+    try:
+        pc.cmd_reload(pc.build_parser().parse_args(["reload", "--json"]))
+    except SystemExit:
+        _exited = True
+_j = json.loads(_so.getvalue().strip().splitlines()[-1])
+check(_exited and _j["ok"] is False and _j["reloaded"] is False and _j["reason"] == "noop",
+      "--json 模式下也如实回 ok=false / reason=noop")
+
+# 真实现：探测路径 4xx（读不到配置就拒绝），真实路径 204，/proxies 与配置一致
+_api_calls.clear()
+
+
+def fake_api_put_real(path, payload, api_port=None, timeout=6, secret=None):
+    _api_calls.append((path, payload, api_port))
+    if payload.get("path") == _probe:
+        raise urllib.error.HTTPError("probe", 400, "Bad Request", None, None)
+    return 204, ""
+
+
+def fake_api_get(path, api_port=None, timeout=4, secret=None):
+    names = [n["name"] for n in pc.enabled_nodes(pc.load_cfg())]
+    return {"proxies": {k: {"type": "x"} for k in names + ["proxy", "GLOBAL", "direct"]}}
+
+
+pc.api_put, pc.api_get = fake_api_put_real, fake_api_get
+_so = io.StringIO()
+with contextlib.redirect_stdout(_so):
+    pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
+check("已热重载" in _so.getvalue(), "真实现 + /proxies 复核一致 → 正常报告成功")
+check(_api_calls[0] == ("/configs?force=true", {"path": _probe}, 11111), "先探测内核能力")
+check(_api_calls[1] == ("/configs?force=true", {"path": _real}, 11111), "再用真 config.json 重载")
+
+pc.api_get = lambda path, api_port=None, timeout=4, secret=None: {
+    "proxies": {"proxy": {"type": "x"}, "GLOBAL": {"type": "x"}, "direct": {"type": "x"}}}
+_so, _se = io.StringIO(), io.StringIO()
+_exited = False
+with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(_se):
+    try:
+        pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
+    except SystemExit:
+        _exited = True
+check(_exited and "对不上" in (_so.getvalue() + _se.getvalue()),
+      "回了 2xx 但内核里的节点没换 → 照样判失败")
+pc.running_pid, pc.check_config, pc.api_put, pc.api_get, pc.eff_api_port = _saved_reload
+
+print("\n[F34] 改分流名单后：内核不支持热重载就如实提示，不再假称「已热重载」")
+_saved_dom = (pc.running_pid, pc.write_config, pc.hot_reload)
+isolate()
+pc.running_pid = lambda: 4242
+pc.write_config = lambda cfg: None
+pc.hot_reload = lambda cfg, api_port=None: ("noop", "")
+_so = io.StringIO()
+with contextlib.redirect_stdout(_so):
+    pc._after_domain_change(pc.argparse.Namespace(no_gen=False, restart=False), pc.load_cfg())
+_text = _so.getvalue()
+check("不支持热重载" in _text, "空实现内核：提示「不支持热重载」")
+check("已热重载，新规则立刻生效" not in _text, "不再打印「新规则立刻生效（内核没重启）」")
+check("重启内核" in _text, "给出重启内核的办法")
+pc.hot_reload = lambda cfg, api_port=None: ("ok", "")
+_so = io.StringIO()
+with contextlib.redirect_stdout(_so):
+    pc._after_domain_change(pc.argparse.Namespace(no_gen=False, restart=False), pc.load_cfg())
+check("已热重载，新规则立刻生效" in _so.getvalue(), "真实现内核：照常报告已热重载")
+pc.running_pid, pc.write_config, pc.hot_reload = _saved_dom
 
 # ---------------------------------------------------------------- 日志体积上限 / 唤醒自愈
 print("\n日志体积上限")
@@ -1259,6 +1340,12 @@ print("\n唤醒自愈")
 pc.CFG_PATH = _trim_tmp / "nodes.json"
 pc.CFG_PATH.write_text(REAL_NODES)
 _pc_wake_calls = []
+_saved_wake = (pc.hot_reload, pc.api_put, pc.check_config, pc.running_pid, pc.eff_api_port)
+
+
+def _fake_wake_reload(cfg, api_port=None):
+    _pc_wake_calls.append(("reload", api_port))
+    return "ok", ""
 
 
 def _fake_wake_api(path, payload, api_port=None, timeout=6, secret=None):
@@ -1266,19 +1353,33 @@ def _fake_wake_api(path, payload, api_port=None, timeout=6, secret=None):
     return 204, ""
 
 
+pc.hot_reload = _fake_wake_reload
 pc.api_put = _fake_wake_api
 pc.eff_api_port = lambda cfg=None: 11111
 pc.check_config = lambda cfg: (True, "")
 pc.running_pid = lambda: 4242
+
+# 空实现内核（sing-box 1.12.x）：必须如实跳过，不能假装"已重载传输层"
+pc.hot_reload = lambda cfg, api_port=None: ("noop", "")
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "120"]))
+_wake_noop = json.loads(_buf.getvalue().strip().splitlines()[-1])
+check(_wake_noop["reloaded"] is False and "不支持热重载" in _wake_noop["skipped"],
+      "内核不支持热重载时，wake 如实回 reloaded=false + 原因")
+check("已重载传输层" not in pc.LOG_PATH.read_text(), "没真重载就不在日志里写「已重载传输层」")
+pc.hot_reload = _fake_wake_reload
+pc.WAKE_PATH.unlink(missing_ok=True)
+_pc_wake_calls.clear()
+
 _buf = io.StringIO()
 with contextlib.redirect_stdout(_buf):
     pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "300"]))
 _wake_json = json.loads(_buf.getvalue().strip().splitlines()[-1])
 check(_wake_json["ok"] is True and _wake_json["core"] is True, "唤醒结果返回 ok/core（客户端据此弹提示）")
-check(_wake_json["reloaded"] is True, "唤醒后有内核就跑一次热重载")
-check(_pc_wake_calls and _pc_wake_calls[-1][0] == "/configs?force=true",
-      "唤醒走 PUT /configs?force=true（进程不重启、连接不断）")
-check(_pc_wake_calls[-1][1] == {"path": str(pc.RUNTIME / "config.json")}, "重载的是运行中的 config.json")
+check(_wake_json["reloaded"] is True, "内核真支持时唤醒才跑一次热重载")
+check(_pc_wake_calls and _pc_wake_calls[-1][0] == "reload", "唤醒走 hot_reload（不重启进程）")
+check(_pc_wake_calls[-1][1] == 11111, "热重载用 override 里的 api 端口")
 _state = json.loads(pc.WAKE_PATH.read_text())
 check(_state["slept"] == 300 and _state["count"] == 1, "睡眠时长与次数记到 wake.json")
 check("--- wake" in pc.LOG_PATH.read_text(), "唤醒后在日志里留一行标记，日志页能看见")
@@ -1297,6 +1398,7 @@ _pc_wake_calls.clear()
 with contextlib.redirect_stdout(io.StringIO()):
     pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--no-reload"]))
 check(_pc_wake_calls == [], "--no-reload 只压日志、不碰内核")
+pc.hot_reload, pc.api_put, pc.check_config, pc.running_pid, pc.eff_api_port = _saved_wake
 
 print()
 if FAILS:

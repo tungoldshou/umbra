@@ -1,0 +1,276 @@
+/* 菜单栏面板：380×560，纯色底 + 1px 描边 + 10px 圆角。
+   不出现玻璃模糊、渐变、发光球；强调色只有 --accent。 */
+
+html[data-panel="true"] body,
+html[data-panel="true"] #root {
+  height: 100%;
+}
+
+/* 浏览器 mock 里窗口本身是透明的：给外面垫一层纯色，才看得出 1px 描边与圆角。
+   真机（data-mock 不存在）不受影响。 */
+html[data-panel="true"][data-mock="true"] body {
+  background: var(--bg-deep);
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  width: var(--panel-w);
+  height: var(--panel-h);
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-xl);
+  color: var(--text);
+}
+
+/* ---------------------------------------------------------------- 头部 */
+
+.panel-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.panel-hd-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding-top: 3px;
+}
+
+.panel-hd-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.panel-state {
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.panel-current-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12px;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 状态与节点名之间的竖向发丝线，比「·」更安静。 */
+.panel-current-name::before {
+  content: "";
+  display: inline-block;
+  width: 1px;
+  height: 9px;
+  margin-right: 7px;
+  vertical-align: middle;
+  background: var(--line-strong);
+}
+
+.panel-sub {
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panel-hd-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+/* ---------------------------------------------------------------- 正文 */
+
+.panel-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+  padding: 14px 16px 16px;
+  overflow-y: auto;
+}
+
+/* 速率：两列 18px 等宽数值，标签在上、单位随值弱化。 */
+.panel-rates {
+  display: flex;
+  align-items: flex-end;
+  gap: 28px;
+}
+
+.panel-rates .rate-item {
+  min-width: 0;
+}
+
+.panel-rates .rate {
+  font-size: 22px;
+  line-height: 26px;
+  letter-spacing: -0.02em;
+}
+
+.panel-spark {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.panel-spark-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.panel-spark svg {
+  display: block;
+  width: 100%;
+  height: auto; /* 高度交给 Sparkline 的 viewBox（28px），别把曲线拉变形 */
+}
+
+/* 系统代理 / TUN：两行 34px 发丝线，外面套一层内嵌分组。 */
+.panel-group {
+  padding: 0 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-lg);
+}
+
+.panel-group .field {
+  min-height: 38px;
+}
+
+/* 系统代理只有读取接口：开关保持禁用态的默认弱化，表明可读不可改。 */
+.panel-group .switch:disabled {
+  cursor: default;
+}
+
+.panel-group .field:last-child {
+  border-bottom: 0;
+}
+
+.panel-trail {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+/* ------------------------------------------------------- 只读摘要行 */
+
+.panel-facts .status-chips {
+  gap: 4px 12px;
+}
+
+/* ------------------------------------------------------------ 快速节点 */
+
+.panel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.panel-section-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+}
+
+.panel-section-hd .btn {
+  margin-right: -6px;
+}
+
+.panel-section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.panel-nodes {
+  display: flex;
+  flex-direction: column;
+}
+
+.panel-node {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 6px;
+  margin: 0 -6px;
+  font: inherit;
+  color: var(--text);
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.panel-node:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.panel-node:disabled {
+  cursor: default;
+}
+
+.panel-node-name {
+  flex: 1;
+  overflow: hidden;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panel-node-type {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.panel-node-trail {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 34px;
+}
+
+.panel-check {
+  width: 13px;
+  height: 13px;
+  color: var(--accent);
+}
+
+.panel-empty {
+  padding: 6px 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+/* ---------------------------------------------------------------- 底部 */
+
+.panel-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.panel-foot .btn-block {
+  flex: 1;
+}

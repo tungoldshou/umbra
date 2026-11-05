@@ -1,0 +1,305 @@
+/* 概览页：状态卡（两行）/ 5 格指标条 / 24h 流量与体检。
+ * 只消费 tokens.css 的变量；无渐变、无阴影、无装饰动效。 */
+
+.overview-page .page-header {
+  margin-bottom: 0;
+}
+
+/* ------------------------------------------------------------ 状态卡 */
+
+.overview-page .card-body.ov-status {
+  padding: 0;
+}
+
+.ov-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  min-width: 0;
+  padding: 10px 12px;
+}
+
+.ov-status-row2 {
+  align-items: center;
+  padding: 7px 12px;
+  border-top: var(--hairline) solid var(--line-soft);
+}
+
+/* 深色下 danger 描边过于抢眼：只保留 danger 文字色与极淡底色，描边回到中性。 */
+.overview-page .btn-danger {
+  border-color: var(--line-strong);
+}
+
+.overview-page .btn-danger:hover {
+  border-color: var(--line-strong);
+}
+
+.ov-state {
+  display: flex;
+  flex: 1 1 230px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-state-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ov-state-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  color: var(--text);
+}
+
+.ov-state-meta {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ov-state-sub {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  min-height: 18px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.ov-state-hint {
+  overflow: hidden;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  color: var(--text-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overview-page .ov-copy {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: var(--text-3);
+  background: transparent;
+  border-color: transparent;
+}
+
+.overview-page .ov-copy svg {
+  width: 11px;
+  height: 11px;
+}
+
+.overview-page .ov-copy:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.ov-exit {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ov-label {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.ov-exit-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-exit-name {
+  max-width: 150px;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-exit-name[data-muted="true"] {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.ov-exit-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.ov-rates {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 18px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.ov-rates .rate-pair {
+  gap: 16px;
+}
+
+.ov-spark {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 3px;
+  width: 128px;
+}
+
+/* 显式高度容器 + 上留白：折线最高点不贴容器上沿，避免看起来被裁切。 */
+.ov-spark-plot {
+  height: 30px;
+  padding-top: 4px;
+}
+
+.ov-spark-plot .sparkline {
+  display: block;
+  width: 128px;
+  height: 26px;
+}
+
+.ov-status-row2 .status-chips {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ov-status-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+/* ------------------------------------------------------- 指标条与网格 */
+
+/* 共享样式在 ≤1040px 会把指标条切成 2 列 3 行（高 249px），概览的 5 格数据量小，
+ * 单行 5 列更省高度，也不会把图表挤出首屏。 */
+.overview-page .stat-strip {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-template-rows: none;
+}
+
+.overview-page .stat-strip .stat {
+  border-top: 0;
+  border-left: var(--hairline) solid var(--line-soft);
+}
+
+.overview-page .stat-strip .stat:first-child {
+  border-left: 0;
+}
+
+/* 窄窗下状态行三块收紧要塞，避免速率区折成半空的第二行。 */
+@media (max-width: 1040px) {
+  .ov-status-row {
+    gap: 6px 12px;
+  }
+
+  .ov-state {
+    flex: 0 1 auto;
+  }
+
+  .ov-exit-name {
+    max-width: 120px;
+  }
+
+  .ov-rates {
+    gap: 12px;
+  }
+
+  .ov-rates .rate-pair {
+    gap: 10px;
+  }
+
+  .ov-spark {
+    width: 104px;
+  }
+
+  .ov-spark-plot .sparkline {
+    width: 104px;
+  }
+}
+
+/* ------------------------------------------------ 24 小时流量图表卡 */
+.overview-page .card-body.ov-chart-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* 容器吃掉卡片剩余高度，AreaChart 的真实像素高度由 useMeasure 量出来。 */
+.ov-chart {
+  flex: 1 1 auto;
+  min-height: 200px;
+}
+
+/* --------------------------------------------------------- 体检卡片 */
+
+.overview-page .card-body.ov-doctor-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+}
+
+.ov-doctor-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  /* 行距固定、顶部对齐：卡片被拉高时把留白集中到最后一行与页脚之间，
+   * 而不是把 5 行体检结论均匀摊到 100px 行距（那样像没做完的列表）。 */
+  justify-content: flex-start;
+  min-height: 0;
+  padding: 2px 12px 0;
+  overflow-y: auto;
+}
+
+.ov-doctor-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-top: var(--hairline) solid var(--line-soft);
+}
+
+.ov-doctor-hint {
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

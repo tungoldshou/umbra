@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
@@ -850,6 +850,93 @@ def api_put(path, payload, api_port=None, timeout=6, secret=None):
     req = urllib.request.Request(url, data=data, method="PUT", headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read().decode()
+
+
+# --------------------------------------------------------------------------- 热重载
+#
+# sing-box 1.12.x 的 clash API 里，`PUT /configs` 是个**空实现**：
+#   experimental/clashapi/configs.go
+#   func updateConfigs(w http.ResponseWriter, r *http.Request) { render.NoContent(w, r) }
+# 它不读 path、不校验、永远回 204。也就是说 HTTP 200/204 完全不能代表"配置换上了"。
+# 老版本 proxyctl reload 就是看了状态码就打印"✔ 配置已热重载"，实际一个字节都没换：
+# TUN 里改完 route/dns 规则，流量走的还是旧规则。现在先探测能力，再复核效果。
+
+RELOAD_PROBE_NAME = ".reload-probe.json"
+
+
+def reload_supported(api_port=None):
+    """探测内核的 `PUT /configs` 是不是真实现。
+
+    探法：拿一个**一定不存在**的配置文件路径去 PUT。
+      - 真实现：读不到文件 → 4xx/5xx（api_put 抛 HTTPError）→ True；
+      - 空实现：照样 204 → False。
+
+    返回 True / False / None（None = 请求本身失败，能力未知；调用方别当成"支持"）。
+    """
+    probe = str(RUNTIME / RELOAD_PROBE_NAME)
+    try:
+        status, _body = api_put("/configs?force=true", {"path": probe},
+                                api_port=api_port, timeout=8)
+    except urllib.error.HTTPError:
+        return True
+    except Exception:  # noqa: BLE001 —— API 没响应/超时：能力未知
+        return None
+    return status not in (200, 204)
+
+
+def reload_effect_mismatch(cfg, api_port=None):
+    """真实现下，热重载后再核对进程里的 outbound 是否和配置一致。
+
+    /proxies 的键 = 启用节点名 + proxy/GLOBAL/direct 这几个特殊组。停用节点不该
+    出现在里面，启用节点必须一个不少 —— 这比 HTTP 状态码靠谱。一致返回 None。
+    """
+    want = {n["name"] for n in enabled_nodes(cfg)}
+    stale = {n["name"] for n in cfg["nodes"] if n.get("disabled")}
+    try:
+        proxies = set((api_get("/proxies", api_port=api_port, timeout=6) or {})
+                      .get("proxies") or {})
+    except Exception as e:  # noqa: BLE001
+        return f"读不到 /proxies：{e}"
+    bits = []
+    missing = sorted(want - proxies)
+    if missing:
+        bits.append("缺少启用节点 " + "、".join(missing))
+    alive = sorted(stale & proxies)
+    if alive:
+        bits.append("停用节点还在运行 " + "、".join(alive))
+    return "；".join(bits) or None
+
+
+def hot_reload(cfg, api_port=None):
+    """尝试一次"真"热重载，返回 (状态, 说明)。
+
+    状态：
+      "ok"          —— 内核接受，且 /proxies 复核一致，配置确实换上了；
+      "noop"        —— 内核的 PUT /configs 是空实现（sing-box 1.12.x），没法热重载；
+      "unreachable" —— 探测阶段连不上 clash API，能力未知；
+      "rejected"    —— 内核明确拒绝（HTTP 4xx/5xx 或请求失败）；
+      "stale"       —— 回了 2xx，但运行中的 outbound 和配置对不上。
+    调用方据此决定是报告成功、还是明确失败。
+    """
+    support = reload_supported(api_port)
+    if support is False:
+        return "noop", ""
+    if support is None:
+        return "unreachable", ""
+    try:
+        status, _body = api_put("/configs?force=true",
+                                {"path": str(RUNTIME / "config.json")},
+                                api_port=api_port, timeout=15)
+    except urllib.error.HTTPError as e:
+        return "rejected", f"HTTP {e.code}：{e.read().decode(errors='replace')[:200]}"
+    except Exception as e:  # noqa: BLE001
+        return "rejected", str(e)
+    if status not in (200, 204):
+        return "rejected", f"HTTP {status}"
+    mismatch = reload_effect_mismatch(cfg, api_port)
+    if mismatch:
+        return "stale", mismatch
+    return "ok", ""
 
 
 def log_archives():
@@ -1840,7 +1927,9 @@ def cmd_test(args):
     as_json = getattr(args, "json", False)
     res = {}
     if not as_json:
-        out("延迟测试（gstatic 204，经代理握手）：")
+        # 口径说明：这是「经代理完整握手」到 gstatic 的总耗时，= QUIC/TCP 握手 + TLS +
+        # HTTP 请求 ≈ 3×RTT。洛杉矶 130ms 的 RTT 在这里就是 ~400ms，别当成节点 RTT 看。
+        out("延迟测试（gstatic 204，经代理完整握手 ≈ 3×RTT）：")
     for nm in names:
         t0 = time.time()
         d = delay_test(nm)
@@ -2451,9 +2540,13 @@ def stats_sample():
             proxies = api_get("/proxies", timeout=4, secret=secret).get("proxies") or {}
             cur = (proxies.get("proxy") or {}).get("now") or ""
             sample["node"] = cur
-            hist = (proxies.get(cur) or {}).get("history") or []
-            if hist:
-                sample["delay"] = int(hist[-1].get("delay") or 0)
+            # 别读 /proxies 里的 history：那条只在有人手动测速时才追加，空闲时永远
+            # 停在最后一次的值上（采样图会画出一条恒定的水平线，看着像"延迟一直不变"）。
+            # 每次采样真打一次 204，才是当时的延迟。
+            if cur:
+                d = delay_test(cur, timeout=5)
+                if d:
+                    sample["delay"] = int(d)
         except Exception:  # noqa: BLE001
             pass
     except Exception:  # noqa: BLE001
@@ -2700,17 +2793,17 @@ def _after_domain_change(args, cfg):
         cmd_up(argparse.Namespace(port=None, api_port=None, node=None, tun=False,
                                   sysproxy=False, no_sysproxy=False, no_test=True))
         return
-    # 默认就地热重载：不用 root、不断连接，改完立刻生效。
-    try:
-        status, _b = api_put("/configs?force=true", {"path": str(RUNTIME / "config.json")},
-                             timeout=15)
-        if status in (200, 204):
-            ok("已热重载，新规则立刻生效（内核没重启）")
-            return
-        warn(f"热重载返回 HTTP {status}")
-    except Exception as e:
-        warn(f"热重载失败：{e}")
-    warn("配置已更新，但内核还在用旧规则：跑 proxyctl reload 生效")
+    # 默认就地热重载：不用 root、不断连接。但先探能力 —— sing-box 1.12.x 的
+    # PUT /configs 是空实现，直接 PUT 一定"成功"，规则却根本没换（见 hot_reload 注释）。
+    state, detail = hot_reload(cfg)
+    if state == "ok":
+        ok("已热重载，新规则立刻生效（内核没重启）")
+        return
+    if state == "noop":
+        warn("配置已写入，但这个内核不支持热重载（clash API PUT /configs 是空实现）：重启内核后才生效")
+    else:
+        warn(f"配置已写入，但热重载没有生效（{detail or state}）：重启内核后才生效")
+    warn("  App 菜单栏 →「重启内核」（不用 sudo），或 sudo proxyctl restart")
 
 
 # --------------------------------------------------------------------------- explain
@@ -2913,6 +3006,10 @@ def cmd_wake(args):
     一次，outbound 全部重建，死连接就清掉了 —— 和 reload 一样**不需要 root**、
     不重启进程、不断已建立的连接。
 
+    注意：sing-box 1.12.x 的 `PUT /configs` 是空实现（本来就没有热重载），所以这套
+    自愈在当前内核上**做不了**。现在只在真实现时才置 reloaded=True，否则如实回
+    skipped 原因，不再假装"已重载传输层"。
+
     由 ProxyCtl.app 在检测到系统从睡眠回来时调用（也可以手动跑）。
     """
     as_json = getattr(args, "json", False)
@@ -2945,9 +3042,13 @@ def cmd_wake(args):
             if not okcfg:
                 why = f"配置校验失败，没动运行中的实例：{(o or '').strip()[:120]}"
             else:
-                api_put("/configs?force=true", {"path": str(RUNTIME / "config.json")},
-                        api_port=eff_api_port(cfg), timeout=15)
-                reloaded = True
+                rstate, detail = hot_reload(cfg, eff_api_port(cfg))
+                if rstate == "ok":
+                    reloaded = True
+                elif rstate == "noop":
+                    why = "内核不支持热重载（clash API 的 PUT /configs 是空实现）"
+                else:
+                    why = f"热重载没生效：{detail or rstate}"
         except urllib.error.HTTPError as e:
             why = f"重载被内核拒绝（HTTP {e.code}）"
         except Exception as e:      # 后台动作：一次失败只记原因，不退出
@@ -3221,10 +3322,12 @@ def cmd_restart(args):
 
 
 def cmd_reload(args):
-    """热重载配置：进程不重启、连接不断，新规则立刻生效。
+    """把新配置交给运行中的内核：能热重载就热重载，不能就**明确失败**。
 
-    走 clash api 的 PUT /configs。**不需要 root** —— 这是 TUN 模式下改完规则想立刻
-    生效时唯一不用 sudo 的路子（`restart` 要 root，因为它得重新建 utun）。
+    历史坑：sing-box 1.12.x 的 `PUT /configs` 是空实现（见 hot_reload 上方注释），
+    老代码只要拿到 204 就打印"✔ 配置已热重载"，其实一个字节都没换 —— 用户以为
+    规则生效了，实际内核还在跑旧配置。现在：先探测能力，真实现下再用 /proxies
+    复核；不支持/没生效就非零退出，并告诉用户怎么让配置真正生效，绝不谎报成功。
     """
     as_json = getattr(args, "json", False)
     cfg = load_cfg()
@@ -3235,17 +3338,32 @@ def cmd_reload(args):
     rc, o = check_config(cfg)
     if not rc:
         die(f"配置校验失败，已放弃重载（运行中的实例没动）：\n{o}")
-    api = eff_api_port(cfg)
     cfgfile = RUNTIME / "config.json"
-    try:
-        status, _body = api_put("/configs?force=true", {"path": str(cfgfile)},
-                                api_port=api, timeout=15)
-    except urllib.error.HTTPError as e:
-        die(f"重载被内核拒绝（HTTP {e.code}）：{e.read().decode(errors='replace')[:200]}")
-    except Exception as e:
-        die(f"重载失败：{e}")
-    if status not in (200, 204):
-        die(f"重载失败：HTTP {status}")
+    state, detail = hot_reload(cfg, eff_api_port(cfg))
+    if state != "ok":
+        head = {
+            "noop": "这个内核不支持热重载：clash API 的 PUT /configs 是空实现"
+                    "（sing-box 1.12.x 的 experimental/clashapi/configs.go 里只有"
+                    " render.NoContent，不读配置）。",
+            "unreachable": "探测热重载能力失败：clash API 没响应，无法确认配置能否生效。",
+            "rejected": f"重载被内核拒绝：{detail}",
+            "stale": f"内核回了成功状态码，但运行中的 outbound 和配置对不上：{detail}"
+                     "（说明这次「重载」没有真的换配置）",
+        }[state]
+        msg = (f"{head}\n"
+               f"  新配置已写入 {cfgfile}，但内核（pid {pid}）仍在用旧配置。\n"
+               "  让它生效：\n"
+               "    · App：菜单栏图标 →「重启内核」（走特权助手，不用 sudo，约 10 秒）\n"
+               "    · 终端：sudo proxyctl restart")
+        if as_json:
+            # JSON 模式下 stdout 只留机器可读的内容，人话走 stderr（out/err 都写 stdout）
+            out(json.dumps({"ok": False, "pid": pid, "reloaded": False,
+                            "reason": state, "detail": detail,
+                            "config": str(cfgfile), "tun": tun_configured(cfg)},
+                           ensure_ascii=False))
+            print(msg, file=sys.stderr, flush=True)
+            sys.exit(1)
+        die(msg)
     if as_json:
         out(json.dumps({"ok": True, "pid": pid, "config": str(cfgfile),
                         "tun": tun_configured(cfg)}, ensure_ascii=False))
@@ -4205,7 +4323,7 @@ def build_parser():
     sp.add_argument("--no-test", action="store_true")
     sp.set_defaults(func=cmd_restart)
 
-    sp = sub.add_parser("reload", help="热重载配置（不重启内核、不断连接，不需要 root）")
+    sp = sub.add_parser("reload", help="热重载配置（需要内核真支持；不支持时明确报错并提示重启）")
     sp.add_argument("--json", action="store_true", help="输出 JSON")
     sp.set_defaults(func=cmd_reload)
 

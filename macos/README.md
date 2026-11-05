@@ -2,9 +2,9 @@
 
 proxyctl 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台。一眼看清当前出口、实时上下行、节点延迟、连接、规则与日志；需要 TUN 权限的操作通过一次性安装的特权助手免密完成。
 
-- 设计规范：[DESIGN.md](DESIGN.md)
-- 静态设计预览：[design/preview.html](design/preview.html)（浏览器直接打开）
-- 截图：[design/screens/](design/screens/)（设计 mock + 真机 `app-*.png`）
+- 设计规范：[DESIGN.md](DESIGN.md)（v0.4 · 近单色 + 单蓝）
+- 界面改版对照：[design/preview.html](design/preview.html)（浏览器直接打开，v0.3 → v0.4 截图）
+- 截图：改版后 [design/screens-v04/](design/screens-v04/)（含真机深浅色 `real-overview-*.png`）；改版前（v0.3）留在 [design/screens/](design/screens/)
 
 ## 架构
 

@@ -89,7 +89,7 @@ function snapshot(): Snapshot {
       "iPhone USB": { enabled: false, server: "", port: 0 },
     },
     uptime_sec: running ? 7_842 : null,
-    version: "0.3.2",
+    version: "0.3.4",
     core_version: "1.12.12",
     helper,
     updated_at: Date.now() / 1000,
@@ -106,8 +106,10 @@ function history(hours: number): TrafficSample[] {
   for (let i = count - 1; i >= 0; i--) {
     const t = end - i * step;
     const phase = (i / count) * Math.PI * 2;
-    const downRate = 6.4e6 + Math.sin(phase * 3) * 2.2e6 + Math.random() * 6e5;
-    const upRate = 0.9e6 + Math.cos(phase * 2) * 0.35e6 + Math.random() * 1.2e5;
+    // 演示数据：日常 ~130 KB/s 下行、40 KB/s 上行，偶尔抬升，24h 累计约 12 GB / 3.5 GB
+    const burst = i % 43 === 5 ? 11 : 1;
+    const downRate = (1.28e5 + Math.sin(phase * 3) * 2.4e4 + Math.random() * 2e4) * burst;
+    const upRate = (4.0e4 + Math.cos(phase * 2) * 1.2e4 + Math.random() * 8e3) * (burst > 1 ? 0.35 : 1);
     down += downRate * 300;
     up += upRate * 300;
     samples.push({
@@ -203,7 +205,8 @@ function doctor(): DoctorReport {
 
 const listeners = new Map<string, Set<(payload: unknown) => void>>();
 let timer: ReturnType<typeof setInterval> | null = null;
-let rate = { up: 1_240_000, down: 8_420_000 };
+let rate = { up: 44_000, down: 152_000 };
+let trafficSeeded = false;
 
 function emit(event: string, payload: unknown) {
   listeners.get(event)?.forEach((cb) => cb(payload));
@@ -221,9 +224,24 @@ function startTicker() {
   }, 1000);
 }
 
+/** 截图/设计走查用：`?theme=light|dark` 覆盖 mock 里的主题设置（真机不受影响）。 */
+function themeOverride(): "light" | "dark" | null {
+  if (typeof window === "undefined") return null;
+  const raw = new URLSearchParams(window.location.search).get("theme");
+  return raw === "light" || raw === "dark" ? raw : null;
+}
+
 export async function bootstrap(): Promise<Bootstrap> {
   startTicker();
-  return { root: settings.root!, python: settings.python!, version: "0.3.2", core_version: "1.12.12", helper, settings };
+  const theme = themeOverride() ?? settings.theme;
+  return {
+    root: settings.root!,
+    python: settings.python!,
+    version: "0.3.4",
+    core_version: "1.12.12",
+    helper,
+    settings: { ...settings, theme },
+  };
 }
 
 export async function getSnapshot(): Promise<Snapshot> {
@@ -338,7 +356,7 @@ export async function openLogFolder(): Promise<void> {
 }
 
 export async function checkUpdate(): Promise<UpdateInfo> {
-  return { ok: true, up_to_date: true, current: "0.3.2", latest: "0.3.2", target: null };
+  return { ok: true, up_to_date: true, current: "0.3.4", latest: "0.3.4", target: null };
 }
 
 export async function helperStatus(): Promise<HelperState> {
@@ -391,8 +409,25 @@ export async function quit(): Promise<void> {
   return;
 }
 
+/** 首屏「近 60 秒」曲线：注册第一个 traffic 监听时补一段假历史，避免截图只有 1–2 个点。 */
+function seedTrafficHistory() {
+  if (trafficSeeded) return;
+  trafficSeeded = true;
+  const seeds: Array<{ up: number; down: number }> = [];
+  for (let i = 0; i < 59; i++) {
+    rate = {
+      up: Math.max(6_000, rate.up * (0.9 + Math.random() * 0.22)),
+      down: Math.max(18_000, rate.down * (0.92 + Math.random() * 0.18)),
+    };
+    seeds.push({ up: Math.round(rate.up), down: Math.round(rate.down) });
+  }
+  // 每个点单独取值再异步发出：循环里直接引用 rate 会让 59 条都变成同一个数。
+  for (const seed of seeds) setTimeout(() => emit("traffic", seed), 0);
+}
+
 export async function on(event: string, cb: (payload: unknown) => void): Promise<() => void> {
   startTicker();
+  if (event === "traffic") seedTrafficHistory();
   if (!listeners.has(event)) listeners.set(event, new Set());
   listeners.get(event)!.add(cb);
   if (event === "logs") {

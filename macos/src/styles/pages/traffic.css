@@ -1,0 +1,54 @@
+/* 流量页：曲线卡填满窗口剩余高度，底部一行承载区间元信息，用通栏发丝线与图表分开。 */
+
+.card > .card-body.traffic-chart-body {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+
+/* 图表容器负责吃掉卡片剩余高度，AreaChart 的真实像素高度由 useMeasure 量出来。 */
+.traffic-chart {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 空态/骨架撑满曲线区并居中，避免卡片被撑满后空态贴顶显得塌陷。 */
+.traffic-chart > .empty,
+.traffic-chart > .skeleton {
+  flex: 1;
+}
+
+.traffic-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 16px;
+  margin: 10px -12px 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-3);
+}
+
+.traffic-fact {
+  white-space: nowrap;
+}
+
+.traffic-fact b {
+  font-weight: 500;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.traffic-fact-time {
+  margin-left: auto;
+}
+
+@media (max-width: 1040px) {
+  .traffic-fact-time {
+    margin-left: 0;
+  }
+}

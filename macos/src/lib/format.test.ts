@@ -112,15 +112,20 @@ describe("时间格式化", () => {
 });
 
 describe("delayTone", () => {
-  it("按延迟分档", () => {
+  it("按延迟分档（完整握手口径，≈3×RTT）", () => {
     expect(delayTone(0)).toBe("ok");
-    expect(delayTone(99)).toBe("ok");
-    expect(delayTone(100)).toBe("good");
-    expect(delayTone(199)).toBe("good");
-    expect(delayTone(200)).toBe("warn");
-    expect(delayTone(399)).toBe("warn");
-    expect(delayTone(400)).toBe("danger");
+    expect(delayTone(249)).toBe("ok");
+    expect(delayTone(250)).toBe("good");
+    expect(delayTone(449)).toBe("good");
+    expect(delayTone(450)).toBe("warn");
+    expect(delayTone(799)).toBe("warn");
+    expect(delayTone(800)).toBe("danger");
     expect(delayTone(1200)).toBe("danger");
+  });
+
+  it("洛杉矶线路 ~390ms 属于正常值，不判红", () => {
+    expect(delayTone(392)).toBe("good");
+    expect(delayTone(414)).toBe("good");
   });
 
   it("无延迟视为未测速", () => {
