@@ -1,11 +1,10 @@
-// 节点行：状态点 + 名称/备注 + 类型地址 + 带宽 + 延迟 + 启停开关 + 当前标记。
-// 整行可点击切换；开关与展开按钮各自独立，不嵌在行的按钮里。
-// 结构（review3 M5）：行本身不是 button，行首铺一个绝对定位的透明按钮承接整行点击，
-// 内容浮在它上面（pointer-events:none），开关/展开再单独恢复 pointer-events。
-// 这样读屏读到的是行文本，Tab 顺序是「切换行 → 开关 → 展开」。
-import { ChevronDown, Check } from "lucide-react";
+// 节点行（v0.4 表格形态）：状态点 / 名称 + 备注 / 类型 / 服务器 / 带宽 / 延迟 / 启用 / 详情。
+// 整行点击展开详情（鼠标快捷），右侧展开按钮是键盘可达入口；开关与展开各自 stopPropagation，
+// 避免点开关时连带收起/展开。展开行用 td colSpan 铺满，内容由页面通过 detail 传入。
+import type { ReactNode } from "react";
+import { Check, ChevronDown } from "lucide-react";
 import type { Node } from "@/lib/types";
-import { cx, delayTone } from "@/lib/format";
+import { delayTone } from "@/lib/format";
 import { DelayPill, Switch } from "./primitives";
 
 interface NodeRowProps {
@@ -20,7 +19,7 @@ interface NodeRowProps {
   onToggleEnabled?: (enabled: boolean) => void;
   expanded?: boolean;
   onExpand?: () => void;
-  detail?: React.ReactNode;
+  detail?: ReactNode;
 }
 
 export function NodeRow({
@@ -29,7 +28,6 @@ export function NodeRow({
   delay,
   pending,
   busy,
-  onSwitch,
   onToggleEnabled,
   expanded,
   onExpand,
@@ -41,42 +39,53 @@ export function NodeRow({
   const dotTone = disabled ? "muted" : active ? "ok" : delay == null ? "good" : tone;
 
   return (
-    <div className="node-item" data-active={active ? "true" : undefined} data-disabled={disabled ? "true" : undefined}>
-      <div className={cx("row", "node-row")} data-active={active ? "true" : undefined}>
-        <button
-          type="button"
-          className="node-row-hit"
-          aria-label={`切换到 ${node.name}：${node.type} · ${node.server}:${node.port}`}
-          aria-disabled={disabled || busy}
-          aria-current={active ? "true" : undefined}
-          onClick={() => {
-            if (!disabled && !busy) onSwitch();
-          }}
-        />
-        <span className="node-dot" data-tone={dotTone} aria-hidden="true" />
-        <div className="row-main">
-          <div className="row-title-line">
-            <span className="row-title">{node.name}</span>
-            {node.remark && <span className="node-remark">{node.remark}</span>}
-          </div>
-          <div className="row-sub">
-            {node.type} · {node.server}:{node.port}
-          </div>
-        </div>
+    <>
+      <tr
+        className="nd-row"
+        data-active={active ? "true" : undefined}
+        data-disabled={disabled ? "true" : undefined}
+        data-open={expanded ? "true" : undefined}
+        onClick={onExpand}
+      >
+        <td className="nd-cell-dot">
+          <span className="node-dot" data-tone={dotTone} aria-hidden="true" />
+        </td>
 
-        <div className="row-trail">
-          {node.down_mbps != null && (
-            <span className="node-bw mono" title={`下行带宽上限 ${node.down_mbps} Mbps`}>
-              {Math.round(node.down_mbps)} Mbps
+        <td className="nd-cell-name">
+          <span className="nd-name-wrap">
+            {active && <Check className="nd-check" aria-hidden="true" />}
+            <span className="nd-name" title={node.name}>
+              {node.name}
             </span>
-          )}
-          {delay == null && !pending ? (
-            <span className="node-delay-empty" title="还没有测速结果">未测速</span>
-          ) : (
-            <DelayPill delay={delay} pending={pending} />
-          )}
+            {node.remark && (
+              <span className="nd-remark" title={node.remark}>
+                {node.remark}
+              </span>
+            )}
+          </span>
+        </td>
+
+        <td className="nd-cell-type" title={node.type}>
+          {node.type}
+        </td>
+
+        <td className="nd-cell-server" title={`${node.server}:${node.port}`}>
+          <span className="mono">
+            {node.server}:{node.port}
+          </span>
+        </td>
+
+        <td className="nd-cell-bw right mono" title={node.down_mbps != null ? `下行带宽上限 ${node.down_mbps} Mbps` : "未声明带宽"}>
+          {node.down_mbps != null ? `${Math.round(node.down_mbps)} Mbps` : "—"}
+        </td>
+
+        <td className="nd-cell-delay right">
+          <DelayPill delay={delay} pending={pending} title={delay == null ? "还没有测速结果" : `完整握手 ${delay} ms`} />
+        </td>
+
+        <td className="nd-cell-switch">
           {onToggleEnabled && (
-            <span className="node-switch">
+            <span className="nd-switch" onClick={(event) => event.stopPropagation()}>
               <Switch
                 checked={!node.disabled}
                 disabled={busy}
@@ -85,30 +94,33 @@ export function NodeRow({
               />
             </span>
           )}
-          {active ? (
-            <span className="node-active" title="当前出口">
-              <Check aria-hidden="true" />
-              <span className="sr-only">当前出口</span>
-            </span>
-          ) : (
-            onExpand && (
-              <button
-                type="button"
-                className="btn btn-icon btn-ghost node-expand"
-                aria-label={expanded ? "收起详情" : "展开详情"}
-                aria-expanded={expanded}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onExpand();
-                }}
-              >
-                <ChevronDown aria-hidden="true" data-open={expanded ? "true" : undefined} />
-              </button>
-            )
+        </td>
+
+        <td className="nd-cell-more">
+          {onExpand && (
+            <button
+              type="button"
+              className="btn btn-icon btn-ghost btn-sm nd-expand"
+              aria-label={`${expanded ? "收起" : "展开"} ${node.name} 详情`}
+              aria-expanded={expanded ? true : false}
+              onClick={(event) => {
+                event.stopPropagation();
+                onExpand();
+              }}
+            >
+              <ChevronDown aria-hidden="true" className="nd-chevron" data-open={expanded ? "true" : undefined} />
+            </button>
           )}
-        </div>
-      </div>
-      {expanded && detail != null && <div className="node-detail">{detail}</div>}
-    </div>
+        </td>
+      </tr>
+
+      {expanded && detail != null && (
+        <tr className="nd-detail-row">
+          <td className="nd-detail-cell" colSpan={8}>
+            {detail}
+          </td>
+        </tr>
+      )}
+    </>
   );
 }

@@ -2,6 +2,9 @@
 @import "./tokens.css";
 @import "./ui.css";
 
+/* 应用外壳：窗口/页面框架、顶栏、侧栏、栅格。
+ * 页面级样式一律放 src/styles/pages/<page>.css，由页面自己 import。 */
+
 * {
   box-sizing: border-box;
 }
@@ -27,8 +30,7 @@ body {
 }
 
 #root {
-  background-image: var(--grad-aurora);
-  background-repeat: no-repeat;
+  background: var(--bg);
 }
 
 ::selection {
@@ -53,8 +55,6 @@ a {
 }
 
 :focus-visible {
-  /* 用 outline 而不是 box-shadow：box-shadow 会被 .segmented>button[data-active]
-     这类更高特异性的规则盖掉（焦点环消失）。需要特殊焦点样式的组件自己覆盖。 */
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -63,12 +63,400 @@ a {
   width: 10px;
   height: 10px;
 }
+
 ::-webkit-scrollbar-thumb {
   border: 3px solid transparent;
   border-radius: 8px;
   background: var(--line-strong);
   background-clip: content-box;
 }
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-3);
+  background-clip: content-box;
+}
+
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* ============================================================ 外壳 */
+
+.app-shell {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.app-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.app-splash {
+  position: fixed;
+  inset: 0;
+  background: var(--bg);
+}
+
+/* ============================================================ 顶栏 */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: var(--topbar-h);
+  flex: none;
+  padding: 0 10px 0 84px; /* 左侧让开 macOS 红绿灯（trafficLightPosition 18,20） */
+  background: var(--bg);
+  border-bottom: var(--hairline) solid var(--line);
+  z-index: var(--z-sticky);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  min-width: 0;
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-2);
+  flex: none;
+}
+
+.brand-mark svg {
+  width: 16px;
+  height: 16px;
+}
+
+.brand-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.brand-ver {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.topbar-sep {
+  width: var(--hairline);
+  height: 16px;
+  background: var(--line-strong);
+  flex: none;
+}
+
+/* 一行状态摘要：● 运行中 · vps-hy2 · 451 ms，点击回概览 */
+.topbar-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  min-width: 0;
+  max-width: 340px;
+  transition: background var(--dur-1) var(--ease-out);
+}
+
+.topbar-status:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.topbar-status-node {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+.topbar-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  flex: none;
+}
+
+.topbar-meta svg {
+  width: 11px;
+  height: 11px;
+}
+
+.topbar-spacer {
+  flex: 1;
+  min-width: 24px;
+  align-self: stretch;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.topbar-menu {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.topbar-menu-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--z-pop);
+}
+
+.topbar-theme-hint {
+  font-size: 10.5px;
+  color: var(--text-3);
+  padding: 0 2px;
+  white-space: nowrap;
+}
+
+/* ============================================================ 侧栏 */
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  width: var(--sidebar-w);
+  flex: none;
+  min-height: 0;
+  padding: 4px 0 8px;
+  background: var(--bg-deep);
+  border-right: var(--hairline) solid var(--line);
+  overflow: hidden;
+}
+
+.sidebar-spacer {
+  flex: 1;
+  min-height: 8px;
+}
+
+.sidebar-settings {
+  padding-top: 4px;
+  margin-top: 4px;
+  border-top: var(--hairline) solid var(--line-soft);
+}
+
+.sidebar-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 14px 0;
+  margin-top: 6px;
+  border-top: var(--hairline) solid var(--line-soft);
+}
+
+.sidebar-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  min-width: 0;
+}
+
+.sidebar-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-ver {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ============================================================ 页面容器 */
+
+.page {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px var(--gutter) 24px;
+  outline: none;
+}
+
+.page-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  min-height: min-content;
+}
+
+/* 填满窗口：列表页 / 图表页用它把最后一行拉到窗口底部，避免下方大片空白。
+ * 用法：<div className="page-body fill"> + 需要伸展的卡片加 className="card fill"，
+ * 图表用 useMeasure() 拿容器高度后传给 AreaChart。 */
+.page-body.fill {
+  /* 用确定高度而不是 min-height：卡片的 1px 边框会让 min-height:100% 多出 2px 纵向溢出，
+     有了确定高度，flex 子项可以各让 1px，页面正好贴合窗口。 */
+  height: 100%;
+  min-height: 0;
+}
+
+.fill {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.card.fill {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.card.fill > .card-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.grid-2-1.fill,
+.grid-2.fill,
+.grid-3.fill {
+  align-items: stretch;
+  /* basis 0 而不是 auto：网格只吃页面剩余高度，绝不反过来把上面的内容挤扁 */
+  flex: 1 1 0%;
+  min-height: 0;
+}
+
+.grid-2-1.fill > *,
+.grid-2.fill > *,
+.grid-3.fill > * {
+  min-height: 0;
+}
+
+/* 列表/表格在卡片内撑满 */
+.row-list.fill,
+.table-wrap.fill {
+  flex: 1;
+  min-height: 0;
+}
+
+/* 页面内分区堆叠 */
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--card-gap);
+  min-width: 0;
+}
+
+/* ============================================================ 栅格 */
+
+.grid-2-1 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: var(--card-gap);
+  align-items: start;
+}
+
+.grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--card-gap);
+  align-items: start;
+}
+
+.grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--card-gap);
+  align-items: start;
+}
+
+.settings-grid {
+  column-count: 2;
+  column-gap: var(--card-gap);
+}
+
+.settings-grid > * {
+  break-inside: avoid;
+  margin: 0 0 var(--card-gap);
+}
+
+@media (max-width: 1040px) {
+  .grid-2-1,
+  .grid-2,
+  .grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-grid {
+    column-count: 1;
+  }
+
+  .stat-strip {
+    grid-auto-flow: row;
+    grid-auto-columns: auto;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stat {
+    border-left: 0;
+    border-top: var(--hairline) solid var(--line-soft);
+  }
+
+  .stat:nth-child(-n + 2) {
+    border-top: 0;
+  }
+}
+
+/* ============================================================ 面板窗口 */
+
+:root[data-panel="true"] body,
+:root[data-panel="true"] #root {
+  background: transparent;
+}
+
+/* ============================================================ 通知 */
+
+[data-sonner-toast] {
+  font-family: var(--font-sans) !important;
+  font-size: 12px !important;
+  border-radius: var(--radius-lg) !important;
+  border: var(--hairline) solid var(--line-strong) !important;
+  background: var(--surface-raised) !important;
+  color: var(--text) !important;
+  box-shadow: var(--elev-2) !important;
+}
+
+[data-sonner-toast] [data-description] {
+  color: var(--text-3) !important;
+  font-size: 11.5px !important;
 }

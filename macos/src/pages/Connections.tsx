@@ -1,16 +1,13 @@
-// 连接：汇总 + 明细表格 + 过滤。本页是唯一做 2 秒轮询的地方，卸载即停。
-import { useMemo, useState } from "react";
-import { Cable, RefreshCw, Search, ArrowDownToLine, ArrowUpFromLine, Timer, Wifi } from "lucide-react";
-import { useBackendEvent, useNow, usePolling } from "@/lib/hooks";
-import { cx, formatBytes, formatCount, formatDuration, formatRelative } from "@/lib/format";
-import { useDataStore } from "@/stores/data";
-import { useUiStore, type ConnNetwork, type ConnRoute } from "@/stores/ui";
-import type { Connection } from "@/lib/types";
+// 连接页（v0.4）：页头 + 单卡（工具栏 + 紧凑表格）。
+// 列：主机（host + ip:port · 进程）/ 规则 / 链路 / 网络 / 上行 / 下行 / 持续；
+// 保留 2 秒轮询、connections 事件、暂停刷新开关与筛选，去掉彩色标签与指标卡。
+import { useEffect, useMemo, useState } from "react";
+import { RefreshCw, Search, Waypoints } from "lucide-react";
 import {
   Card,
   EmptyState,
   ErrorState,
-  Metric,
+  IconButton,
   PageHeader,
   Segmented,
   Skeleton,
@@ -18,6 +15,12 @@ import {
   Toolbar,
   ToolbarSpacer,
 } from "@/components/primitives";
+import { useBackendEvent, useNow, usePolling } from "@/lib/hooks";
+import { cx, formatBytes, formatClock, formatDuration } from "@/lib/format";
+import type { ConnNetwork, ConnRoute } from "@/stores/ui";
+import { useUiStore } from "@/stores/ui";
+import { useDataStore } from "@/stores/data";
+import "@/styles/pages/connections.css";
 
 const NETWORK_OPTIONS: Array<{ value: ConnNetwork; label: string }> = [
   { value: "all", label: "全部" },
@@ -31,148 +34,150 @@ const ROUTE_OPTIONS: Array<{ value: ConnRoute; label: string }> = [
   { value: "direct", label: "直连" },
 ];
 
-function isDirect(connection: Connection): boolean {
-  return connection.chains.some((chain) => chain.toLowerCase() === "direct");
+/** 持续时长：表格列只有 72px，长句会撑破行，这里用最短写法，完整值放 title。 */
+// 规则列只显示匹配器本身：去向已经在「链路」列体现，完整表达式放在 title 里。
+function shortRule(rule: string): string {
+  const matcher = rule.split("=>")[0]?.trim() ?? rule;
+  const stripped = matcher.replace(/^(rule_set|process|domain_suffix|domain|geoip|ip_cidr)=/, "");
+  return stripped || rule;
+}
+
+function formatAge(seconds: number): string {
+  if (seconds < 60) return `${Math.floor(seconds)} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时`;
+  return `${Math.floor(seconds / 86400)} 天`;
 }
 
 export function ConnectionsPage() {
-  const payload = useDataStore((state) => state.connections);
-  const status = useDataStore((state) => state.connStatus);
-  const updatedAt = useDataStore((state) => state.connUpdatedAt);
-  const loadConnections = useDataStore((state) => state.loadConnections);
-  const applyConnections = useDataStore((state) => state.applyConnections);
-
-  const query = useUiStore((state) => state.connQuery);
-  const network = useUiStore((state) => state.connNetwork);
-  const route = useUiStore((state) => state.connRoute);
-  const setQuery = useUiStore((state) => state.setConnQuery);
-  const setNetwork = useUiStore((state) => state.setConnNetwork);
-  const setRoute = useUiStore((state) => state.setConnRoute);
-
+  const { connections, connStatus, connUpdatedAt, loadConnections, applyConnections } = useDataStore();
+  const query = useUiStore((s) => s.connQuery);
+  const network = useUiStore((s) => s.connNetwork);
+  const route = useUiStore((s) => s.connRoute);
+  const setQuery = useUiStore((s) => s.setConnQuery);
+  const setNetwork = useUiStore((s) => s.setConnNetwork);
+  const setRoute = useUiStore((s) => s.setConnRoute);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const now = useNow(1000);
+
+  // usePolling 第一次要等一个间隔才触发，首屏会停在 Skeleton；进页面先主动拉一次。
+  useEffect(() => {
+    void loadConnections();
+  }, [loadConnections]);
 
   usePolling(loadConnections, 2000, autoRefresh);
   useBackendEvent("connections", applyConnections);
 
+  const all = useMemo(() => connections?.connections ?? [], [connections]);
+
   const rows = useMemo(() => {
-    const all = payload?.connections ?? [];
     const keyword = query.trim().toLowerCase();
-    return all.filter((connection) => {
-      if (network !== "all" && connection.network.toLowerCase() !== network) return false;
-      if (route !== "all" && (route === "direct") !== isDirect(connection)) return false;
+    return all.filter((row) => {
+      if (network !== "all" && row.network !== network) return false;
+      if (route !== "all") {
+        const direct = row.chains.includes("direct");
+        if (route === "direct" && !direct) return false;
+        if (route === "proxy" && direct) return false;
+      }
       if (!keyword) return true;
-      return [
-        connection.host,
-        connection.destination_ip,
-        connection.rule,
-        connection.chains.join(" "),
-        connection.process_path ?? "",
-      ]
+      return [row.host, row.destination_ip, row.rule, row.chains.join(" "), row.process_path ?? ""]
         .join(" ")
         .toLowerCase()
         .includes(keyword);
     });
-  }, [payload, query, network, route]);
+  }, [all, network, route, query]);
 
-  const summary = useMemo(() => {
-    const all = payload?.connections ?? [];
-    return {
-      count: all.length,
-      proxied: all.filter((connection) => !isDirect(connection)).length,
-      direct: all.filter((connection) => isDirect(connection)).length,
-    };
-  }, [payload]);
+  const desc = connections
+    ? `${all.length} 条连接 · ↓ ${formatBytes(connections.download_total)} ↑ ${formatBytes(
+        connections.upload_total,
+      )} · ${autoRefresh ? "每 2 秒" : "已暂停刷新"}`
+    : "正在读取连接列表…";
 
-  if (status === "error" && !payload) {
+  const header = (
+    <PageHeader
+      title="连接"
+      desc={desc}
+      actions={
+        <IconButton
+          icon={RefreshCw}
+          label="刷新连接列表"
+          onClick={() => void loadConnections()}
+          disabled={connStatus === "loading"}
+        />
+      }
+    />
+  );
+
+  if (connStatus === "error" && !connections) {
     return (
-      <div className="page-body">
-        <PageHeader eyebrow="CONNECTIONS" title="连接" />
-        <ErrorState message="连接列表读取失败，请确认内核 API 端口是否可访问。" onRetry={() => void loadConnections()} />
+      <div className="page-body conn-page fill">
+        {header}
+        <Card className="conn-card fill" bodyClassName="conn-body">
+          <ErrorState
+            message="连接列表读取失败，请确认内核 API 端口是否可访问。"
+            onRetry={() => void loadConnections()}
+          />
+        </Card>
       </div>
     );
   }
 
+  const hasFilter = query.trim() !== "" || network !== "all" || route !== "all";
+
   return (
-    <div className="page-body">
-      <PageHeader
-        eyebrow="CONNECTIONS"
-        title="连接"
-        desc="当前活跃连接与累计流量。本页每 2 秒轮询一次，离开页面自动停止。"
-        actions={
-          <button type="button" className="btn" onClick={() => void loadConnections()} disabled={status === "loading"}>
-            <RefreshCw aria-hidden="true" />
-            立即刷新
-          </button>
-        }
-      />
+    <div className="page-body conn-page fill">
+      {header}
 
-      <div className="metric-grid">
-        <Metric
-          icon={Cable}
-          label="活动连接"
-          value={formatCount(summary.count)}
-          foot={<span>代理 {summary.proxied} · 直连 {summary.direct}</span>}
-        />
-        <Metric
-          icon={ArrowDownToLine}
-          label="累计下行"
-          value={formatBytes(payload?.download_total ?? 0)}
-          foot={<span>本次运行累计</span>}
-        />
-        <Metric
-          icon={ArrowUpFromLine}
-          label="累计上行"
-          value={formatBytes(payload?.upload_total ?? 0)}
-          foot={<span>本次运行累计</span>}
-        />
-        <Metric
-          icon={Timer}
-          label="最近刷新"
-          value={updatedAt ? formatRelative(new Date(updatedAt).toISOString(), now) : "—"}
-          foot={<span>{autoRefresh ? "每 2 秒自动刷新" : "已暂停自动刷新"}</span>}
-        />
-      </div>
+      <Card className="conn-card fill" bodyClassName="conn-body">
+        <Toolbar className="conn-toolbar">
+          <div className="input-group conn-search">
+            <Search aria-hidden="true" />
+            <input
+              className="input"
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索主机、IP、规则、进程"
+              aria-label="搜索连接"
+              spellCheck={false}
+            />
+          </div>
+          <Segmented
+            value={network}
+            options={NETWORK_OPTIONS}
+            onChange={setNetwork}
+            size="sm"
+            ariaLabel="按网络类型筛选"
+          />
+          <Segmented value={route} options={ROUTE_OPTIONS} onChange={setRoute} size="sm" ariaLabel="按去向筛选" />
+          <label className="conn-auto">
+            <Switch checked={autoRefresh} onChange={setAutoRefresh} label="自动刷新（每 2 秒）" />
+            <span>自动刷新</span>
+          </label>
+          <ToolbarSpacer />
+          <span
+            className="conn-count"
+            title={connUpdatedAt ? `最近刷新 ${formatClock(new Date(connUpdatedAt).toISOString())}` : "还没有刷新过"}
+          >
+            {rows.length} / {all.length}
+          </span>
+        </Toolbar>
 
-      <Card
-        title="连接明细"
-        subtitle={`${rows.length} / ${summary.count} 条`}
-        action={
-          <Toolbar>
-            <div className="input-group search-input">
-              <Search aria-hidden="true" />
-              <input
-                className="input"
-                type="search"
-                aria-label="搜索连接"
-                placeholder="搜索主机、规则、进程"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-            </div>
-            <Segmented value={network} options={NETWORK_OPTIONS} onChange={setNetwork} size="sm" ariaLabel="网络类型" />
-            <Segmented value={route} options={ROUTE_OPTIONS} onChange={setRoute} size="sm" ariaLabel="路由去向" />
-            <ToolbarSpacer />
-            <label className="inline-switch">
-              <Switch checked={autoRefresh} onChange={setAutoRefresh} label="自动刷新" />
-              <span>自动刷新</span>
-            </label>
-          </Toolbar>
-        }
-      >
-        {status === "loading" && !payload ? (
+        {!connections ? (
           <Skeleton rows={6} />
         ) : rows.length === 0 ? (
           <EmptyState
-            icon={Wifi}
-            title={summary.count === 0 ? "当前没有活动连接" : "没有符合条件的连接"}
+            icon={Waypoints}
+            title={hasFilter ? "没有符合条件的连接" : "当前没有活动连接"}
             description={
-              summary.count === 0
-                ? "发起任意网络请求后，这里会实时出现连接记录。"
-                : "试试切换网络类型或清空搜索关键词。"
+              hasFilter
+                ? "换个关键词或筛选条件试试。"
+                : autoRefresh
+                  ? "内核还没有上报连接，流量产生后会出现在这里。"
+                  : "自动刷新已暂停，打开后继续接收新连接。"
             }
             action={
-              summary.count > 0 ? (
+              hasFilter ? (
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -182,76 +187,95 @@ export function ConnectionsPage() {
                     setRoute("all");
                   }}
                 >
-                  清空过滤
+                  清空筛选
                 </button>
-              ) : undefined
+              ) : (
+                <button type="button" className="btn btn-sm" onClick={() => void loadConnections()}>
+                  <RefreshCw aria-hidden="true" />
+                  立即刷新
+                </button>
+              )
             }
           />
         ) : (
-          <div className="table-wrap scroll" tabIndex={0} role="region" aria-label="连接列表">
-            <table className="table">
-              <caption className="sr-only">连接列表：主机、命中规则、链路、网络、上下行速率与持续时长</caption>
-              {/* 列多且内容长：固定列宽 + nowrap，避免「持续」表头、链路徽章、时长被挤到折行/裁切 */}
+          <div className="table-wrap scroll conn-table-wrap fill" role="region" aria-label="连接列表" tabIndex={0}>
+            <table className="table conn-table">
+              <caption className="sr-only">
+                活动连接列表：主机、匹配规则、出站链路、网络类型、上行、下行与持续时长
+              </caption>
               <colgroup>
-                {/* 域名列给个下限：960 单列时它曾被压到 26px（约 2 字符），表格靠 .table-wrap 横向滚动兜底 */}
-                <col style={{ width: 180 }} />
-                <col style={{ width: 200 }} />
-                <col style={{ width: 96 }} />
-                <col style={{ width: 56 }} />
-                <col style={{ width: 84 }} />
-                <col style={{ width: 84 }} />
-                <col style={{ width: 88 }} />
+                <col />
+                <col className="conn-col-rule" />
+                <col className="conn-col-chain" />
+                <col className="conn-col-net" />
+                <col className="conn-col-num" />
+                <col className="conn-col-num" />
+                <col className="conn-col-dur" />
               </colgroup>
               <thead>
                 <tr>
                   <th scope="col">主机</th>
                   <th scope="col">规则</th>
                   <th scope="col">链路</th>
-                  <th scope="col">网络</th>
-                  <th scope="col" className="right">上行</th>
-                  <th scope="col" className="right">下行</th>
-                  <th scope="col" className="right">持续</th>
+                  <th scope="col" className="conn-th-center">
+                    网络
+                  </th>
+                  <th scope="col" className="right">
+                    上行
+                  </th>
+                  <th scope="col" className="right">
+                    下行
+                  </th>
+                  <th scope="col" className="right">
+                    持续
+                  </th>
                 </tr>
               </thead>
               <tbody>
-                {rows.map((connection) => {
-                  const direct = isDirect(connection);
-                  const startedAt = new Date(connection.start).getTime();
+                {rows.map((row) => {
+                  const direct = row.chains.includes("direct");
+                  const process = row.process_path ? row.process_path.split("/").pop() : null;
+                  const startedAt = new Date(row.start).getTime();
                   const seconds = Number.isNaN(startedAt) ? null : Math.max(0, (now - startedAt) / 1000);
                   return (
-                    <tr key={connection.id}>
-                      <td>
-                        <div className="cell-main">
-                          <span className="cell-title">{connection.host}</span>
-                          <span className="cell-sub mono">
-                            {connection.destination_ip}:{connection.destination_port}
-                            {connection.process_path ? ` · ${connection.process_path.split("/").pop()}` : ""}
+                    <tr key={row.id} className="conn-row">
+                      <td
+                        className="conn-cell-host"
+                        title={`${row.host} → ${row.destination_ip}:${row.destination_port}${
+                          process ? ` · ${process}` : ""
+                        }`}
+                      >
+                        <span className="cell-main">
+                          <b>{row.host}</b>
+                          <span>
+                            {row.destination_ip}:{row.destination_port}
+                            {process ? ` · ${process}` : ""}
                           </span>
-                        </div>
-                      </td>
-                      <td>
-                        <span className="chip cell-rule" title={connection.rule || "default"}>
-                          {connection.rule || "default"}
                         </span>
                       </td>
-                      <td>
-                        {/* 链路只显示第一个 outbound（vps-hy2 / direct）；完整链路进 title，
-                            列宽固定 96px，多了会挤到「网络」列上。 */}
-                        <span
-                          className={cx("chain", direct && "chain-direct")}
-                          title={connection.chains.join(" → ") || "direct"}
-                        >
-                          {connection.chains[0] ?? "direct"}
+                      <td className="conn-cell-rule" title={row.rule}>
+                        <span className="conn-rule">{row.rule ? shortRule(row.rule) : "—"}</span>
+                      </td>
+                      <td className="conn-cell-chain" title={row.chains.join(" → ")}>
+                        <span className={cx("conn-chain", direct && "conn-chain-direct")}>
+                          {row.chains[0] ?? "—"}
                         </span>
                       </td>
-                      <td>
-                        <span className={cx("net-tag", direct && "net-tag-direct")}>
-                          {connection.network.toUpperCase()}
-                        </span>
+                      <td className="conn-cell-net">
+                        <span className="conn-net">{row.network.toUpperCase()}</span>
                       </td>
-                      <td className="right mono">{formatBytes(connection.upload)}</td>
-                      <td className="right mono">{formatBytes(connection.download)}</td>
-                      <td className="right mono">{formatDuration(seconds)}</td>
+                      <td className="conn-cell-num right mono" title={formatBytes(row.upload)}>
+                        {formatBytes(row.upload)}
+                      </td>
+                      <td className="conn-cell-num right mono" title={formatBytes(row.download)}>
+                        {formatBytes(row.download)}
+                      </td>
+                      <td
+                        className="conn-cell-dur right mono"
+                        title={seconds == null ? "—" : `已持续 ${formatDuration(seconds)}`}
+                      >
+                        {seconds == null ? "—" : formatAge(seconds)}
+                      </td>
                     </tr>
                   );
                 })}

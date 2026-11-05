@@ -1,103 +1,83 @@
-// 顶栏：品牌 + 运行状态 + 当前出口 + 主题切换 + 更多菜单。
-// 整条是窗口拖拽区，交互元素加 .no-drag。
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import {
-  CheckCircle2,
-  FolderOpen,
-  Info,
-  Moon,
-  MoreHorizontal,
-  Power,
-  RefreshCw,
-  Server,
-  Sun,
-} from "lucide-react";
+// 顶栏 v0.4：品牌 + 一行状态摘要 + 主题 / 菜单。
+// 设计：没有胶囊、没有渐变；状态只用圆点 + 文本，点击回概览。
+import { useEffect, useRef, useState } from "react";
+import { FolderOpen, Info, MoreHorizontal, Moon, Network, Power, RefreshCw, Sun } from "lucide-react";
 import { backend } from "@/lib/backend";
 import { toastError, toastInfo, toastOk } from "@/lib/errors";
 import { quitApp } from "@/lib/window";
 import { useDataStore } from "@/stores/data";
 import { useUiStore } from "@/stores/ui";
-import { DelayPill } from "./primitives";
+import { DelayPill, IconButton, StatusDot } from "@/components/primitives";
 
 export function TopBar() {
   const snapshot = useDataStore((state) => state.snapshot);
+  const boot = useDataStore((state) => state.boot);
   const nodes = useDataStore((state) => state.nodes);
   const delays = useDataStore((state) => state.delays);
   const saveSettings = useDataStore((state) => state.saveSettings);
-
   const themeMode = useUiStore((state) => state.themeMode);
   const resolvedTheme = useUiStore((state) => state.resolvedTheme);
   const setThemeMode = useUiStore((state) => state.setThemeMode);
   const navigate = useUiStore((state) => state.navigate);
 
   const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const menuBtnRef = useRef<HTMLButtonElement | null>(null);
-  const menuPopRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuBtnRef = useRef<HTMLButtonElement>(null);
+  const menuPopRef = useRef<HTMLDivElement>(null);
 
-  // 菜单打开后焦点进第一项；关掉时焦点回到触发按钮，键盘用户不会丢位置。
-  const closeMenu = () => {
+  const running = snapshot?.running ?? false;
+  const nodeList = nodes?.nodes ?? [];
+  const activeName = nodes?.active ?? "";
+  const activeNode = nodeList.find((node) => node.name === activeName) ?? null;
+  const activeDelay = activeName ? (delays?.[activeName] ?? null) : null;
+  const version = snapshot?.version ?? boot?.version ?? "";
+  const tunLabel = snapshot?.tun_iface ?? "TUN";
+
+  const closeMenu = (restoreFocus: boolean) => {
     setMenuOpen(false);
-    menuBtnRef.current?.focus();
+    if (restoreFocus) menuBtnRef.current?.focus();
   };
 
   useEffect(() => {
     if (!menuOpen) return;
     menuPopRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
-    const onDown = (event: MouseEvent) => {
+    const onPointerDown = (event: MouseEvent) => {
       if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false);
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      // 焦点在菜单里时由菜单自己的 onKeyDown 处理（要把焦点还给按钮）
-      if (menuPopRef.current?.contains(event.target as Node)) return;
-      setMenuOpen(false);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMenu(true);
+      }
     };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
     };
   }, [menuOpen]);
 
-  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+  const onMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     const items = Array.from(menuPopRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
     if (items.length === 0) return;
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    const focusAt = (next: number) => {
+    const index = items.findIndex((item) => item === document.activeElement);
+    if (event.key === "ArrowDown") {
       event.preventDefault();
-      items[(next + items.length) % items.length]?.focus();
-    };
-    switch (event.key) {
-      case "ArrowDown":
-        focusAt(index + 1);
-        break;
-      case "ArrowUp":
-        focusAt(index - 1);
-        break;
-      case "Home":
-        focusAt(0);
-        break;
-      case "End":
-        focusAt(items.length - 1);
-        break;
-      case "Escape":
-        event.preventDefault();
-        closeMenu();
-        break;
-      case "Tab":
-        // 菜单项不是文档流里的完整 Tab 序列，移出菜单就收起
-        setMenuOpen(false);
-        break;
-      default:
-        break;
+      items[(index + 1) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === "Tab") {
+      setMenuOpen(false);
     }
   };
-
-  const running = snapshot?.running ?? false;
-  const activeNode = nodes?.nodes.find((node) => node.name === nodes.active) ?? null;
-  const activeDelay = nodes?.active ? (delays[nodes.active] ?? null) : null;
 
   const toggleTheme = () => {
     const next = resolvedTheme === "dark" ? "light" : "dark";
@@ -105,134 +85,122 @@ export function TopBar() {
     void saveSettings({ theme: next });
   };
 
+  const handleOpenLogs = () => {
+    closeMenu(false);
+    void backend.openLogFolder().catch((error) => toastError(error, "打不开日志目录"));
+  };
+
   const handleCheckUpdate = async () => {
-    closeMenu();
+    closeMenu(false);
     try {
       const info = await backend.checkUpdate();
       if (info.up_to_date) toastOk("已是最新版本", `当前 v${info.current}`);
-      else toastInfo("发现新版本", `${info.current} → ${info.latest ?? "未知"}`);
+      else toastInfo("发现新版本", `v${info.current} → v${info.latest}`);
     } catch (error) {
       toastError(error, "检查更新失败");
     }
   };
 
-  const handleOpenLogs = async () => {
-    closeMenu();
-    try {
-      await backend.openLogFolder();
-    } catch (error) {
-      toastError(error, "无法打开日志目录");
-    }
+  const handleOpenSettings = () => {
+    closeMenu(false);
+    navigate("settings");
   };
+
+  const handleQuit = () => {
+    closeMenu(false);
+    void quitApp();
+  };
+
+  const themeLabel = themeMode === "system" ? "主题：跟随系统" : resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题";
 
   return (
     <header className="topbar app-topbar drag">
       <div className="brand no-drag">
-        <span className="brand-mark">
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path
-              d="M8 1.6 13.4 4.4v7.2L8 14.4 2.6 11.6V4.4L8 1.6Z"
-              fill="none"
-              stroke="var(--accent)"
-              strokeWidth="1.2"
-              strokeLinejoin="round"
-            />
-            <circle cx="8" cy="8" r="2.1" fill="var(--accent-2)" />
+        <span className="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 16 16" fill="none">
+            <path d="M8 1.4 13.7 4.7v6.6L8 14.6 2.3 11.3V4.7L8 1.4Z" stroke="currentColor" strokeWidth="1.2" />
+            <circle cx="8" cy="8" r="1.6" fill="currentColor" />
           </svg>
         </span>
         <span className="brand-name">ProxyCtl</span>
-        {snapshot && <span className="brand-ver">v{snapshot.version}</span>}
+        {version && <span className="brand-ver">v{version}</span>}
       </div>
 
-      <div className="topbar-sep" />
+      <span className="topbar-sep" aria-hidden="true" />
 
-      <span className={running ? "pill pill-ok no-drag" : "pill pill-muted no-drag"}>
-        <span className={running ? "dot dot-live" : "dot"} />
-        {running ? "运行中" : "已停止"}
-      </span>
-
-      {activeNode && (
-        <span
-          className="pill pill-accent pill-truncate no-drag"
-          title={`${activeNode.name} · ${activeNode.type} · ${activeNode.server}:${activeNode.port}`}
-        >
-          <Server aria-hidden="true" />
-          {/* 节点名可长可短：超宽时在胶囊内省略，避免把右侧动作挤出顶栏 */}
-          <span className="truncate">{activeNode.name}</span>
-        </span>
-      )}
-
-      {activeDelay != null && <DelayPill delay={activeDelay} title="当前节点延迟" />}
+      <button
+        type="button"
+        className="topbar-status no-drag"
+        onClick={() => navigate("overview")}
+        title="回到概览"
+      >
+        <StatusDot tone={running ? "ok" : "muted"} size="sm" />
+        <span>{running ? "运行中" : "已停止"}</span>
+        {activeNode && (
+          <>
+            <span className="hint" aria-hidden="true">
+              ·
+            </span>
+            <span className="topbar-status-node">{activeNode.name}</span>
+          </>
+        )}
+        {activeDelay != null && (
+          <>
+            <span className="hint" aria-hidden="true">
+              ·
+            </span>
+            <DelayPill delay={activeDelay} title={`${activeNode?.name ?? ""} 延迟`} />
+          </>
+        )}
+      </button>
 
       {snapshot?.tun_enabled && (
-        <span className="pill pill-muted no-drag" title={snapshot.tun_iface ?? undefined}>
-          TUN {snapshot.tun_iface ?? ""}
+        <span className="topbar-meta no-drag" title={snapshot.tun_ready ? `TUN ${tunLabel} 已就绪` : `TUN ${tunLabel} 未就绪`}>
+          <Network aria-hidden="true" />
+          <span>{tunLabel}</span>
+          {!snapshot.tun_ready && <span>未就绪</span>}
         </span>
       )}
 
-      <div className="topbar-actions no-drag">
-        <button
-          type="button"
-          className="btn btn-icon btn-ghost"
-          aria-label={resolvedTheme === "dark" ? "切换到浅色" : "切换到深色"}
-          title={resolvedTheme === "dark" ? "切换到浅色" : "切换到深色"}
-          onClick={toggleTheme}
-        >
-          {resolvedTheme === "dark" ? <Moon aria-hidden="true" /> : <Sun aria-hidden="true" />}
-        </button>
+      <span className="topbar-spacer" />
 
+      <div className="topbar-actions no-drag">
+        <IconButton icon={resolvedTheme === "dark" ? Sun : Moon} label={themeLabel} onClick={toggleTheme} />
         <div className="topbar-menu" ref={menuRef}>
           <button
-            ref={menuBtnRef}
             type="button"
+            ref={menuBtnRef}
             className="btn btn-icon btn-ghost"
-            aria-label="更多"
+            aria-label="更多操作"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
             data-active={menuOpen ? "true" : undefined}
             onClick={() => setMenuOpen((open) => !open)}
-            onKeyDown={(event) => {
-              // 只接 ArrowDown：Enter/Space 走原生 click，重复处理会开关两次
-              if (event.key === "ArrowDown" && !menuOpen) {
-                event.preventDefault();
-                setMenuOpen(true);
-              }
-            }}
           >
             <MoreHorizontal aria-hidden="true" />
           </button>
           {menuOpen && (
-            <div ref={menuPopRef} className="menu topbar-menu-pop" role="menu" onKeyDown={onMenuKeyDown}>
-              <button type="button" className="menu-item" role="menuitem" onClick={handleOpenLogs}>
+            <div
+              className="menu topbar-menu-pop"
+              ref={menuPopRef}
+              role="menu"
+              aria-label="更多操作"
+              onKeyDown={onMenuKeyDown}
+            >
+              <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={handleOpenLogs}>
                 <FolderOpen aria-hidden="true" />
                 打开日志目录
               </button>
-              <button type="button" className="menu-item" role="menuitem" onClick={handleCheckUpdate}>
+              <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => void handleCheckUpdate()}>
                 <RefreshCw aria-hidden="true" />
                 检查更新
               </button>
-              <button
-                type="button"
-                className="menu-item"
-                role="menuitem"
-                onClick={() => {
-                  closeMenu();
-                  navigate("settings");
-                }}
-              >
+              <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={handleOpenSettings}>
                 <Info aria-hidden="true" />
                 关于与设置
               </button>
-              <div className="menu-sep" />
-              <button
-                type="button"
-                className="menu-item"
-                role="menuitem"
-                onClick={() => {
-                  closeMenu();
-                  void quitApp();
-                }}
-              >
+              <div className="menu-sep" role="separator" />
+              <button type="button" className="menu-item" role="menuitem" tabIndex={-1} data-danger="true" onClick={handleQuit}>
                 <Power aria-hidden="true" />
                 退出 ProxyCtl
               </button>
@@ -240,12 +208,6 @@ export function TopBar() {
           )}
         </div>
       </div>
-
-      {themeMode === "system" && (
-        <span className="topbar-theme-hint" title="跟随系统外观">
-          <CheckCircle2 aria-hidden="true" />
-        </span>
-      )}
     </header>
   );
 }

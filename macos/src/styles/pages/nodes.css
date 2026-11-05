@@ -1,0 +1,274 @@
+/* 节点页（v0.4 近单色）：工具栏 + 紧凑表格 + 行内展开详情。
+ * 只消费 tokens.css 的变量：无渐变、无投影、无彩色块，发丝线分界。
+ * 选择器统一带 .nodes-page 前缀——页面 CSS 的级联顺序早于 ui.css，靠特异性覆盖。 */
+
+/* ============================================================ 卡片与工具栏 */
+
+.nodes-page .nodes-card {
+  overflow: hidden;
+}
+
+.nodes-page .nodes-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+}
+
+.nodes-page .nodes-toolbar {
+  padding: 8px 12px;
+  border-bottom: var(--hairline) solid var(--line-soft);
+}
+
+.nodes-page .nodes-search {
+  flex: 0 1 220px;
+  max-width: 240px;
+}
+
+.nodes-page .nodes-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
+  flex: none;
+}
+
+/* 空态 / 骨架直接铺在无边距的卡片体里，补回内边距 */
+.nodes-page .nodes-body > .skeleton {
+  padding: 12px;
+}
+
+/* ============================================================ 表格骨架 */
+
+.nodes-page .nodes-table-wrap {
+  min-width: 0;
+}
+
+.nodes-page .nodes-table {
+  min-width: 680px;
+}
+
+.nodes-page .nodes-table .nd-col-dot {
+  width: 30px;
+}
+
+.nodes-page .nodes-table .nd-col-type {
+  width: 104px;
+}
+
+.nodes-page .nodes-table .nd-col-server {
+  width: 150px;
+}
+
+.nodes-page .nodes-table .nd-col-bw {
+  width: 88px;
+}
+
+.nodes-page .nodes-table .nd-col-delay {
+  width: 80px;
+}
+
+.nodes-page .nodes-table .nd-col-switch {
+  width: 56px;
+}
+
+.nodes-page .nodes-table .nd-col-more {
+  width: 32px;
+}
+
+.nodes-page .nodes-table tbody td {
+  height: 32px;
+}
+
+/* ============================================================ 单元格 */
+
+.nodes-page .nd-cell-dot {
+  padding: 0 4px 0 12px;
+}
+
+.nodes-page .nd-cell-dot .node-dot {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.nodes-page .nd-cell-name {
+  padding-right: 10px;
+}
+
+.nodes-page .nd-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.nodes-page .nd-check {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--accent);
+}
+
+.nodes-page .nd-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.nodes-page .nd-remark {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.nodes-page .nd-cell-type {
+  padding-right: 4px;
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+.nodes-page .nd-cell-server .mono {
+  color: var(--text-2);
+}
+
+.nodes-page .nd-cell-bw {
+  color: var(--text-2);
+}
+
+.nodes-page .nd-th-switch {
+  padding: 0 4px;
+  text-align: center;
+}
+
+.nodes-page .nd-cell-switch {
+  padding: 0;
+  text-align: center;
+}
+
+.nodes-page .nd-switch {
+  display: inline-flex;
+  align-items: center;
+}
+
+.nodes-page .nd-cell-more {
+  padding: 0 2px 0 0;
+  text-align: center;
+}
+
+.nodes-page .nd-expand {
+  color: var(--text-3);
+}
+
+.nodes-page .nd-chevron {
+  width: 14px;
+  height: 14px;
+}
+
+.nodes-page .nd-chevron[data-open="true"] {
+  transform: rotate(180deg);
+  color: var(--text-2);
+}
+
+/* 停用节点：只弱化文字，不用整行 opacity（否则开关也跟着灰掉） */
+.nodes-page .nodes-table tr.nd-row[data-disabled="true"] .nd-name {
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.nodes-page .nodes-table tr.nd-row[data-disabled="true"] .nd-cell-type,
+.nodes-page .nodes-table tr.nd-row[data-disabled="true"] .nd-cell-server .mono,
+.nodes-page .nodes-table tr.nd-row[data-disabled="true"] .nd-cell-bw {
+  color: var(--text-3);
+}
+
+/* 当前出口：整行轻底色（hover 时略强一档），不做左侧色条 */
+.nodes-page .nodes-table tbody tr.nd-row[data-active="true"] td {
+  background: var(--accent-softer);
+}
+
+.nodes-page .nodes-table tbody tr.nd-row[data-active="true"]:hover td {
+  background: var(--accent-soft);
+}
+
+/* ============================================================ 展开详情行 */
+
+.nodes-page .nodes-table tbody tr.nd-detail-row td {
+  height: auto;
+  padding: 0;
+  border-bottom: var(--hairline) solid var(--line);
+  background: var(--surface-2);
+  white-space: normal;
+  overflow: visible;
+}
+
+.nodes-page .nd-detail {
+  padding: 10px 14px 12px 30px;
+}
+
+.nodes-page .nd-detail-kv {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px 24px;
+  margin: 0;
+}
+
+/* 每组 kv 内部用「固定标签列 + 左对齐值」，避免值贴着下一个标签读串 */
+.nodes-page .nd-detail-kv .kv {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0;
+  border-top: 0;
+}
+
+.nodes-page .nd-detail-kv .kv-v {
+  text-align: left;
+}
+
+.nodes-page .nd-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: var(--hairline) solid var(--line-soft);
+}
+
+.nodes-page .nd-detail-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 2px;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.nodes-page .nd-detail-current svg {
+  width: 13px;
+  height: 13px;
+}
+
+.nodes-page .nd-detail-note {
+  margin-left: 4px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+@media (max-width: 1040px) {
+  .nodes-page .nd-detail-kv {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

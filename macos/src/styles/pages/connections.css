@@ -1,0 +1,131 @@
+/* 连接页（v0.4 近单色）：工具栏 + 紧凑表格。
+ * 列宽按设计稿比例：主机 2fr / 规则 0.8fr / 链路 0.8fr，其余固定列用百分比近似。
+ * 无彩色标签、无投影；直连链路只用弱化色区分。选择器带 .conn-page 前缀以覆盖 ui.css。 */
+
+/* ============================================================ 卡片与工具栏 */
+
+.conn-page .conn-card {
+  overflow: hidden;
+}
+
+.conn-page .conn-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+}
+
+.conn-page .conn-toolbar {
+  padding: 8px 12px;
+  border-bottom: var(--hairline) solid var(--line-soft);
+}
+
+.conn-page .conn-search {
+  flex: 0 1 230px;
+  max-width: 250px;
+}
+
+.conn-page .conn-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.conn-page .conn-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  white-space: nowrap;
+  flex: none;
+}
+
+.conn-page .conn-body > .skeleton {
+  padding: 12px;
+}
+
+/* ============================================================ 表格 */
+
+.conn-page .conn-table-wrap {
+  min-width: 0;
+}
+
+.conn-page .conn-table {
+  min-width: 660px;
+}
+
+.conn-page .conn-table .conn-col-rule {
+  width: 13%;
+}
+
+.conn-page .conn-table .conn-col-chain {
+  width: 13%;
+}
+
+.conn-page .conn-table .conn-col-net {
+  width: 7%;
+}
+
+.conn-page .conn-table .conn-col-num {
+  width: 10%;
+}
+
+.conn-page .conn-table .conn-col-dur {
+  width: 9%;
+}
+
+/* 主机两行：host 一行 + ip:port · 进程 一行，行高 34 才能放下 */
+.conn-page .conn-table tbody td {
+  height: 34px;
+}
+
+.conn-page .conn-cell-host {
+  padding-right: 12px;
+}
+
+.conn-page .conn-cell-host .cell-main b {
+  font-size: 12.5px;
+}
+
+.conn-page .conn-cell-rule {
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+.conn-page .conn-chain {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+/* 直连不走上游节点，用弱化色与代理行区分（唯一的状态色例外） */
+.conn-page .conn-chain-direct {
+  color: var(--text-3);
+}
+
+.conn-page .conn-th-center,
+.conn-page .conn-cell-net {
+  text-align: center;
+}
+
+.conn-page .conn-cell-net {
+  padding: 0 4px;
+}
+
+.conn-page .conn-net {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.conn-page .conn-cell-num {
+  color: var(--text-2);
+}
+
+.conn-page .conn-cell-dur {
+  color: var(--text-3);
+}

@@ -68,7 +68,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl list / show <node>` | 节点列表 / 详情（脱敏） |
 | `proxyctl up [--node us] [--tun]` | 启动；默认开系统代理，`--tun` 为全局接管 |
 | `proxyctl down / restart` | 停止 / 重启（重启 TUN 需要 root） |
-| `proxyctl reload` | 热重载配置：内核不重启、连接不断、**不需要 root**（改完规则立刻生效） |
+| `proxyctl reload` | 尝试热重载配置：内核真支持才生效；不支持时（sing-box 1.12.x 的 `PUT /configs` 是空实现）明确报错并提示重启，不再谎报成功 |
 | `proxyctl switch <node>` | 热切换节点（不重启内核） |
 | `proxyctl test [node...]` | 延迟测试（走 clash API） |
 | `proxyctl speed [--parallel 4]` | 单连接 / 多并发下载测速 |
@@ -76,10 +76,10 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl doctor` | 体检：内核/DNS 加密/配置/规则集/端口/系统代理 + TUN 接管、系统 DNS、config.json 权限、clash api 鉴权、日志真实报错（有真实问题才算失败） |
 | `proxyctl log [--errors]` | 看日志；`--errors` 把本次运行的报错按类别聚合，并区分「网络切换噪音」 |
 | `proxyctl log-trim [--max-mb N]` | 把内核日志原地压回体积上限（`nodes.json → client.log_max_mb`，默认 8MB） |
-| `proxyctl wake [--gap N]` | 睡眠唤醒自愈：热重载重建 hy2/DoH 连接 + 压日志（客户端 App 自动调用） |
+| `proxyctl wake [--gap N]` | 睡眠唤醒自愈：内核真支持热重载才重建 hy2/DoH 连接（否则如实回 skipped）+ 压日志（客户端 App 自动调用） |
 | `proxyctl stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
 | `proxyctl explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
-| `proxyctl allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥；默认就地热重载，`--restart` 走完整重启） |
+| `proxyctl allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥；内核支持热重载时立刻生效，否则提示重启内核；`--restart` 走完整重启） |
 | `proxyctl route [list\|rm\|clear]` | 查看 / 清理显式分流名单 |
 | `proxyctl agent install` | 开机自启（与 `launchd/` 模板同一套机制；TUN 模式需 root，不会静默降级） |
 | `proxyctl rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出） |
@@ -172,6 +172,16 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 `set -u` 下直接 `unbound variable` 退出。这个坑在 `install.sh` / `get.sh` /
 `build-release.sh` 里各踩过一次，排查时极难看出（报错信息把变量名和中文混在一起）。
 
+**别把 clash API 的 204 当成"配置已生效"。** sing-box 1.12.x 的
+`experimental/clashapi/configs.go` 里，`PUT /configs` 的整个实现就是
+`render.NoContent(w, r)` —— 不读 `path`、不校验、永远回 204，连一个不存在的配置文件
+也照收。所以"HTTP 成功"在这里是假信号：`proxyctl reload` 老版本看到 204 就打印
+「✔ 配置已热重载」，实际上内核一个字节都没换（TUN 里改完 route/dns 规则，流量仍走旧规则）。
+现在的做法：先拿一个**一定不存在**的路径探测内核是否真实现，真实现才 PUT，并用
+`GET /proxies` 复核（启用节点齐全、停用节点不在），任一不满足就非零退出；不支持时明确
+告诉用户重启内核（App 菜单栏「重启内核」走特权助手，免 sudo；或 `sudo proxyctl restart`）。
+`proxyctl wake` 与 `allow/deny` 共用这套判断，不再假称"已重载传输层 / 新规则立刻生效"。
+
 其余约定：
 
 - `proxyctl` 是单文件、零第三方依赖（`subcmd.py` 里 `import yaml` 是可选加速，缺了走内置最小解析器）。
@@ -203,6 +213,25 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+### 0.3.4（2026-11-05）
+
+- **修掉 `proxyctl reload` 的假成功**：sing-box 1.12.x 的 clash API `PUT /configs` 是空实现
+  （`experimental/clashapi/configs.go` 里只有 `render.NoContent`），不读配置、永远回 204。
+  老代码只看状态码就打印「✔ 配置已热重载」，实际内核一个字节都没换。现在先拿一个不存在的
+  路径探测内核能力，真实现才 PUT，并用 `GET /proxies` 复核启用/停用节点；不支持时非零退出、
+  `--json` 回 `{"ok": false, "reloaded": false, "reason": "noop"}`，并提示重启内核
+  （App 菜单栏「重启内核」走特权助手，免 sudo；或 `sudo proxyctl restart`）。
+- **`proxyctl wake` / `allow` / `deny` 同步不再谎报**：唤醒自愈在空实现内核上如实回
+  `reloaded: false` + skipped 原因，不再写「已重载传输层」日志标记；改分流名单后不再打印
+  「新规则立刻生效（内核没重启）」，只说配置已写入、要重启内核才生效。
+- **延迟口径与色阶对齐**：`proxyctl test` / `monitor` 报的是「经代理完整握手 ≈ 3×RTT」，
+  不是网络 RTT（洛杉矶 ~400 ms 属正常），表头与注释已写明；macOS 客户端 `delayTone`
+  阈值从 `<100/<200/<400/≥400` 改为 `<250/<450/<800/≥800`，不再把正常节点判红。
+- **`stats --sample` 改真测**：以前读 `/proxies` 的 history，只有手动测速才更新，空闲时画出
+  一条恒定的陈旧延迟线（曾长期显示 527 ms）；现在每次都走 `delay_test` 现测。
+- 回归测试补 `[F33]`（空实现必须报错、真实现才成功、回了 2xx 但节点没换也算失败）与
+  `[F34]`（改名单后的文案），并同步更新唤醒自愈用例。
 
 ### 0.3.3（2026-10-30）
 

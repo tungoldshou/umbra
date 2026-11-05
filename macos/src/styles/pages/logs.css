@@ -1,0 +1,210 @@
+/* 日志页：诊断摘要折叠条 + 全宽实时日志。
+ * 整页固定高度，日志面板吃掉剩余空间——展开/收起摘要只会压缩日志区，不会把页面撑高或裁掉底部。 */
+
+.logs-page {
+  /* 必须给确定高度，否则日志行会把整页撑高（flex 百分比基在不定高容器里退化成内容高度）。
+   * 100% 撑满 .page 内容盒，日志区只在自己的滚动容器里增长。 */
+  height: 100%;
+  min-height: 0;
+}
+
+/* ------------------------------------------------------------ 诊断摘要折叠条 */
+
+.diag-strip {
+  flex: none;
+  background: var(--surface);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.diag-hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px 0 6px;
+  min-height: 34px;
+}
+
+.diag-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  margin: 0;
+  padding: 0 6px;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-md);
+  color: var(--text-2);
+  text-align: left;
+  transition: background-color var(--dur-1) var(--ease-out);
+}
+
+.diag-toggle:hover {
+  background: var(--hover);
+}
+
+.diag-chevron {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--text-3);
+}
+
+.diag-chevron[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+.diag-title {
+  flex: none;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.diag-counts {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  margin-left: 4px;
+}
+
+.diag-body {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 16px;
+  padding: 10px 12px 12px;
+  border-top: var(--hairline) solid var(--line-soft);
+}
+
+.diag-group {
+  min-width: 0;
+}
+
+.diag-group-hd {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--text-2);
+}
+
+.diag-group-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-group-count {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.diag-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-3);
+}
+
+.diag-line,
+.diag-more {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-more {
+  color: var(--text-3);
+  opacity: 0.8;
+}
+
+.diag-empty {
+  grid-column: 1 / -1;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 17px;
+}
+
+@media (max-width: 1040px) {
+  .diag-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ------------------------------------------------------------ 实时日志 */
+
+.logs-page > .log-card {
+  flex: 1 1 0%;
+  min-height: 0;
+}
+
+.log-card > .log-card-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+}
+
+.log-toolbar {
+  flex: none;
+  padding: 8px 12px;
+}
+
+.log-card-body > .empty {
+  flex: 1;
+}
+
+.log-wrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.log-view {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 0;
+  border-top: var(--hairline) solid var(--line-soft);
+  border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px);
+}
+
+.log-view:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.log-view .log-row {
+  flex: none;
+  padding: 0 12px;
+}
+
+.log-view .log-ts {
+  width: 58px;
+  flex: none;
+}
+
+.log-jump {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  background: var(--surface-2);
+  border: var(--hairline) solid var(--line-strong);
+}

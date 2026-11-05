@@ -1,102 +1,109 @@
-/* ProxyCtl design tokens — 单一事实来源：App 与 design/preview.html 共用。
+/* ProxyCtl design tokens v0.4 — 近单色 / 单蓝 / 发丝线，唯一事实来源。
  *
- * 规则（设计负责人维护，其他同学只读）：
- *  1. 已发布的 token 不重命名、不删除（页面已在引用），只允许追加与微调数值。
- *  2. 颜色一律走语义 token，组件里不写死 hex（图表渐变除外，见 --chart-*）。
- *  3. 深色是默认与主设计面；浅色通过 :root[data-theme="light"] 整体覆盖。
+ * v0.4 方向（2026-11-06 改版）：
+ *  - 一个蓝色（--accent）承担全部交互强调；绿/黄/红只表示状态，不做装饰。
+ *  - 表面靠灰阶层级 + 1px 发丝线区分，不靠渐变、光晕、彩色投影。
+ *  - 图表仅用蓝色深浅区分上下行（--chart-down / --chart-up）。
+ *  - 圆角收敛到 3/4/6/8/10/12 六档，尺寸以 26~32px 控件为主。
+ *
+ * 兼容约定：已发布的 token 名字不删不改，旧装饰性 token（渐变/光晕/玻璃高光）
+ * 一律降级为扁平值或 none，供未迁移代码安全回退；迁移完成后在 0.5 清理。
+ * 颜色只走语义 token，页面与组件里不写死 hex（图表 stroke 允许走 --chart-*）。
  */
 :root {
   color-scheme: dark;
 
   /* ---------- 表面 ---------- */
-  --bg: #08090d;
-  --bg-deep: #050609;
-  --surface: #0e1016;
-  --surface-2: #141822;
-  --surface-3: #1a1f2b;
-  --surface-raised: #171b25; /* 悬浮层 / 弹层 / 选中态之上的一档 */
-  --surface-inset: rgba(0, 0, 0, 0.28); /* 内凹井：图表底、代码块、进度槽 */
-  --line: rgba(255, 255, 255, 0.07);
-  --line-strong: rgba(255, 255, 255, 0.12);
+  --bg: #17181b; /* 窗口底 */
+  --bg-deep: #121316; /* 侧栏 / 内凹井 / 日志底 */
+  --surface: #1d1f23; /* 卡片 */
+  --surface-2: #24262b; /* 控件底 / hover */
+  --surface-3: #2c2f35; /* 选中 / 按下 */
+  --surface-raised: #232529; /* 浮层（菜单、tooltip、分段选中） */
+  --surface-inset: rgba(0, 0, 0, 0.18);
+  --line: rgba(255, 255, 255, 0.075);
+  --line-strong: rgba(255, 255, 255, 0.14);
   --line-soft: rgba(255, 255, 255, 0.045);
-  --hover: rgba(255, 255, 255, 0.055);
-  --hover-strong: rgba(255, 255, 255, 0.09);
-  --track: rgba(255, 255, 255, 0.08);
+  --hover: rgba(255, 255, 255, 0.045);
+  --hover-strong: rgba(255, 255, 255, 0.075);
+  --track: rgba(255, 255, 255, 0.1);
 
-  /* ---------- 文本（对 --surface 至少 4.5:1，--text-3 用于 11px 以上辅助文案） ---------- */
-  --text: #f3f4f8;
-  --text-2: #a3a9b8;
-  --text-3: #8b91a2;
+  /* ---------- 文本（对 --surface：text 12:1 / text-2 7:1 / text-3 4.6:1） ---------- */
+  --text: #eceef1;
+  --text-2: #a8adb6;
+  --text-3: #868b94;
   --text-on-accent: #ffffff;
 
-  /* ---------- 品牌 ---------- */
-  --accent: #6c8cff;
-  --accent-2: #2ed9c3;
-  --accent-3: #b274ff;
-  --accent-soft: rgba(108, 140, 255, 0.14);
-  --accent-softer: rgba(108, 140, 255, 0.08);
-  --accent-line: rgba(108, 140, 255, 0.34);
-  --accent-glow: rgba(108, 140, 255, 0.55);
-  --ok: #33d6a6;
-  --warn: #f5c451;
-  --danger: #ff6b6b;
-  --ok-soft: rgba(51, 214, 166, 0.12);
-  --warn-soft: rgba(245, 196, 81, 0.12);
-  --danger-soft: rgba(255, 107, 107, 0.12);
-  --ok-line: rgba(51, 214, 166, 0.2);
-  --warn-line: rgba(245, 196, 81, 0.2);
-  --danger-line: rgba(255, 107, 107, 0.2);
+  /* ---------- 强调：唯一蓝色 ---------- */
+  --accent: #5c98ff; /* 文本/图标/描边用，对 surface 5.8:1，对 accent-soft 4.8:1 */
+  --accent-solid: #2f6fe0; /* 实心按钮底，白字 4.7:1 */
+  --accent-solid-hover: #3a7ae8;
+  --accent-soft: rgba(92, 152, 255, 0.14);
+  --accent-softer: rgba(92, 152, 255, 0.07);
+  --accent-line: rgba(92, 152, 255, 0.38);
 
-  /* ---------- 延迟色阶（format.ts delayTone 的五档） ---------- */
+  /* ---------- 语义状态（只表状态，不做大面积底色） ---------- */
+  --ok: #3fb950;
+  --warn: #d9a441;
+  --danger: #ff6b63;
+  --ok-soft: rgba(63, 185, 80, 0.13);
+  --warn-soft: rgba(217, 164, 65, 0.13);
+  --danger-soft: rgba(255, 107, 99, 0.13);
+  --ok-line: rgba(63, 185, 80, 0.3);
+  --warn-line: rgba(217, 164, 65, 0.3);
+  --danger-line: rgba(255, 107, 99, 0.3);
+
+  /* ---------- 延迟色阶（format.ts delayTone 五档） ---------- */
   --tone-ok: var(--ok);
-  --tone-good: #6f9dff;
+  --tone-good: var(--accent);
   --tone-warn: var(--warn);
   --tone-danger: var(--danger);
   --tone-muted: var(--text-3);
 
-  /* ---------- 图表 ---------- */
-  --chart-down: #6c8cff;
-  --chart-up: #2ed9c3;
+  /* ---------- 图表：只有蓝色深浅 ---------- */
+  --chart-down: #5c98ff;
+  --chart-up: #a9c6f5;
   --chart-grid: rgba(255, 255, 255, 0.055);
   --chart-axis: rgba(255, 255, 255, 0.16);
-  --chart-fill-down: rgba(108, 140, 255, 0.26);
-  --chart-fill-up: rgba(46, 217, 195, 0.2);
-  --chart-cursor: rgba(255, 255, 255, 0.32);
+  --chart-fill-down: rgba(92, 152, 255, 0.11);
+  --chart-fill-up: rgba(169, 198, 245, 0.1);
+  --chart-cursor: rgba(255, 255, 255, 0.28);
 
-  /* ---------- 渐变与阴影 ---------- */
-  --grad-accent: linear-gradient(135deg, #4b63e0, #4358d6 45%, #3a4dc8);
-  --grad-accent-line: linear-gradient(90deg, #6c8cff, #2ed9c3);
-  --grad-aurora:
-    radial-gradient(1200px 620px at 18% -12%, rgba(108, 140, 255, 0.11), transparent 62%),
-    radial-gradient(900px 520px at 102% -4%, rgba(178, 116, 255, 0.08), transparent 56%);
-  --card-grad: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.012));
-  --card-grad-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.018));
-  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 8px 24px rgba(0, 0, 0, 0.35);
-  --shadow-pop: 0 18px 60px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
-  --shadow-accent: 0 6px 18px rgba(90, 120, 240, 0.35);
-  --focus-ring: 0 0 0 3px rgba(108, 140, 255, 0.28);
+  /* ---------- 兼容别名：旧装饰性 token 全部扁平化，勿在新代码使用 ---------- */
+  --accent-2: var(--accent);
+  --accent-3: var(--accent);
+  --accent-hover: var(--accent-solid-hover);
+  --accent-glow: transparent;
+  --grad-accent: var(--accent-solid);
+  --grad-accent-line: none;
+  --grad-aurora: none;
+  --card-grad: none;
+  --card-grad-hover: none;
 
-  /* 阴影层级（elevation）：e1 卡内浮起 / e2 菜单与 tooltip / e3 模态与面板 */
-  --elev-1: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 12px rgba(0, 0, 0, 0.24);
-  --elev-2: 0 4px 10px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.42);
-  --elev-3: 0 8px 20px rgba(0, 0, 0, 0.36), 0 32px 80px rgba(0, 0, 0, 0.58);
-  --shadow-panel: 0 12px 28px rgba(0, 0, 0, 0.42), 0 40px 96px rgba(0, 0, 0, 0.55),
-    0 0 0 1px rgba(255, 255, 255, 0.09), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+  /* ---------- 阴影：只用于浮层，卡片只有发丝线 ---------- */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.42), 0 0 0 1px var(--line-strong);
+  --shadow-accent: none;
+  --focus-ring: 0 0 0 3px var(--accent-softer);
+  --elev-1: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --elev-2: 0 6px 18px rgba(0, 0, 0, 0.38);
+  --elev-3: 0 14px 40px rgba(0, 0, 0, 0.5);
+  --shadow-panel: 0 10px 30px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--line-strong);
 
-  /* ---------- 玻璃（菜单栏面板 / 弹层） ---------- */
-  --glass: rgba(18, 21, 29, 0.74);
-  --glass-strong: rgba(14, 16, 22, 0.9);
-  --glass-border: rgba(255, 255, 255, 0.1);
-  --glass-blur: 28px;
-  --glass-highlight: linear-gradient(180deg, rgba(255, 255, 255, 0.08), transparent 42%);
+  /* ---------- 玻璃（仅菜单栏面板 / 模态） ---------- */
+  --glass: rgba(29, 31, 35, 0.86);
+  --glass-strong: rgba(18, 19, 22, 0.94);
+  --glass-border: var(--line-strong);
+  --glass-blur: 20px;
+  --glass-highlight: none;
 
   /* ---------- 尺寸 ---------- */
-  --radius-xs: 6px;
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --radius-xl: 20px;
-  --radius-2xl: 26px;
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+  --radius-2xl: 12px;
   --radius-pill: 999px;
   --space-1: 4px;
   --space-2: 8px;
@@ -106,10 +113,10 @@
   --space-6: 24px;
   --space-7: 32px;
   --space-8: 48px;
-  --sidebar-w: 220px;
-  --topbar-h: 52px;
-  --gutter: 24px; /* 内容区左右内边距 */
-  --card-gap: 16px; /* 卡片纵向间距；横向网格用 12px */
+  --sidebar-w: 208px;
+  --topbar-h: 46px;
+  --gutter: 20px; /* 内容区左右内边距 */
+  --card-gap: 12px; /* 卡片间距 */
   --panel-w: 380px;
   --panel-h: 560px;
   --hairline: 1px;
@@ -119,16 +126,16 @@
     "Helvetica Neue", sans-serif;
   --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
 
-  /* ---------- 动效 ---------- */
-  --ease-out: cubic-bezier(0.22, 0.8, 0.24, 1);
+  /* ---------- 动效（只用于状态过渡，不做入场装饰） ---------- */
+  --ease-out: cubic-bezier(0.2, 0.7, 0.3, 1);
   --ease-in-out: cubic-bezier(0.45, 0.05, 0.55, 0.95);
   --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
-  --dur-0: 80ms;
-  --dur-1: 120ms;
-  --dur-2: 160ms;
-  --dur-3: 220ms;
-  --dur-4: 320ms;
-  --orb-cycle: 3.2s;
+  --dur-0: 60ms;
+  --dur-1: 90ms;
+  --dur-2: 120ms;
+  --dur-3: 160ms;
+  --dur-4: 220ms;
+  --orb-cycle: 0s; /* 已废弃：光球动效移除 */
 
   /* ---------- 层级 ---------- */
   --z-nav: 10;
@@ -141,94 +148,83 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f6f7fb;
-  --bg-deep: #eef0f6;
+  --bg: #f4f4f6;
+  --bg-deep: #ececef;
   --surface: #ffffff;
-  --surface-2: #f1f3f9;
-  --surface-3: #e8ebf3;
+  --surface-2: #f2f2f4;
+  --surface-3: #e7e7ea;
   --surface-raised: #ffffff;
-  --surface-inset: rgba(15, 20, 40, 0.035);
-  --line: rgba(15, 20, 40, 0.08);
-  --line-strong: rgba(15, 20, 40, 0.14);
-  --line-soft: rgba(15, 20, 40, 0.05);
-  --hover: rgba(15, 20, 40, 0.05);
-  --hover-strong: rgba(15, 20, 40, 0.08);
-  --track: rgba(15, 20, 40, 0.08);
+  --surface-inset: rgba(0, 0, 0, 0.03);
+  --line: rgba(0, 0, 0, 0.09);
+  --line-strong: rgba(0, 0, 0, 0.16);
+  --line-soft: rgba(0, 0, 0, 0.055);
+  --hover: rgba(0, 0, 0, 0.04);
+  --hover-strong: rgba(0, 0, 0, 0.07);
+  --track: rgba(0, 0, 0, 0.1);
 
-  --text: #14161f;
-  --text-2: #5a6070;
-  --text-3: #606674;
+  --text: #1c1d20;
+  --text-2: #5c6068;
+  --text-3: #62666e; /* 对 --bg 5.2:1、对 --bg-deep 4.9:1 */
   --text-on-accent: #ffffff;
 
-  --accent: #3b51c4;
-  --accent-2: #0d8f7d;
-  --accent-3: #8b4de8;
-  --accent-soft: rgba(59, 81, 196, 0.1);
-  --accent-softer: rgba(59, 81, 196, 0.06);
-  --accent-line: rgba(59, 81, 196, 0.28);
-  --accent-glow: rgba(59, 81, 196, 0.4);
-  --ok: #0a6a50;
-  --warn: #7d560f;
-  --danger: #a83232;
-  --ok-soft: rgba(10, 106, 80, 0.1);
-  --warn-soft: rgba(125, 86, 15, 0.1);
-  --danger-soft: rgba(168, 50, 50, 0.1);
-  --ok-line: rgba(10, 106, 80, 0.22);
-  --warn-line: rgba(125, 86, 15, 0.22);
-  --danger-line: rgba(168, 50, 50, 0.22);
+  --accent: #0b63ce; /* 对白 5.7:1 */
+  --accent-solid: #0b63ce;
+  --accent-solid-hover: #0956b4;
+  --accent-soft: rgba(11, 99, 206, 0.1);
+  --accent-softer: rgba(11, 99, 206, 0.05);
+  --accent-line: rgba(11, 99, 206, 0.32);
+
+  --ok: #1a7f37;
+  --warn: #8a6100;
+  --danger: #b3261e;
+  --ok-soft: rgba(26, 127, 55, 0.09);
+  --warn-soft: rgba(138, 97, 0, 0.09);
+  --danger-soft: rgba(179, 38, 30, 0.09);
+  --ok-line: rgba(26, 127, 55, 0.26);
+  --warn-line: rgba(138, 97, 0, 0.26);
+  --danger-line: rgba(179, 38, 30, 0.26);
 
   --tone-ok: var(--ok);
-  --tone-good: #3452c4;
+  --tone-good: var(--accent);
   --tone-warn: var(--warn);
   --tone-danger: var(--danger);
   --tone-muted: var(--text-3);
 
-  --chart-down: #4861da;
-  --chart-up: #0d8f7d;
-  --chart-grid: rgba(15, 20, 40, 0.07);
-  --chart-axis: rgba(15, 20, 40, 0.18);
-  --chart-fill-down: rgba(72, 97, 218, 0.16);
-  --chart-fill-up: rgba(13, 143, 125, 0.14);
-  --chart-cursor: rgba(15, 20, 40, 0.3);
+  --chart-down: #0b63ce;
+  --chart-up: #5f8fc9;
+  --chart-grid: rgba(0, 0, 0, 0.07);
+  --chart-axis: rgba(0, 0, 0, 0.18);
+  --chart-fill-down: rgba(11, 99, 206, 0.085);
+  --chart-fill-up: rgba(95, 143, 201, 0.09);
+  --chart-cursor: rgba(0, 0, 0, 0.3);
 
-  --grad-accent: linear-gradient(135deg, #4861da, #3f59dd 45%, #3448bd);
-  --grad-accent-line: linear-gradient(90deg, #4861da, #0d8f7d);
-  --grad-aurora:
-    radial-gradient(1200px 620px at 18% -12%, rgba(72, 97, 218, 0.1), transparent 62%),
-    radial-gradient(900px 520px at 102% -4%, rgba(139, 77, 232, 0.07), transparent 56%);
-  --card-grad: linear-gradient(180deg, #ffffff, #ffffff);
-  --card-grad-hover: linear-gradient(180deg, #ffffff, #fbfcff);
-  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.05), 0 10px 28px rgba(16, 24, 40, 0.06);
-  --shadow-pop: 0 20px 60px rgba(16, 24, 40, 0.18), 0 0 0 1px rgba(16, 24, 40, 0.06);
-  --shadow-accent: 0 6px 18px rgba(72, 97, 218, 0.28);
-  --focus-ring: 0 0 0 3px rgba(72, 97, 218, 0.24);
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-pop: 0 8px 24px rgba(16, 24, 40, 0.14), 0 0 0 1px var(--line-strong);
+  --elev-1: 0 1px 2px rgba(16, 24, 40, 0.06);
+  --elev-2: 0 4px 14px rgba(16, 24, 40, 0.1);
+  --elev-3: 0 12px 34px rgba(16, 24, 40, 0.16);
+  --shadow-panel: 0 10px 30px rgba(16, 24, 40, 0.16), 0 0 0 1px var(--line-strong);
+  --focus-ring: 0 0 0 3px var(--accent-softer);
 
-  --elev-1: 0 1px 2px rgba(16, 24, 40, 0.06), 0 3px 10px rgba(16, 24, 40, 0.05);
-  --elev-2: 0 4px 10px rgba(16, 24, 40, 0.07), 0 14px 34px rgba(16, 24, 40, 0.09);
-  --elev-3: 0 8px 20px rgba(16, 24, 40, 0.09), 0 30px 70px rgba(16, 24, 40, 0.14);
-  --shadow-panel: 0 12px 28px rgba(16, 24, 40, 0.14), 0 40px 90px rgba(16, 24, 40, 0.18),
-    0 0 0 1px rgba(16, 24, 40, 0.08), 0 1px 0 rgba(255, 255, 255, 0.7) inset;
-
-  --glass: rgba(255, 255, 255, 0.78);
-  --glass-strong: rgba(255, 255, 255, 0.92);
-  --glass-border: rgba(15, 20, 40, 0.09);
-  --glass-blur: 30px;
-  --glass-highlight: linear-gradient(180deg, rgba(255, 255, 255, 0.9), transparent 46%);
+  --glass: rgba(255, 255, 255, 0.9);
+  --glass-strong: rgba(255, 255, 255, 0.96);
+  --glass-border: var(--line-strong);
+  --glass-blur: 22px;
 }
 
-/* 高对比度偏好：把发丝线加粗、辅助文本提亮（不影响布局）。 */
+/* 高对比度偏好：加粗发丝线、提亮辅助文本（不影响布局）。 */
 @media (prefers-contrast: more) {
   :root {
-    --line: rgba(255, 255, 255, 0.14);
-    --line-strong: rgba(255, 255, 255, 0.22);
-    --text-2: #c2c7d4;
-    --text-3: #a8aebd;
+    --line: rgba(255, 255, 255, 0.16);
+    --line-strong: rgba(255, 255, 255, 0.24);
+    --text-2: #c6cad2;
+    --text-3: #a9aeb7;
   }
   :root[data-theme="light"] {
-    --line: rgba(15, 20, 40, 0.16);
-    --line-strong: rgba(15, 20, 40, 0.26);
-    --text-2: #414756;
-    --text-3: #565d6d;
+    --line: rgba(0, 0, 0, 0.18);
+    --line-strong: rgba(0, 0, 0, 0.3);
+    --text-2: #41454d;
+    --text-3: #565a63;
   }
 }
 
@@ -243,8 +239,7 @@
   }
 }
 
-/* 设置里的「减少动效」开关：和系统偏好同等效力。
-   之前只设了 data-reduce-motion 属性，没有任何 CSS 消费它，开关等于没接。 */
+/* 设置里的「减少动效」开关：与系统偏好同等效力。 */
 :root[data-reduce-motion="true"] *,
 :root[data-reduce-motion="true"] *::before,
 :root[data-reduce-motion="true"] *::after {

@@ -1,7 +1,7 @@
 // 应用外壳：窗口类型判定、主题与动效同步、hash 路由、全局事件订阅。
 // panel 窗口只渲染面板；主窗口渲染 TopBar + Sidebar + 当前页。
 import { Component, useEffect, useMemo, useState, type ReactNode } from "react";
-import { MotionConfig, motion } from "framer-motion";
+import { MotionConfig } from "framer-motion";
 import { Toaster } from "sonner";
 import { USE_MOCK } from "@/lib/backend";
 import type { PageId, WakeOutcome } from "@/lib/types";
@@ -22,7 +22,6 @@ import { RulesPage } from "@/pages/Rules";
 import { LogsPage } from "@/pages/Logs";
 import { SettingsPage } from "@/pages/Settings";
 import { Panel } from "@/pages/Panel";
-import "./styles/pages.css";
 
 const PAGES: Record<PageId, () => ReactNode> = {
   overview: OverviewPage,
@@ -207,19 +206,15 @@ export default function App() {
         <TopBar />
         <div className="app-body">
           <Sidebar />
-          <motion.main
-            key={page}
+          <main
             className="page scroll"
             role="main"
             aria-label={PAGE_LABEL[page]}
             /* 可滚动区域必须可聚焦，键盘用户才能用方向键/PageDown 滚动内容 */
             tabIndex={0}
-            initial={{ opacity: 0, y: 6 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: reduceMotion ? 0 : 0.18, ease: [0.22, 0.8, 0.24, 1] }}
           >
             <PageBoundary page={page}>{content}</PageBoundary>
-          </motion.main>
+          </main>
         </div>
       </div>
       <Toaster theme={resolvedTheme} position="bottom-right" offset={16} gap={8} />

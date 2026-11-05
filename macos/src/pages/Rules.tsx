@@ -1,17 +1,51 @@
-// 分流规则：域名 explain 时间线 + 代理/直连域名列表增删清空。
+// 分流规则：域名探测 + 强制代理 / 强制直连域名列表增删清空。
 // 规则列表是页面局部状态（data store 不托管路由表），每次写操作后重新拉取以保证一致。
+// 探测结果保留最近 5 条，重复域名以最新一次为准（置顶）。
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Compass, Plus, RefreshCw, Search, Trash2, GitBranch, Globe } from "lucide-react";
+import { Compass, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { backend } from "@/lib/backend";
 import { toastError, toastOk } from "@/lib/errors";
 import type { ExplainResult, RouteLists } from "@/lib/types";
-import { Card, EmptyState, ErrorState, PageHeader, Skeleton, Toolbar, ToolbarSpacer } from "@/components/primitives";
+import { Card, ErrorState, PageHeader, Skeleton, Toolbar } from "@/components/primitives";
 import { Modal } from "@/components/Modal";
 import { RuleCard } from "@/components/RuleCard";
+import "@/styles/pages/rules.css";
 
 type Kind = "proxy" | "direct";
 
 const KIND_LABEL: Record<Kind, string> = { proxy: "代理", direct: "直连" };
+const MAX_PROBES = 5;
+
+/** 探测表格的一行：把 ExplainResult 收敛成单行可读的三列。 */
+interface ProbeRow {
+  key: string;
+  domain: string;
+  matched: boolean;
+  ruleIndex: number | null;
+  reason: string;
+  action: string;
+  outbound: string;
+  verdict: string;
+}
+
+function toProbeRows(results: ExplainResult[]): ProbeRow[] {
+  return results.map((item, index) => ({
+    key: `${item.domain}-${index}`,
+    domain: item.domain,
+    matched: item.matched,
+    ruleIndex: item.rule_index,
+    reason: item.reason,
+    action: item.action,
+    outbound: item.outbound,
+    verdict: item.verdict,
+  }));
+}
+
+function verdictOf(row: ProbeRow): { label: string; className: string } {
+  if (row.action === "proxy") return { label: "走代理", className: "pill pill-accent" };
+  if (row.action === "direct") return { label: "直连", className: "pill" };
+  return { label: "默认", className: "pill pill-muted" };
+}
 
 export function RulesPage() {
   const [route, setRoute] = useState<RouteLists | null>(null);
@@ -20,7 +54,8 @@ export function RulesPage() {
 
   const [domain, setDomain] = useState("");
   const [explaining, setExplaining] = useState(false);
-  const [explainResults, setExplainResults] = useState<ExplainResult[] | null>(null);
+  const [probes, setProbes] = useState<ProbeRow[]>([]);
+  const [probed, setProbed] = useState(false);
 
   const [proxyDraft, setProxyDraft] = useState("");
   const [directDraft, setDirectDraft] = useState("");
@@ -81,42 +116,36 @@ export function RulesPage() {
     setExplaining(true);
     try {
       const results = await backend.explain(target);
-      setExplainResults(results);
+      const next = toProbeRows(results);
+      setProbes((current) => {
+        const fresh = next.filter((row, index, all) => all.findIndex((item) => item.domain === row.domain) === index);
+        const merged = [...fresh, ...current.filter((row) => !fresh.some((item) => item.domain === row.domain))];
+        return merged.slice(0, MAX_PROBES);
+      });
+      setProbed(true);
     } catch (error) {
       toastError(error, "解析分流结果失败");
-      setExplainResults([]);
+      setProbes([]);
+      setProbed(true);
     } finally {
       setExplaining(false);
     }
   }
 
-  const explainSteps = useMemo(() => {
-    if (!explainResults || explainResults.length === 0) return [];
-    return explainResults.map((item, index) => ({
-      key: `${item.domain}-${index}`,
-      title: item.matched ? `命中规则 #${item.rule_index ?? "?"} · ${item.reason}` : "未命中任何规则 · 走默认策略",
-      action: item.action,
-      outbound: item.outbound,
-      exit: item.exit,
-      verdict: item.verdict,
-    }));
-  }, [explainResults]);
-
   if (status === "error" && !route) {
     return (
-      <div className="page-body">
-        <PageHeader eyebrow="RULES" title="分流规则" />
+      <div className="page-body fill rules-page">
+        <PageHeader title="分流规则" />
         <ErrorState message="分流规则读取失败，请检查内核配置文件权限。" onRetry={() => void load()} />
       </div>
     );
   }
 
   return (
-    <div className="page-body">
+    <div className="page-body fill rules-page">
       <PageHeader
-        eyebrow="RULES"
         title="分流规则"
-        desc="探测某个域名最终走代理还是直连，并维护强制代理 / 强制直连的域名列表。"
+        desc={`强制代理 ${totals.proxy} · 强制直连 ${totals.direct} · 探测实时`}
         actions={
           <button type="button" className="btn" onClick={() => void load()} disabled={status === "loading"}>
             <RefreshCw aria-hidden="true" />
@@ -127,26 +156,25 @@ export function RulesPage() {
 
       <Card
         title="域名分流探测"
-        subtitle="输入域名查看命中规则、出站与出口"
         action={
-          <span className="status-chips">
-            <span className="status-chip" data-tone="ok">
+          <span className="probe-totals">
+            <span className="chip chip-accent" title="强制代理域名数">
               代理 <b>{totals.proxy}</b>
             </span>
-            <span className="status-chip" data-tone="warn">
+            <span className="chip" title="强制直连域名数">
               直连 <b>{totals.direct}</b>
             </span>
           </span>
         }
       >
-        <div className="explain-input-row">
-          <div className="input-group search-input">
+        <Toolbar className="probe-toolbar">
+          <div className="input-group probe-input">
             <Search aria-hidden="true" />
             <input
               className="input"
               type="text"
               aria-label="测试域名"
-              placeholder="例如 api.openai.com"
+              placeholder="域名或 URL，例如 api.openai.com"
               value={domain}
               onChange={(event) => setDomain(event.target.value)}
               onKeyDown={(event) => {
@@ -154,42 +182,71 @@ export function RulesPage() {
               }}
             />
           </div>
-          <button type="button" className="btn btn-primary" onClick={() => void runExplain()} disabled={explaining || !domain.trim()}>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void runExplain()}
+            disabled={explaining || !domain.trim()}
+          >
             <Compass aria-hidden="true" />
-            {explaining ? "解析中…" : "探测"}
+            {explaining ? "探测中…" : "探测"}
           </button>
-        </div>
+        </Toolbar>
 
-        {explainResults == null ? (
-          <div className="explain-hint">
-            <GitBranch aria-hidden="true" />
-            <span>输入域名后回车，会展示命中的规则链与最终出口。</span>
-          </div>
-        ) : explainSteps.length === 0 ? (
-          <EmptyState icon={Compass} title="没有解析结果" description="换一个域名再试，或检查内核是否在运行。" />
-        ) : (
-          <ol className="explain-list">
-            {explainSteps.map((step, index) => (
-              <li key={step.key} className="explain-step" data-action={step.action}>
-                <span className="explain-step-index mono">{String(index + 1).padStart(2, "0")}</span>
-                <div className="explain-step-body">
-                  <span className="explain-step-title">{step.title}</span>
-                  <span className="explain-step-sub mono">
-                    {step.outbound} → {step.exit}
-                  </span>
-                </div>
-                {/* 左侧已经写了「出口 → 域名」，右侧只留结论；全文放 title，别把卡片撑宽 */}
-                <span className="pill pill-accent explain-verdict" title={step.verdict}>
-                  {/* 结论只留短词：完整 verdict 放进 title，否则会撑出卡片右缘 */}
-                  {step.action === "proxy" ? "走代理" : step.action === "direct" ? "直连" : "默认"}
-                </span>
-              </li>
-            ))}
-          </ol>
-        )}
+        <div className="probe-results">
+          {probes.length === 0 ? (
+            <div className="probe-empty">
+              <Compass aria-hidden="true" />
+              <span>{probed ? "没有解析结果，换一个域名或检查内核是否在运行。" : "输入域名后回车，查看命中的规则与最终去向。"}</span>
+            </div>
+          ) : (
+            <table className="table probe-table">
+              <colgroup>
+                <col style={{ width: "34%" }} />
+                <col style={{ width: "50%" }} />
+                <col style={{ width: "16%" }} />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th>域名</th>
+                  <th>命中规则</th>
+                  <th className="probe-cell-verdict">结论</th>
+                </tr>
+              </thead>
+              <tbody>
+                {probes.map((row) => {
+                  const verdict = verdictOf(row);
+                  return (
+                    <tr key={row.key} title={row.verdict}>
+                      <td className="probe-cell-domain" title={row.domain}>
+                        {row.domain}
+                      </td>
+                      <td>
+                        {row.matched ? (
+                          <span className="probe-rule" title={row.verdict}>
+                            <span className="probe-rule-id mono">#{row.ruleIndex ?? "?"}</span>
+                            <span>{row.reason}</span>
+                            <span className="probe-rule-out mono">{row.outbound}</span>
+                          </span>
+                        ) : (
+                          <span className="probe-rule-empty">未命中 · 走默认策略</span>
+                        )}
+                      </td>
+                      <td className="probe-cell-verdict">
+                        <span className={verdict.className} title={row.verdict}>
+                          {verdict.label}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
       </Card>
 
-      <div className="grid-2">
+      <div className="grid-2 fill">
         {(["proxy", "direct"] as const).map((kind) => {
           const domains = kind === "proxy" ? (route?.proxy_domains ?? []) : (route?.direct_domains ?? []);
           const draft = kind === "proxy" ? proxyDraft : directDraft;
@@ -197,11 +254,11 @@ export function RulesPage() {
           return (
             <Card
               key={kind}
+              className="fill"
               title={`强制${KIND_LABEL[kind]}`}
-              subtitle={`${domains.length} 个域名`}
               action={
-                <Toolbar>
-                  <ToolbarSpacer />
+                <>
+                  <span className="rule-hd-count">{domains.length} 个</span>
                   <button
                     type="button"
                     className="btn btn-sm btn-ghost"
@@ -211,33 +268,9 @@ export function RulesPage() {
                     <Trash2 aria-hidden="true" />
                     清空
                   </button>
-                </Toolbar>
+                </>
               }
             >
-              {status === "loading" && !route ? (
-                <Skeleton rows={3} />
-              ) : domains.length === 0 ? (
-                <EmptyState
-                  icon={Globe}
-                  title={`还没有强制${KIND_LABEL[kind]}域名`}
-                  description={
-                    kind === "proxy" ? "加入后这些域名始终走代理出口。" : "加入后这些域名始终直连，不经过代理。"
-                  }
-                />
-              ) : (
-                <div className="rule-list">
-                  {domains.map((item) => (
-                    <RuleCard
-                      key={item}
-                      domain={item}
-                      kind={kind}
-                      busy={busy != null}
-                      onRemove={() => void mutate(kind, "remove", [item])}
-                    />
-                  ))}
-                </div>
-              )}
-
               <div className="rule-add-row">
                 <div className="input-group">
                   <Plus aria-hidden="true" />
@@ -262,16 +295,66 @@ export function RulesPage() {
                   添加
                 </button>
               </div>
+
+              {status === "loading" && !route ? (
+                <div className="rule-list fill">
+                  <Skeleton rows={3} />
+                </div>
+              ) : domains.length === 0 ? (
+                <div className="rule-empty">
+                  {kind === "proxy"
+                    ? "还没有强制代理域名。加入后这些域名始终走代理出口。"
+                    : "还没有强制直连域名。加入后这些域名始终直连，不经过代理。"}
+                </div>
+              ) : (
+                <div className="rule-list fill">
+                  {domains.map((item) => (
+                    <RuleCard
+                      key={item}
+                      domain={item}
+                      busy={busy != null}
+                      onRemove={() => void mutate(kind, "remove", [item])}
+                    />
+                  ))}
+                </div>
+              )}
+              {/* 列表被填满时，卡底用一句真实行为说明收尾，避免大片空白像未完成 */}
+              <p className="rule-note">
+                {kind === "proxy"
+                  ? "命中后优先走代理，并用远程 DNS 解析；与强制直连名单互斥。"
+                  : "排在规则集之前：被广告拦截误杀的域名可在这里放行；与强制代理名单互斥。"}
+              </p>
             </Card>
           );
         })}
       </div>
 
+      <Card title="判定顺序" subtitle="按从上到下匹配，命中即停">
+        <ol className="rule-order">
+          <li className="rule-order-item">
+            <b>1. 强制代理</b>
+            <span>显式名单，命中后优先走代理出口，并用远程 DNS 解析。</span>
+          </li>
+          <li className="rule-order-item">
+            <b>2. 强制直连</b>
+            <span>显式名单，排在订阅规则集之前，可放行被误杀的域名。</span>
+          </li>
+          <li className="rule-order-item">
+            <b>3. 规则集与广告拦截</b>
+            <span>geosite、geoip 与广告拦截按订阅顺序生效。</span>
+          </li>
+          <li className="rule-order-item">
+            <b>4. 默认出口</b>
+            <span>都没命中时，由当前节点与分流模式决定去向。</span>
+          </li>
+        </ol>
+      </Card>
+
       <Modal
         open={clearing != null}
         onClose={() => setClearing(null)}
         title="清空域名列表"
-        subtitle={clearing ? `将移除全部强制${KIND_LABEL[clearing]}域名，此操作不可撤销。` : undefined}
+        subtitle={clearing ? `清空后这些域名回到默认分流逻辑，此操作不可撤销。` : undefined}
         footer={
           <>
             <button type="button" className="btn btn-ghost" onClick={() => setClearing(null)}>
@@ -294,8 +377,7 @@ export function RulesPage() {
         }
       >
         <p className="modal-note">
-          清空后这些域名会回到默认分流逻辑（按规则集与 geoip 判断）。
-          {clearing ? ` 当前共有 ${clearing === "proxy" ? totals.proxy : totals.direct} 个域名。` : ""}
+          当前共有 {clearing === "proxy" ? totals.proxy : totals.direct} 个域名。
         </p>
       </Modal>
     </div>
