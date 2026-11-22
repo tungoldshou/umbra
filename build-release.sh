@@ -108,7 +108,7 @@ printf '  %-10s %s\n' "仓库" "$REPO_ROOT"
 printf '  %-10s %s\n' "输出目录" "$OUT_DIR"
 
 # ---- 前置检查：必需文件都在 ----
-required_files="proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py
+required_files="proxyctl subcmd.py watchdog.py monitor-vps.py urilib.py
 helperd.py monitor-vps.local.example.json README.md TUN.md install.sh get.sh bin/sing-box"
 missing=""
 for f in $required_files; do
@@ -152,7 +152,7 @@ copy_into proxyctl
 copy_into subcmd.py
 copy_into watchdog.py
 copy_into monitor-vps.py
-copy_into refresh-free-nodes.py
+copy_into urilib.py
 copy_into helperd.py
 copy_into monitor-vps.local.example.json
 copy_into README.md

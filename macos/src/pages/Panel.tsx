@@ -27,6 +27,19 @@ export function Panel() {
   useBackendEvent("traffic", applyRates);
 
   const running = snapshot?.running ?? false;
+  // TUN 开关要说真话：内核没跑的时候 tun_iface 一定是空的，但 nodes.json 里
+  // tun.enabled 可能还是 true —— 以前这就显示成「已接管」并给一个打开的开关，
+  // 点「关」反而会走 restart 把代理启动起来。
+  const tunReady = Boolean(running && snapshot?.tun_ready);
+  const tunLabel = !snapshot
+    ? "—"
+    : !running
+      ? (snapshot.tun_enabled ? "已配置（内核未运行）" : "未启用")
+      : !snapshot.tun_enabled
+        ? "未启用"
+        : snapshot.tun_ready
+          ? (snapshot.tun_iface ?? "已接管")
+          : "未接管";
   const activeName = snapshot?.active ?? nodes?.active ?? null;
   const activeDelay = activeName != null ? (delays[activeName] ?? null) : null;
   const downSeries = rateHistory.map((point) => point.down);
@@ -133,13 +146,11 @@ export function Panel() {
           <div className="field">
             <span className="field-label">TUN</span>
             <div className="field-trail">
-              <span className="panel-trail">
-                {snapshot?.tun_enabled ? (snapshot.tun_iface ?? "已接管") : "未启用"}
-              </span>
+              <span className="panel-trail">{tunLabel}</span>
               <Switch
-                checked={Boolean(snapshot?.tun_enabled)}
-                onChange={(next) => void runPriv(next ? "restartTun" : "restart")}
-                disabled={busy != null}
+                checked={tunReady}
+                onChange={(next) => void runPriv(next ? "restartTun" : "restartSys")}
+                disabled={busy != null || !running}
                 label="TUN 接管全局流量"
               />
             </div>

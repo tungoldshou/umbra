@@ -25,6 +25,7 @@ set -euo pipefail
 
 DEFAULT_BASE_URL="https://github.com/zc/proxyctl/releases/latest/download"
 BASE_URL="${PROXYCTL_BASE_URL:-$DEFAULT_BASE_URL}"
+ALLOW_UNSIGNED="${PROXYCTL_ALLOW_UNSIGNED:-0}"
 PKG="proxyctl"
 WANT_VER=""
 PASSTHRU=""
@@ -48,9 +49,11 @@ proxyctl 引导安装脚本：下载发布包 -> 校验 SHA256 -> 解压 -> 交�
   --no-deps        依赖缺失只警告（透传给 install.sh）
   --no-services    不安装定时任务（透传给 install.sh，适合测试/容器）
   --base-url URL   覆盖下载源（也可用环境变量 PROXYCTL_BASE_URL）
+  --allow-unsigned 允许没有 .sha256 的发布源 / 明文 http 源（默认拒绝）
 
 环境变量：
   PROXYCTL_BASE_URL   下载源，默认 GitHub Releases
+  PROXYCTL_ALLOW_UNSIGNED  设为 1 等同于 --allow-unsigned
   PROXYCTL_NO_COLOR   设为非空则不上色
 USAGE
 }
@@ -67,6 +70,8 @@ while [ $# -gt 0 ]; do
       BASE_URL="$2"; shift 2 ;;
     --base-url=*)
       BASE_URL="${1#--base-url=}"; shift ;;
+    --allow-unsigned)
+      ALLOW_UNSIGNED=1; shift ;;
     --prefix)
       [ $# -ge 2 ] || { echo "✘ --prefix 需要一个目录" >&2; exit 1; }
       PASSTHRU="$PASSTHRU --prefix $2"; shift 2 ;;
@@ -182,6 +187,16 @@ esac
 
 ARTIFACT="$PKG-$VER-$OS-$ARCH.tar.gz"
 URL="$BASE_URL/$ARTIFACT"
+# 明文 http 的源任何人都能改内容：允许它等于放弃完整性校验，必须显式同意。
+case "$BASE_URL" in
+  http://*)
+    if [ "$ALLOW_UNSIGNED" != "1" ]; then
+      die "下载源是明文 http：$BASE_URL" \
+        "http 无法防篡改，安装脚本会被以 root 执行" \
+        "换 https 源，或确认可信后加 --allow-unsigned"
+    fi
+    warn "使用明文 http 下载源（已显式允许）：$BASE_URL" ;;
+esac
 
 step "下载"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/proxyctl-get.XXXXXX")" || die "创建临时目录失败"
@@ -198,8 +213,14 @@ ok "已下载 $(printf '%s' "$SIZE" | awk '{printf "%.1f MB", $1/1048576}')"
 step "校验 SHA256"
 WANT_SUM="$(fetch_text "$URL.sha256" 2>/dev/null | awk '{print $1}' | head -1 | tr -d '[:space:]')" || true
 if [ -z "$WANT_SUM" ]; then
-  warn "发布源没提供 .sha256，跳过校验（风险：无法确认包是否完整/未被篡改）"
-  warn "位置：$URL.sha256"
+  # 以前这里只 warn 就继续解压并执行包内 install.sh（还会 sudo）——
+  # 一个 404 的 .sha256 就足以绕过唯一的完整性校验。现在默认拒绝。
+  if [ "$ALLOW_UNSIGNED" != "1" ]; then
+    die "发布源没有提供 .sha256：$URL.sha256" \
+      "无法确认包完整/未被篡改，默认拒绝安装" \
+      "确认这个源可信后加 --allow-unsigned，或换官方 https 源"
+  fi
+  warn "发布源没提供 .sha256（已显式允许），跳过校验：$URL"
 else
   GOT_SUM="$(sha256_of "$TMP/$ARTIFACT")" || die "本机没有 sha256 工具" \
     "需要 sha256sum / shasum / openssl 之一"

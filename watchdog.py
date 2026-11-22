@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""代理看门狗：定时检查当前节点，挂了自动切到可用的；全挂了自动刷新列表。
+"""代理看门狗：定时检查当前节点，挂了自动切到可用的；全挂了只告警，不刷新。
 
 launchd：com.zc.proxyctl.watchdog.plist（每 2 小时）
 手动：  python3 watchdog.py
@@ -22,12 +22,10 @@ SUBS = os.path.join(HERE, "subs.json")
 RUNTIME = os.path.join(HERE, "runtime")
 LOG = os.path.join(RUNTIME, "watchdog.log")
 LOCK = os.path.join(RUNTIME, "watchdog.lock")
-PY = sys.executable or "/opt/homebrew/bin/python3"
 CURL = "/usr/bin/curl"
 OSASCRIPT = "/usr/bin/osascript"
 HEALTH_TARGETS = ["https://www.gstatic.com/generate_204",
                   "https://www.google.com/generate_204"]
-REFRESH_MIN_GAP = 6 * 3600  # 自动刷新最短间隔
 
 
 def mixed_port():
@@ -72,12 +70,18 @@ def log(msg, quiet=False):
         print(line, flush=True)
 
 
+def _as_str(s):
+    """AppleScript 字符串字面量转义：节点名来自 nodes.json/订阅，可能是任意文本。"""
+    return str(s).replace("\\", "\\\\").replace('"', '\\"')
+
+
 def notify(title, message, quiet=False):
     if quiet:
         return
     try:
         subprocess.run([OSASCRIPT, "-e",
-                        f'display notification "{message}" with title "{title}" sound name "Ping"'],
+                        f'display notification "{_as_str(message)}" '
+                        f'with title "{_as_str(title)}" sound name "Ping"'],
                        capture_output=True, timeout=10)
     except Exception:  # noqa: BLE001
         pass
@@ -97,11 +101,10 @@ def load_nodes():
     try:
         d = json.load(open(NODES))
         nodes = [n for n in d.get("nodes", []) if not n.get("disabled")]
-        prefer = [x for x in (d.get("prefer") or []) if isinstance(x, str)]
-        return d.get("active"), nodes, prefer
+        return d.get("active"), nodes
     except Exception as e:  # noqa: BLE001
         log(f"读取 nodes.json 失败：{e}")
-        return None, [], []
+        return None, []
 
 
 def tun_enabled():
@@ -144,21 +147,6 @@ def sysproxy_offline():
     return bool(lines) and all("关闭" in l for l in lines)
 
 
-def last_refresh_ts():
-    try:
-        return os.path.getmtime(NODES)
-    except OSError:
-        return 0
-
-
-def do_refresh():
-    log("触发自动刷新免费节点（refresh-free-nodes.py，约 3~5 分钟）")
-    rc, out = run([PY, os.path.join(HERE, "refresh-free-nodes.py")], timeout=900)
-    tail = "\n".join(out.strip().splitlines()[-6:])
-    log(f"刷新结束 rc={rc}\n{tail}")
-    return rc == 0
-
-
 def subs_due():
     """返回到了更新间隔的订阅名。"""
     try:
@@ -194,7 +182,6 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只体检，不切换")
     ap.add_argument("--simulate-fail", action="store_true", help="假装当前节点已死，验证切换")
-    ap.add_argument("--no-refresh", action="store_true", help="全部节点挂掉时不自动刷新")
     ap.add_argument("--no-notify", action="store_true", help="不发系统通知")
     ap.add_argument("--subs-only", action="store_true", help="只更新到期的订阅，不体检节点")
     a = ap.parse_args()
@@ -218,7 +205,7 @@ def main():
     if a.subs_only:
         return update_due_subs(quiet)
 
-    active, nodes, prefer = load_nodes()
+    active, nodes = load_nodes()
     if not nodes:
         log("nodes.json 里没有可用节点")
         notify("代理看门狗", "nodes.json 里没有可用节点", quiet)
@@ -267,39 +254,12 @@ def main():
         ok = False
 
     if ok:
-        # 只要自建节点（prefer）还活着，就不许停留在免费节点上
-        if prefer and active not in prefer:
-            for name in prefer:
-                cand = next((n for n in nodes if n["name"] == name), None)
-                if not cand:
-                    continue
-                good, out = switch(name)
-                if not good:
-                    log(f"  自建节点 {name} 切换失败：{out}")
-                    continue
-                time.sleep(0.4)
-                alive, _ = health(attempts=1, timeout=6)
-                if alive:
-                    log(f"✅ 自建节点 {name} 可用 → 从 {active} 切回")
-                    notify("代理已回到自建节点", f"{name} 恢复，已从 {active} 切回", quiet)
-                    update_due_subs(quiet)
-                    return 0
-                log(f"  自建节点 {name} 探测失败，保持 {active}")
-            log(f"当前节点 {active} 正常（{target}），自建节点暂不可用，保持现状")
-        else:
-            log(f"当前节点 {active} 正常（{target}）")
+        log(f"当前节点 {active} 正常（{target}）")
         update_due_subs(quiet)
         return 0
 
-    # 候选顺序：prefer（自建）优先，其余（免费）垫底
-    order, seen = [], set()
-    for name in prefer:
-        n = next((x for x in nodes if x["name"] == name and x["name"] != active), None)
-        if n and name not in seen:
-            order.append(n); seen.add(name)
-    for n in nodes:
-        if n["name"] != active and n["name"] not in seen:
-            order.append(n); seen.add(n["name"])
+    # 候选顺序 = nodes.json 里的书写顺序（用户可自己调整谁先被尝试）
+    order = [n for n in nodes if n["name"] != active]
 
     log(f"当前节点 {active} 无响应，开始找备用节点…")
     if a.dry_run:
@@ -320,33 +280,14 @@ def main():
             return 0
         log(f"  {n['name']} 探测失败，继续下一个")
 
-    # 全部挂掉
+    # 全部挂掉：修掉一个副作用 —— 上面的循环已经把配置切到了最后一个死节点。
+    # 切回原来的节点（不测速），让"什么都没成功"时配置回到起点，而不是停在
+    # 一个刚被证明连不上的节点上。
     log("❌ 所有节点均不可用")
-    notify("代理全部不可用", "所有节点都探测失败，准备尝试自动刷新", quiet)
-    if a.no_refresh:
-        return 1
-    if time.time() - last_refresh_ts() < REFRESH_MIN_GAP:
-        log(f"距上次刷新不足 {REFRESH_MIN_GAP//3600}h，本轮不刷新（避免频繁打 GitHub）")
-        notify("代理全部不可用", "节点全挂，且刚刷新过不久，建议手动检查", quiet)
-        return 1
-    if not do_refresh():
-        notify("自动刷新失败", "免费节点全部不可用，请手动处理", quiet)
-        return 1
-
-    active, nodes, prefer = load_nodes()
-    if active and health(attempts=2):
-        log(f"刷新后当前节点 {active} 恢复正常")
-        notify("代理已恢复", f"自动刷新成功，当前节点 {active}", quiet)
-        return 0
-    for n in nodes:
-        if n["name"] == active:
-            continue
-        good, _ = switch(n["name"])
-        if good and health(attempts=1, timeout=6)[0]:
-            log(f"刷新后切到 {n['name']} 成功")
-            notify("代理已恢复", f"自动刷新成功，已切到 {n['name']}", quiet)
-            return 0
-    notify("自动刷新未救回", "刷新后依然没有可用节点", quiet)
+    if active:
+        good, out = switch(active)
+        log(f"已切回原节点 {active}" if good else f"切回原节点 {active} 失败：{out}")
+    notify("代理全部不可用", "所有节点都探测失败，请检查 VPS 或手动切换", quiet)
     return 1
 
 

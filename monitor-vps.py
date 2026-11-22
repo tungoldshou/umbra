@@ -23,6 +23,7 @@ import argparse
 import calendar
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -128,9 +129,9 @@ def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def run(cmd: list[str], timeout: int = 25) -> tuple[int, str]:
+def run(cmd: list[str], timeout: int = 25, stdin_text: str | None = None) -> tuple[int, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=timeout)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired:
         return 124, "timeout"
@@ -138,11 +139,12 @@ def run(cmd: list[str], timeout: int = 25) -> tuple[int, str]:
         return 1, f"{type(e).__name__}: {e}"
 
 
-def ssh_run(remote_cmd: str, timeout: int = 25) -> tuple[int, str]:
+def ssh_run(remote_cmd: str, timeout: int = 25,
+            stdin_text: str | None = None) -> tuple[int, str]:
     argv = ssh_argv()
     if argv is None:
         return 2, CONFIG_HINT
-    return run(argv + [remote_cmd], timeout=timeout)
+    return run(argv + [remote_cmd], timeout=timeout, stdin_text=stdin_text)
 
 
 def load_state() -> dict:
@@ -220,10 +222,11 @@ def check_services() -> dict:
 
 def fetch_traffic() -> dict | None:
     """从 trafficStats 拿累计收发字节；返回 {'total': bytes, 'per_id': {...}}。"""
-    cmd = (
-        'curl -s -m 8 -H "Authorization: %s" %s' % (STATS_SECRET, STATS_URL)
-    )
-    rc, out = ssh_run(cmd, timeout=20)
+    # 密钥不能出现在 argv 里：本地 `ps`、ssh 远端审计、以及本机 shell history
+    # 都能看到它。改成把 header 从 stdin 交给 curl 的 -K -（curl 配置模式）。
+    cmd = "curl -s -m 8 -K - %s" % shlex.quote(STATS_URL)
+    rc, out = ssh_run(cmd, timeout=20,
+                      stdin_text='header = "Authorization: %s"\n' % STATS_SECRET)
     if rc != 0:
         return None
     body = out.strip().splitlines()[-1] if out.strip() else ""
@@ -246,10 +249,17 @@ def account_traffic(cur: dict, st: dict) -> dict:
     raw = cur["total"]
     month = datetime.now().strftime("%Y-%m")
     if st.get("month") != month:
+        # 跨月时服务端计数是「进程启动以来」的累计值，直接清 offset 会让
+        # used = raw 变成"服务启动以来全部流量"（月初必报 95% 假警）。
+        # 正确做法：把本月第一条采样当作基线，offset 取负值抵消。
         st["month"] = month
-        st["offset"] = 0
-        st["last_raw"] = 0
-        st["used_at_month_start"] = 0
+        st["used_at_month_start"] = raw
+        st["offset"] = -raw
+        st["last_raw"] = raw
+        # 跨月时旧的当日增量/基准都属于上个月，不能参与本月第一天的计算。
+        st["day_key"] = datetime.now().strftime("%Y-%m-%d")
+        st["day_used"] = 0
+        st["prev_used"] = 0
     last_raw = int(st.get("last_raw", 0))
     if raw < last_raw:                      # 服务重启/计数器归零
         st["offset"] = int(st.get("offset", 0)) + last_raw

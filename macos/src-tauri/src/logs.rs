@@ -71,12 +71,19 @@ impl LogSource {
     }
 
     /// 从 `offset` 开始读新增的行，返回 (行, 新偏移)。
-    /// 文件变小（轮转/截断）时把偏移重置到 0，保证不漏新内容。
+    /// 文件变小说明被原地截断（trim_log 超过 8MB 会压掉前 25%）：只回读最后
+    /// 256KB，而不是整份 6MB —— 否则界面会突然多出几万条重复日志。
     pub fn follow(&self, offset: u64) -> AppResult<(Vec<LogEntry>, u64)> {
+        const TAIL_ON_TRUNCATE: u64 = 256 * 1024;
         let mut file = std::fs::File::open(&self.path)
             .map_err(|e| AppError::io(&format!("打开 {}", self.path.display()), e))?;
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let start = if len < offset { 0 } else { offset };
+        let truncated = len < offset;
+        let start = if truncated {
+            len.saturating_sub(TAIL_ON_TRUNCATE)
+        } else {
+            offset
+        };
         if len == start {
             return Ok((Vec::new(), len));
         }
@@ -91,8 +98,13 @@ impl LogSource {
         };
         let consumed = &buf[..=last_nl];
         let text = String::from_utf8_lossy(consumed);
-        let entries: Vec<LogEntry> = text
-            .lines()
+        let mut lines: Vec<&str> = text.lines().collect();
+        // 截断后的回读起点可能落在一行中间，第一条不是完整日志，丢掉。
+        if truncated && start > 0 && !lines.is_empty() {
+            lines.remove(0);
+        }
+        let entries: Vec<LogEntry> = lines
+            .into_iter()
             .filter(|l| !l.trim().is_empty())
             .map(parse_log_line)
             .collect();
@@ -204,7 +216,7 @@ mod tests {
         assert!(off > 10);
         std::fs::write(&p, "short\n").unwrap();
         let (lines, off2) = src.follow(off).unwrap();
-        assert_eq!(lines.len(), 1, "文件变短要从头读，不能漏行");
+        assert_eq!(lines.len(), 1, "文件变短时回读尾部，不能漏行");
         assert_eq!(off2, 6);
         std::fs::remove_dir_all(dir).ok();
     }

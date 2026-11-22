@@ -25,6 +25,9 @@ pub struct Clash {
     base: String,
     secret: Option<Secret>,
     http: reqwest::Client,
+    /// 长连接专用：`http` 上的 6 秒总超时对 /traffic 是致命的 —— 它是永不结束的
+    /// 推流，每 6 秒必定被 reqwest 掐断一次，前端就只能看到约 14% 的采样。
+    stream: reqwest::Client,
 }
 
 impl std::fmt::Debug for Clash {
@@ -51,7 +54,18 @@ impl Clash {
             .no_proxy()
             .build()
             .map_err(|e| AppError::new("clash_client", format!("创建 HTTP 客户端失败：{e}")))?;
-        Ok(Self { base, secret, http })
+        // 推流客户端只限制「连上」的时间，不限制整个响应体的时间。
+        let stream = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .map_err(|e| AppError::new("clash_client", format!("创建 HTTP 客户端失败：{e}")))?;
+        Ok(Self {
+            base,
+            secret,
+            http,
+            stream,
+        })
     }
 
     pub fn base(&self) -> &str {
@@ -168,11 +182,13 @@ impl Clash {
     pub async fn traffic_stream(
         &self,
     ) -> AppResult<futures_util::stream::BoxStream<'static, reqwest::Result<bytes::Bytes>>> {
-        let resp = self
-            .req(reqwest::Method::GET, "/traffic")
-            .send()
-            .await
-            .map_err(AppError::clash_unreachable)?;
+        let mut rb = self.stream.request(reqwest::Method::GET, format!("{}/traffic", self.base));
+        if let Some(secret) = &self.secret {
+            if !secret.is_empty() {
+                rb = rb.bearer_auth(secret.expose());
+            }
+        }
+        let resp = rb.send().await.map_err(AppError::clash_unreachable)?;
         if !resp.status().is_success() {
             return Err(AppError::clash_unreachable(format!(
                 "HTTP {}",

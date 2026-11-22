@@ -33,6 +33,9 @@ struct Core {
 
 pub struct AppState {
     core: RwLock<Core>,
+    /// 设置是「读-改-写」：两个 save_settings 并发时，各自读到同一份旧值再各自落盘，
+    /// 后写的会静默吃掉先写的改动（快速连点设置开关就会丢）。整个读改写过程持这把锁。
+    settings_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -57,7 +60,13 @@ impl AppState {
                 helper: HelperState::default(),
                 log_offset: 0,
             }),
+            settings_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// 拿设置写锁：返回的 guard 活到本次读改写结束。
+    pub async fn lock_settings(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.settings_lock.lock().await
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Core> {
@@ -107,15 +116,19 @@ impl AppState {
     pub fn reinit(&self, settings: Settings) -> AppResult<Settings> {
         let paths = detect_root(settings.root.as_deref())?;
         let python = detect_python(settings.python.as_deref()).ok();
+        let log_len = std::fs::metadata(paths.singbox_log())
+            .map(|m| m.len())
+            .unwrap_or(0);
         let mut core = self.write();
         core.paths = paths;
         if python.is_some() {
             core.python = python;
         }
         core.settings = settings;
-        // 换了仓库根，旧的快照/日志偏移都失效。
+        // 换了仓库根，旧快照失效；日志偏移要按新文件的实际长度重置。
+        // 以前固定写 0，等于把整份历史日志（最大 8MB、几万行）当增量重推一次。
         core.snapshot = None;
-        core.log_offset = 0;
+        core.log_offset = log_len;
         core.traffic.clear();
         Ok(core.settings.clone())
     }
