@@ -108,6 +108,8 @@ def sandbox():
     (root / "nodes.json").write_text("{}\n", encoding="utf-8")
     (root / "mode.txt").write_text("ok", encoding="utf-8")
     hd.ROOT = root
+    hd.CODE_DIR = root          # 代码目录与数据目录在测试里是同一个
+    hd._trusted_bin = lambda p: True   # 假 proxyctl 是普通文件，测试不看属主
     hd.SOCKET_PATH = d / "helper.sock"
     hd.LOCK_PATH = d / "helper.lock"
     hd.STATE_PATH = d / "db" / "helper.json"
@@ -389,9 +391,12 @@ check(all(x["peer_uid"] == os.getuid() for x in lines), "审计记录对端 uid"
 hd.AUDIT_MAX = 400
 for _ in range(30):
     hd.audit(os.getuid(), "down", [], True, 0, 1)
-rot = hd.AUDIT_LOG.with_name(hd.AUDIT_LOG.name + ".1")
-check(rot.exists(), "超过阈值（测试里调小到 400B）后轮转出 .1")
-check(hd.AUDIT_LOG.exists() and hd.AUDIT_LOG.stat().st_size < 4000, "轮转后新日志重新开始")
+check(hd.AUDIT_LOG.stat().st_size <= hd.AUDIT_MAX,
+      f"超过阈值（测试里调小到 400B）后原地截断（{hd.AUDIT_LOG.stat().st_size}B）")
+check(not hd.AUDIT_LOG.with_name(hd.AUDIT_LOG.name + ".1").exists(),
+      "不再 rename 出 .1（launchd 的 stdout/stderr 句柄会跟着写进 .1）")
+kept = [json.loads(x) for x in hd.AUDIT_LOG.read_text(encoding="utf-8").splitlines() if x.strip()]
+check(kept and all(x.get("cmd") == "down" for x in kept), "截断后留下的都是最近的有效 JSON 行")
 hd.AUDIT_MAX = 2 * 1024 * 1024
 
 print("\n[F10] plist 渲染与 state 权限")
@@ -410,7 +415,7 @@ check(pl.get("ProcessType") == "Background" and pl.get("ThrottleInterval") == 5,
 check("UserName" not in pl, "不设 UserName（以 root 运行）")
 check(pl.get("StandardOutPath") == pl.get("StandardErrorPath") == "/var/log/proxyctl-helper.log",
       "stdout/stderr 都指向审计日志")
-check(pl.get("WorkingDirectory") == str(hd.ROOT), "WorkingDirectory = 程序目录")
+check(pl.get("WorkingDirectory") == str(hd.CODE_DIR), "WorkingDirectory = 代码目录")
 try:
     hd.render_plist("/usr/bin/python3", root="/tmp/x", helperd="/tmp/x/helperd.py")
     check(True, "显式传 root/helperd 时渲染正常")
@@ -449,6 +454,20 @@ real_launchctl, real_probe = hd._launchctl, hd.probe
 lc_calls = []
 hd._launchctl = lambda argv, timeout=30: (lc_calls.append(list(argv)) or (0, ""))
 hd.probe = lambda timeout=None: (True, {"ok": True, "version": hd.VERSION}, "")
+# 代码副本目录 /Library/... 只有 root 能写：测试用临时目录替代复制与冒烟测试
+code_dir = pathlib.Path(tempfile.mkdtemp(prefix="code.", dir=str(TMP))) / "code"
+
+
+def fake_install_code():
+    code_dir.mkdir(parents=True, exist_ok=True)
+    for n in hd.CODE_FILES:
+        shutil.copy2(ROOT / n, code_dir / n)      # 从真实仓库复制
+    return code_dir, None
+
+
+hd.CODE_INSTALL_DIR = code_dir
+hd._install_code = fake_install_code
+hd._smoke_test = lambda py, code, data: (True, "proxyctl 0.3.5")
 try:
     rc, _ = capture(hd._install_now, os.getuid(), python=sys.executable)
     check(rc == 0, "install 流程返回 0")
@@ -459,7 +478,8 @@ try:
     st = hd.load_state()
     check(st.get("allowed_uids") == [os.getuid()], "state 写入安装者 uid")
     check(st.get("root") == str(hd.ROOT) and st.get("python") == sys.executable,
-          "state 记录 root/python")
+          "state 记录数据根/解释器")
+    check(st.get("code") == str(code_dir), "state 记录代码副本目录")
     check(st.get("version") == hd.VERSION, "state 记录版本")
     rc, _ = capture(hd._install_now, os.getuid() + 1, python=sys.executable)
     check(rc == 0 and set(hd.load_state()["allowed_uids"]) == {os.getuid(), os.getuid() + 1},
@@ -544,41 +564,63 @@ check(r.get("ok") is True and r.get("code") == 3, "proxyctl 非 0 退出 → ok=
 check("boom" in (r.get("err") or ""), "stderr 原样带回")
 set_mode("ok")
 
-print("\n[F14] 收尾：属主是 root 的文件交还发起者")
-sandbox()
+print("\n[F14] 收尾：属主是 root 的文件交还发起者（含符号链接提权防护）")
+import types
+d = sandbox()
 rt = hd.ROOT / "runtime"
 f1 = rt / "config.json"
 f1.write_text("{}", encoding="utf-8")
 f2 = hd.ROOT / "nodes.json"
 mine = rt / "mine.log"
 mine.write_text("", encoding="utf-8")
-saved_lstat, saved_chown = os.lstat, os.chown
+
+# 模拟“root 写的文件”：只把 uid 换成 0，其余元数据用真实值。
+saved_stat, saved_lstat, saved_chown = os.stat, os.lstat, os.chown
+saved_data_root = hd.data_root
+hd.data_root = lambda: hd.ROOT          # 只操作沙箱里的 runtime/nodes.json
 chowned = []
 
 
-def fake_lstat(p):
-    st = saved_lstat(p)
-    if str(p) in (str(f1), str(f2)):
-        class _S:
-            st_uid = 0
-        return _S()
-    return st
+def fake_stat(path, *a, **kw):
+    real = saved_stat(path, *a, **kw)
+    if os.path.basename(str(path)) in ("config.json", "nodes.json"):
+        return types.SimpleNamespace(st_mode=real.st_mode, st_uid=0,
+                                     st_nlink=real.st_nlink, st_gid=real.st_gid)
+    return real
 
 
-def fake_chown(p, uid, gid):
-    chowned.append((str(p), uid, gid))
+def fake_chown(path, uid, gid, **kw):
+    chowned.append((str(path), kw.get("dir_fd")))
 
 
 try:
-    os.lstat, os.chown = fake_lstat, fake_chown
+    os.stat, os.lstat, os.chown = fake_stat, fake_stat, fake_chown
     n = hd.handback(os.getuid(), os.getgid())
 finally:
-    os.lstat, os.chown = saved_lstat, saved_chown
+    os.stat, os.lstat, os.chown = saved_stat, saved_lstat, saved_chown
 check(n == 2, f"只交接属主是 root 的条目（实际 {n} 个）")
-check(any(p == str(f1) for p, _, _ in chowned) and any(p == str(f2) for p, _, _ in chowned),
-      "runtime/ 顶层与 nodes.json 都被交接")
-check(not any(p == str(mine) for p, _, _ in chowned), "属主不是 root 的文件不动")
+check({p for p, _ in chowned} == {"config.json", str(f2)},
+      "runtime/ 顶层与 nodes.json 都被交接（runtime 走 dir_fd）")
+check(all(fd is not None for p, fd in chowned if p == "config.json"),
+      "runtime 里的条目通过 dir_fd 操作，不拼路径")
 check(hd.handback(0, 0) == 0, "root 发起的请求不做交接")
+
+# P0 提权回归：把 runtime 换成指向别处的符号链接后，不能去 chown 链接目标里的文件。
+outside = d / "outside"
+outside.mkdir()
+victim = outside / "passwd"
+victim.write_text("root:x:0:0::/:/bin/sh\n", encoding="utf-8")
+rt.rename(d / "runtime.bak")
+os.symlink(outside, rt)
+chowned.clear()
+try:
+    os.stat, os.lstat, os.chown = fake_stat, fake_stat, fake_chown
+    n = hd.handback(os.getuid(), os.getgid())
+finally:
+    os.stat, os.chown = saved_stat, saved_chown
+check(n == 1, f"符号链接的 runtime 被拒绝，只交接 nodes.json（实际 {n}）")
+check(not any(p == "passwd" for p, _ in chowned), "链接目标里的文件没有被 chown（P0 提权已封）")
+hd.data_root = saved_data_root
 
 print("\n[F15] proxyctl helper 子命令接线")
 rc, text = run_cli(["--help"])

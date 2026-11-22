@@ -4,7 +4,7 @@ import { create } from "zustand";
 import { toast } from "sonner";
 import { backend, USE_MOCK } from "@/lib/backend";
 import { PRIV, PRIV_LABEL, type PrivKey } from "@/lib/actions";
-import { looksLikeHelperError, toastError, toastOk } from "@/lib/errors";
+import { toAppError, toastError, toastOk } from "@/lib/errors";
 import { useUiStore } from "./ui";
 import type {
   Bootstrap,
@@ -302,6 +302,9 @@ export const useDataStore = create<DataState>()((set, get) => ({
     }));
     try {
       const traffic = await backend.trafficHistory(hours);
+      // 连点「1 小时 / 24 小时」时两次请求可能乱序返回：旧的那次不能覆盖新的选择，
+      // 否则图上写着 1 小时、画的却是 24 小时的数据。
+      if (get().trafficHours !== hours) return;
       set({ traffic, trafficStatus: "ready" });
       // 历史采样里带了当时节点的延迟：按时间顺序覆盖，得到「最近一次已知延迟」。
       // 手动测速的结果更新鲜，因此不覆盖已存在的非空值。
@@ -378,29 +381,30 @@ export const useDataStore = create<DataState>()((set, get) => ({
     set({ busy: key });
     try {
       const { action, args } = PRIV[key];
-      const result = await backend.privileged(action, args);
-      if (!result.ok) {
-        const message = result.err.trim() || result.out.trim() || "操作被拒绝";
-        if (looksLikeHelperError(message)) {
-          toast.error(message, {
-            description: "特权助手未就绪，安装后即可在应用内执行",
-            action: {
-              label: "安装助手",
-              onClick: () => {
-                void get().installHelper();
-              },
-            },
-          });
-        } else {
-          toastError({ code: `priv_${action}`, message, hint: null });
-        }
-        return false;
-      }
+      // 助手拒绝时后端直接返回 Err（invoke reject），不会走到这里；
+      // 所以成功分支不再需要判断 result.ok。
+      await backend.privileged(action, args);
       toastOk(PRIV_LABEL[key]);
       await Promise.all([get().loadSnapshot(), get().loadNodes(false)]);
       if (key === "doctorFix" || key === "repair") await get().loadDoctor();
       return true;
     } catch (error) {
+      const err = toAppError(error);
+      // 助手白名单是进程内存里的常量：程序升级了但助手没重装/重启时，新加的
+      // `restart --no-tun`（关 TUN 开关）会被旧版助手拒成"不接受这些参数"。
+      // 这条不该让用户去猜，直接给"重新安装助手"的出口。
+      if (key === "restartSys" && /不接受这些参数|不在白名单/.test(err.message)) {
+        toast.error(err.message, {
+          description: "特权助手还是旧版，重新安装一次即可支持关闭 TUN",
+          action: {
+            label: "重新安装助手",
+            onClick: () => {
+              void get().installHelper();
+            },
+          },
+        });
+        return false;
+      }
       toastError(error, "特权操作失败");
       return false;
     } finally {
@@ -409,6 +413,9 @@ export const useDataStore = create<DataState>()((set, get) => ({
   },
 
   installHelper: async () => {
+    // busy 是每个 webview 一份的：主窗口和面板同时点"安装助手"会并发下发
+    // helper_install，两次 osascript 提权窗口叠在一起。这里至少挡住同一窗口内的重入。
+    if (get().busy) return false;
     set({ busy: "helper:install" });
     try {
       const result = await backend.helperInstall();
@@ -429,6 +436,7 @@ export const useDataStore = create<DataState>()((set, get) => ({
   },
 
   uninstallHelper: async () => {
+    if (get().busy) return false;
     set({ busy: "helper:uninstall" });
     try {
       const result = await backend.helperUninstall();

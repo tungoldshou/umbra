@@ -14,6 +14,7 @@
 ```sh
 sudo proxyctl up --tun     # 开：全局接管 + DNS 指向 TUN
 sudo proxyctl down         # 关：还原 DNS → 停内核 → 清 TUN 标记
+sudo proxyctl restart --no-tun   # 退出 TUN 但仍要用代理：还原 DNS → 内核重启成系统代理模式
 proxyctl status            # 看状态（普通用户即可）
 proxyctl dns state         # 每张网卡的 DNS 现状
 sudo proxyctl dns off      # 只救 DNS（TUN 异常时的急救）

@@ -17,6 +17,8 @@
     forbidden / invalid / too_large / timeout / busy / exec / internal
 
 安全边界
+  · root 只执行 /Library/Application Support/proxyctl/code 下的副本（root:wheel，
+    组/他人不可写）；仓库在用户目录里，改仓库不会变成 root 执行；
   · socket 0660 root:staff，对端 uid 必须是 state.allowed_uids（安装者）+ 0；
   · 命令白名单是 argv 的精确映射，参数只接受枚举值（多一个参数就是 invalid）；
   · 子进程注入 SUDO_UID/SUDO_GID=对端 uid/gid —— 否则 proxyctl 会把
@@ -40,8 +42,10 @@ import grp
 import json
 import os
 import plistlib
+import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -50,13 +54,27 @@ import time
 from pathlib import Path
 
 # 与 proxyctl 的 VERSION 同步：安装时写进 state，用来判断"助手是不是这套程序的"。
-VERSION = "0.3.3"
+# 0.3.4：restart 多放行 --no-tun（界面关掉 TUN 开关用）。**必须在旧助手重装/重启后
+# 才生效** —— 白名单是进程内存里的常量，光改文件不会热更新。
+VERSION = "0.3.5"
 
-# 仓库/安装目录：helperd.py 与 proxyctl 永远在同一层，所以从这里反推即可。
-# 不把 ROOT 写进 plist 参数里，是为了让"仓库搬家后重跑 install"成为唯一需要做的事。
-ROOT = Path(__file__).resolve().parent
+# 代码目录：helperd.py 与 proxyctl 永远在同一层，所以从这里反推即可。
+#
+# 安全边界的关键：root 只执行这里的东西，所以安装时会把 proxyctl / subcmd.py /
+# urilib.py / helperd.py 复制到 CODE_INSTALL_DIR（root:wheel，0755/0644），plist
+# 与 run_command 都指向副本。仓库本身在 ~/Projects 下、属主是普通用户 —— 如果
+# root 直接跑仓库里的脚本，任何以该用户身份运行的代码（被钓鱼的 GUI、恶意 npm
+# 包）改一下 proxyctl 就能拿到 root，白名单也就形同虚设。
+#
+# 数据（nodes.json / runtime / backups）仍留在仓库，安装时记进 state["root"]，
+# 由 proxyctl 的 PROXYCTL_HOME 指回去：代码可以只读，数据必须可写。
+CODE_DIR = Path(__file__).resolve().parent
 HELPERD = Path(__file__).resolve()
-TEMPLATE = ROOT / "launchd" / "com.zc.proxyctl.helper.plist"
+TEMPLATE = CODE_DIR / "launchd" / "com.zc.proxyctl.helper.plist"
+CODE_INSTALL_DIR = Path("/Library/Application Support/proxyctl/code")
+# 复制进 code 目录的文件：够 helper 跑白名单命令 + 再次执行 `helper install` 即可。
+CODE_FILES = ("proxyctl", "subcmd.py", "urilib.py", "helperd.py")
+CODE_TEMPLATE_DIR = "launchd"
 
 # 系统路径。socket 放 /var/run（重启自动清空），state 放 /var/db（跨重启保留），
 # 审计日志放 /var/log（保留给事后排查）。
@@ -96,7 +114,8 @@ E_INTERNAL = "internal"
 COMMANDS = {
     "up": {("--tun",): ("up", "--tun")},
     "down": {(): ("down",)},
-    "restart": {(): ("restart",), ("--tun",): ("restart", "--tun")},
+    "restart": {(): ("restart",), ("--tun",): ("restart", "--tun"),
+                ("--no-tun",): ("restart", "--no-tun")},
     "dns": {("on",): ("dns", "on"), ("off",): ("dns", "off")},
     "repair": {(): ("repair",)},
     "doctor": {("--fix",): ("doctor", "--fix")},
@@ -237,6 +256,18 @@ def merge_uids(state, uid):
     return sorted(uids)
 
 
+def data_root():
+    """数据根目录：安装时写进 state 的仓库路径；state 丢了就退回代码目录。
+
+    老安装（0.3.4 及以前）没有 root 字段，此时代码就在仓库里，两者相同。"""
+    r = load_state().get("root")
+    if isinstance(r, str) and r:
+        p = Path(r)
+        if p.is_dir():
+            return p
+    return CODE_DIR
+
+
 # --------------------------------------------------------------------------- 审计
 
 
@@ -254,8 +285,24 @@ def audit(peer_uid, cmd, args, okv, code, ms, error=""):
         try:
             try:
                 if AUDIT_LOG.stat().st_size > AUDIT_MAX:
-                    # 只留一份 .1：审计的价值是"最近发生过什么"，不是长期归档。
-                    os.replace(str(AUDIT_LOG), str(AUDIT_LOG) + ".1")
+                    # 原地截断保留后一半，而不是 rename 成 .1：
+                    # launchd 的 StandardOut/StandardError 一直握着这个文件的 fd，
+                    # rename 之后控制台输出（含 traceback）会写进永不轮转的 .1。
+                    # 审计的价值是"最近发生过什么"，不是长期归档。
+                    keep = AUDIT_MAX // 2
+                    with open(AUDIT_LOG, "rb") as f:
+                        f.seek(-keep, os.SEEK_END)
+                        tail = f.read()
+                    # 从第一个换行之后开始写：否则新文件第一行是半条 JSON，
+                    # 任何按行解析审计的脚本都会在这一行崩掉。
+                    nl = tail.find(b"\n")
+                    tail = tail[nl + 1:] if nl >= 0 else b""
+                    fd = os.open(str(AUDIT_LOG),
+                                 os.O_WRONLY | os.O_CREAT | os.O_TRUNC, AUDIT_MODE)
+                    try:
+                        os.write(fd, tail)
+                    finally:
+                        os.close(fd)
             except OSError:
                 pass
             fd = os.open(str(AUDIT_LOG), os.O_WRONLY | os.O_CREAT | os.O_APPEND, AUDIT_MODE)
@@ -304,14 +351,29 @@ class SpawnError(RuntimeError):
     """proxyctl 进程起不来（解释器被删、路径不对、权限不对）。"""
 
 
-def _python_bin():
-    """用哪个解释器跑 proxyctl：安装时记在 state 里的那个。
+def _trusted_bin(p):
+    """root 将要执行的文件必须 root 拥有且不可被组/其他人写。
 
-    它才是"当时确实能跑通 proxyctl"的证据；state 丢了再退回启动 helperd 自己的
-    解释器（launchd 用的就是同一个）。"""
+    这一条是给"安装目录被换成用户可写路径"兜底的：即便有人把文件放到
+    /Library/Application Support 里，只要属主不是 root 就不执行。"""
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    return st.st_uid == 0 and not (st.st_mode & 0o022) and os.access(p, os.X_OK)
+
+
+def _python_bin():
+    """用哪个解释器跑 proxyctl：安装时记在 state 里的那个（已校验属主）。
+
+    Homebrew 的 python3 在 /opt/homebrew 下、属主是普通用户 —— 用它跑 root
+    进程等于把"改解释器"变成提权。所以安装时只接受 root 拥有的解释器
+    （/usr/bin/python3），这里再校验一次，state 被改也无效。"""
     p = load_state().get("python")
-    if p and os.path.isfile(p) and os.access(p, os.X_OK):
+    if p and _trusted_bin(p):
         return p
+    if _trusted_bin("/usr/bin/python3"):
+        return "/usr/bin/python3"
     return sys.executable or "/usr/bin/python3"
 
 
@@ -323,11 +385,14 @@ def _child_env(peer_uid, peer_gid):
     这两个变量，不注入的话这些文件会变成 root:0600 —— 普通用户 GUI 读不到 secret，
     Clash API 一律 401，用户看到的就是"助手装好了但还是连不上"。
 
+    PROXYCTL_HOME 让 proxyctl 的数据根目录指向仓库，而脚本本身从只读的代码副本跑。
+
     HOME 指到 /var/root：不让 root 进程去碰用户 home 里的配置。
     PATH 固定：root 的 PATH 在不同启动方式下差别很大，显式给出常用目录更可预测。"""
     return {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
         "HOME": "/var/root",
+        "PROXYCTL_HOME": str(data_root()),
         "SUDO_UID": str(int(peer_uid)),
         "SUDO_GID": str(int(peer_gid)),
         # proxyctl 输出中文；root 的 locale 往往是 C，强制 UTF-8 免得 out 变乱码
@@ -388,10 +453,14 @@ def run_command(argv, peer_uid, peer_gid, timeout=None):
 
     rc=None 表示超时被杀。argv 必须是白名单里查出来的元组，绝不接受外部拼接。"""
     timeout = EXEC_TIMEOUT if timeout is None else float(timeout)
-    full = [_python_bin(), str(ROOT / "proxyctl")] + list(argv)
+    script = CODE_DIR / "proxyctl"
+    if not _trusted_bin(script):
+        # 代码副本被换过/权限不对：拒绝执行，而不是"照跑但心里没底"。
+        raise SpawnError(f"proxyctl 代码副本不可信：{script}（属主须为 root，且不可组/他人写）")
+    full = [_python_bin(), str(script)] + list(argv)
     t0 = time.monotonic()
     try:
-        p = subprocess.Popen(full, cwd=str(ROOT), env=_child_env(peer_uid, peer_gid),
+        p = subprocess.Popen(full, cwd=str(data_root()), env=_child_env(peer_uid, peer_gid),
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8",
                              errors="replace", start_new_session=True)
@@ -414,29 +483,59 @@ def handback(peer_uid, peer_gid):
     proxyctl 自己会按 SUDO_UID 交接（secure_write → handback），但有些路径是裸
     write_text / 由 root 内核创建的（runtime/overrides.json、sing-box.pid、日志…），
     属主仍可能是 root。GUI 以普通用户跑，读不到 0600 的 root 文件 = Clash API 401、
-    日志页空白。这里只动 runtime/ 顶层与 nodes.json，且只动属主是 root 的条目。"""
+    日志页空白。这里只动 runtime/ 顶层与 nodes.json，且只动属主是 root 的条目。
+
+    安全要点（曾是本地提权漏洞）：以前用 `(ROOT/"runtime").iterdir()` + lstat，
+    lstat 只对路径**最后一个**分量不跟随符号链接，而 runtime 是父级分量。用户把
+    runtime 换成指向 /etc 的符号链接后，一次普通请求就会把 /etc/passwd、/etc/sudoers
+    这些 root 文件 chown 给发起者。现在用 O_NOFOLLOW 打开运行目录，后续 stat/chown
+    全部通过 dir_fd 锚定在这个已打开的目录上，符号链接进不来；只处理普通文件，
+    且要求硬链接数为 1（防"预先硬链接到别的 root 文件"）。
+    """
     if int(peer_uid) == 0:
         return 0
-    targets = []
-    try:
-        for p in (ROOT / "runtime").iterdir():
-            targets.append(p)
-    except OSError:
-        pass
-    targets.append(ROOT / "nodes.json")
+    uid, gid = int(peer_uid), int(peer_gid)
     n = 0
-    for p in targets:
+
+    def take(name, st, **kw):
+        nonlocal n
+        if not stat.S_ISREG(st.st_mode):
+            return
+        if st.st_uid != 0 or st.st_nlink != 1:
+            return
         try:
-            st = os.lstat(p)
-        except OSError:
-            continue
-        if st.st_uid != 0:
-            continue
-        try:
-            os.chown(p, int(peer_uid), int(peer_gid))
+            os.chown(name, uid, gid, **kw)
             n += 1
         except OSError:
-            continue
+            pass
+
+    runtime = data_root() / "runtime"
+    dfd = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dfd = os.open(str(runtime), flags)
+    except OSError:
+        dfd = None
+    if dfd is not None:
+        try:
+            with os.scandir(dfd) as it:
+                for entry in it:
+                    try:
+                        st = os.stat(entry.name, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    take(entry.name, st, dir_fd=dfd, follow_symlinks=False)
+        except OSError:
+            pass
+        finally:
+            os.close(dfd)
+
+    nodes = data_root() / "nodes.json"
+    try:
+        st = os.lstat(nodes)
+    except OSError:
+        return n
+    take(nodes, st, follow_symlinks=False)
     return n
 
 
@@ -695,26 +794,39 @@ class HelperServer:
                     break
                 time.sleep(0.1)
                 continue
-            if not self._gate.acquire(blocking=False):
-                try:
+            # 身份鉴定必须在占用并发槽位之前：以前先把 gate 拿满再鉴权，
+            # 任何 staff 用户开 8 条空连接（不发数据，只等 READ_TIMEOUT）就能让
+            # GUI 一直收到 busy —— 不需要白名单，也不需要知道协议。
+            try:
+                conn.settimeout(READ_TIMEOUT)
+                peer = peer_ids(conn)
+                if peer is None:
+                    _send_json(conn, _fail(E_FORBIDDEN, "无法确认连接方身份"))
+                    audit(-1, "?", [], False, E_FORBIDDEN, 0, "no_peer_cred")
+                    conn.close()
+                    continue
+                if int(peer[0]) not in allowed_uids():
+                    _send_json(conn, _fail(E_FORBIDDEN,
+                                           f"当前用户（uid {peer[0]}）不在助手白名单"))
+                    audit(int(peer[0]), "?", [], False, E_FORBIDDEN, 0, "uid_not_allowed")
+                    conn.close()
+                    continue
+                if not self._gate.acquire(blocking=False):
                     _send_json(conn, _fail(E_BUSY, "助手正忙（并发连接过多）"))
-                finally:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
+                    conn.close()
+                    continue
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
                 continue
-            t = threading.Thread(target=self._handle, args=(conn,), daemon=True)
+            t = threading.Thread(target=self._handle, args=(conn, peer), daemon=True)
             self._threads = [x for x in self._threads if x.is_alive()] + [t]
             t.start()
 
-    def _handle(self, conn):
+    def _handle(self, conn, peer):
         try:
-            conn.settimeout(READ_TIMEOUT)
-            peer = peer_ids(conn)
-            if peer is None:
-                _send_json(conn, _fail(E_FORBIDDEN, "无法确认连接方身份"))
-                return
             peer_uid, peer_gid = peer
             raw, why = _read_line(conn, MAX_REQUEST)
             if raw is None:
@@ -779,31 +891,39 @@ def installer_uid(explicit=None):
 
 
 def _pick_python():
-    """用哪个解释器跑 proxyctl：优先当前跑 install 的这个。
+    """挑一个能跑 proxyctl 的 python3 —— 只接受 root 拥有的解释器。
 
-    它刚刚把 proxyctl/helperd 跑起来了，root 下也一定可用；再去 PATH 里探测反而
-    可能拿到另一个版本（本机 homebrew 3.14 与系统 3.9 并存）。"""
-    cand = [sys.executable,
-            "/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+    Homebrew 的 python3 在 /opt/homebrew 下、属主是普通用户：让 root 用它执行
+    proxyctl，等于把"替换解释器"变成提权，与"代码副本必须 root 拥有"是同一件事。
+    优先系统 python3（SIP 保护、root:wheel），路径不存在再退到别的候选。"""
+    cand = ["/usr/bin/python3",
+            "/usr/local/bin/python3", "/opt/homebrew/bin/python3",
+            sys.executable]
     for p in cand:
-        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+        if p and os.path.isfile(p) and os.access(p, os.X_OK) and _trusted_bin(p):
             return p
     return sys.executable or "/usr/bin/python3"
+
+
+def _xml_escape(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
 
 
 def render_plist(python, root=None, helperd=None):
     """渲染 LaunchDaemon 模板。
 
     __PYTHON__/__HELPERD__/__ROOT__ 三个占位符必须全部替换：漏一个 launchd 会把
-    字面量当路径，任务起不来却没有任何提示。渲染完用 plistlib 自检一次语法，
-    免得把坏 plist 装进 /Library 才发现。"""
+    字面量当路径，任务起不来却没有任何提示。替换值要 XML 转义 —— 路径里带 & 或 <
+    时，直接字符串替换会渲染出非法 plist，安装卡在"渲染出的 plist 不合法"。
+    渲染完用 plistlib 自检一次语法，免得把坏 plist 装进 /Library 才发现。"""
     try:
         tpl = TEMPLATE.read_text(encoding="utf-8")
     except OSError as e:
         raise RuntimeError(f"找不到 plist 模板：{TEMPLATE}（安装包不完整？）") from e
-    text = (tpl.replace("__PYTHON__", str(python))
-               .replace("__HELPERD__", str(helperd or HELPERD))
-               .replace("__ROOT__", str(root or ROOT)))
+    text = (tpl.replace("__PYTHON__", _xml_escape(python))
+               .replace("__HELPERD__", _xml_escape(helperd or HELPERD))
+               .replace("__ROOT__", _xml_escape(root or CODE_DIR)))
     for ph in ("__PYTHON__", "__HELPERD__", "__ROOT__"):
         if ph in text:
             raise RuntimeError(f"模板里还有没替换的占位符：{ph}")
@@ -833,21 +953,152 @@ def write_plist(text):
     return PLIST_PATH
 
 
+def _install_code():
+    """把 root 要执行的代码复制到 CODE_INSTALL_DIR（root:wheel，不可被他人写）。
+
+    先复制到同目录的临时目录、改好属主权限，再整体换上去：避免出现"目录里一半
+    是新代码、一半是旧代码"的窗口。返回最终代码目录。"""
+    parent = CODE_INSTALL_DIR.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chown(parent, 0, 0)
+        os.chmod(parent, 0o755)
+    except OSError:
+        pass
+    tmp = CODE_INSTALL_DIR.with_name(f"{CODE_INSTALL_DIR.name}.tmp-{os.getpid()}")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(mode=0o700)
+    try:
+        for name in CODE_FILES:
+            src = CODE_DIR / name
+            if not src.is_file():
+                raise RuntimeError(f"缺少文件：{src}")
+            dst = tmp / name
+            shutil.copy2(src, dst)
+            os.chown(dst, 0, 0)
+            os.chmod(dst, 0o755 if name == "proxyctl" else 0o644)
+        tpl_dir = tmp / CODE_TEMPLATE_DIR
+        tpl_dir.mkdir()
+        for tpl in (CODE_DIR / CODE_TEMPLATE_DIR).glob("com.zc.proxyctl.*.plist"):
+            dst = tpl_dir / tpl.name
+            shutil.copy2(tpl, dst)
+            os.chown(dst, 0, 0)
+            os.chmod(dst, 0o644)
+        for dirpath, _dirnames, filenames in os.walk(tmp):
+            os.chown(dirpath, 0, 0)
+            os.chmod(dirpath, 0o755)
+            for f in filenames:
+                os.chmod(os.path.join(dirpath, f), 0o755 if f == "proxyctl" else 0o644)
+    except (OSError, RuntimeError):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    old = CODE_INSTALL_DIR.with_name(f"{CODE_INSTALL_DIR.name}.old-{os.getpid()}")
+    had_old = CODE_INSTALL_DIR.exists()
+    if had_old:
+        try:
+            os.replace(CODE_INSTALL_DIR, old)
+        except OSError:
+            shutil.rmtree(CODE_INSTALL_DIR, ignore_errors=True)
+            had_old = False
+    os.replace(tmp, CODE_INSTALL_DIR)
+    # 旧副本先留着：调用方做完冒烟测试再删。否则冒烟失败时已经没有代码可回退，
+    # 而 plist 指向的路径上是这份没验证通过的新代码 —— 下次开机助手就起不来。
+    return CODE_INSTALL_DIR, (old if had_old else None)
+
+
+def _smoke_test(py, code, data):
+    """确认"用这个解释器跑这份代码"真的能起来。装完才发现不行 = 用户失去代理。"""
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/var/root",
+           "PROXYCTL_HOME": str(data), "LANG": "en_US.UTF-8",
+           "PYTHONIOENCODING": "utf-8"}
+    try:
+        p = subprocess.run([py, str(code / "proxyctl"), "--version"],
+                           capture_output=True, text=True, timeout=30, env=env,
+                           errors="replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, f"{type(e).__name__}: {e}"
+    if p.returncode != 0:
+        return False, ((p.stdout or "") + (p.stderr or "")).strip()[:400]
+    return True, (p.stdout or "").strip()
+
+
+def _rollback_install(prev_plist, prev_state):
+    """bootstrap 失败时恢复上一份 plist/state，别把"本来能用"的助手换成"起不来"。"""
+    try:
+        if prev_plist is None:
+            try:
+                PLIST_PATH.unlink()
+            except OSError:
+                pass
+        else:
+            write_plist(prev_plist.decode("utf-8"))
+        if prev_state:
+            save_state(prev_state)
+        else:
+            try:
+                STATE_PATH.unlink()
+            except OSError:
+                pass
+        _launchctl(["bootout", f"system/{LABEL}"])
+        if prev_plist is not None:
+            _launchctl(["bootstrap", "system", str(PLIST_PATH)])
+        _warn("已回滚到安装前的 plist / state")
+    except OSError as e:
+        _err(f"回滚失败：{e}（先别重启机器，手动检查 {PLIST_PATH}）")
+
+
 def _install_now(uid, python=None):
     """安装流程（调用方已确认 root）。拆出来是为了能在测试里用临时路径跑通整条链路。"""
     py = python or _pick_python()
-    old = load_state()
+    if not _trusted_bin(py):
+        _err(f"解释器不可信：{py}（必须是 root 拥有、且组/他人不可写）")
+        _hint("macOS 请用系统解释器：/usr/bin/python3")
+        return 1
+    data = data_root()
     try:
-        text = render_plist(py)
+        code, code_old = _install_code()
+    except (OSError, RuntimeError) as e:
+        _err(f"复制代码失败：{e}")
+        return 1
+    _ok(f"代码副本：{code}（root:wheel，仅 root 可写）")
+    ok, why = _smoke_test(py, code, data)
+    if not ok:
+        # 新代码跑不起来：把旧副本换回去，别留下一个"装好但起不来"的助手。
+        shutil.rmtree(code, ignore_errors=True)
+        if code_old is not None:
+            try:
+                os.replace(code_old, code)
+            except OSError:
+                pass
+        _err(f"用 {py} 跑代码副本失败：{why}")
+        _hint("换解释器重试：sudo proxyctl helper install --python /usr/bin/python3")
+        return 1
+    if code_old is not None:
+        shutil.rmtree(code_old, ignore_errors=True)
+    old = load_state()
+    prev_plist = None
+    try:
+        prev_plist = PLIST_PATH.read_bytes()
+    except OSError:
+        pass
+    try:
+        text = render_plist(py, root=code, helperd=code / "helperd.py")
     except RuntimeError as e:
         _err(str(e))
         return 1
-    write_plist(text)
+    try:
+        write_plist(text)
+    except OSError as e:
+        _err(f"写 LaunchDaemon 失败：{e}")
+        _hint(f"检查 {PLIST_PATH.parent} 是否可写（需要 root）")
+        return 1
     _ok(f"已写入 LaunchDaemon：{PLIST_PATH}")
     # state 先写：launchd 一 bootstrap 就可能有请求进来，白名单必须已经就位。
     state = {
         "version": VERSION,
-        "root": str(ROOT),
+        "root": str(data),
+        "code": str(code),
         "python": py,
         "allowed_uids": merge_uids(old, uid),
         "installed_at": _now_iso(),
@@ -859,6 +1110,7 @@ def _install_now(uid, python=None):
     if rc != 0:
         _err(f"launchctl bootstrap 失败（{rc}）：{o}")
         _hint(f"手动排查：launchctl print system/{LABEL}")
+        _rollback_install(prev_plist, old)
         return 1
     rc, o = _launchctl(["enable", f"system/{LABEL}"])
     if rc != 0:
@@ -876,6 +1128,7 @@ def _install_now(uid, python=None):
     _err(f"助手已安装但 {int(INSTALL_WAIT)}s 内没有就绪（{why}）")
     _hint(f"看日志：tail -50 {AUDIT_LOG}")
     _hint(f"或：launchctl print system/{LABEL}")
+    _rollback_install(prev_plist, old)
     return 1
 
 
@@ -896,7 +1149,16 @@ def install(uid=None, python=None):
 def _uninstall_now():
     """卸载流程（调用方已确认 root）。保留审计日志：它是"谁在什么时候提权做了什么"
     的唯一记录，卸载助手时最需要留着。"""
-    _launchctl(["bootout", f"system/{LABEL}"])
+    rc, o = _launchctl(["bootout", f"system/{LABEL}"])
+    # 以前的 bug：bootout 的返回码直接丢掉，然后照样删 plist / socket / state。
+    # bootout 失败时守护进程还在跑，但白名单与状态已经没了 —— 唯一能连的只剩 root，
+    # 用户只能手动 launchctl bootout。现在先确认它真的停了，否则什么都不删。
+    alive, _resp, why = probe(timeout=1.0)
+    if rc != 0 and alive:
+        _err(f"launchctl bootout 失败（{rc}）：{o}")
+        _hint(f"助手仍在运行（{why}），未删除任何文件")
+        _hint(f"手动停止：sudo launchctl bootout system/{LABEL}")
+        return 1
     removed = []
     failed = 0
     for p in (PLIST_PATH, SOCKET_PATH):
@@ -920,6 +1182,16 @@ def _uninstall_now():
         STATE_PATH.parent.rmdir()       # 只在目录为空时成功
     except OSError:
         pass
+    # 代码副本是 root 执行的唯一入口，卸载必须一起删；否则下次安装前它仍然在
+    # /Library 里，且没有任何东西会用到它。
+    try:
+        shutil.rmtree(CODE_INSTALL_DIR, ignore_errors=False)
+        removed.append(str(CODE_INSTALL_DIR))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        _err(f"删除代码副本失败：{e}")
+        failed += 1
     if removed:
         _ok("已卸载特权助手：" + "、".join(removed))
     else:

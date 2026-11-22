@@ -997,7 +997,7 @@ pc.SNAPSHOT_KEEP = 3
 (_t29 / "subcmd.py").write_text("# sub\n")
 (_t29 / "watchdog.py").write_text("# wd\n")
 (_t29 / "monitor-vps.py").write_text("# mv\n")
-(_t29 / "refresh-free-nodes.py").write_text("# rf\n")
+(_t29 / "urilib.py").write_text("# rf\n")
 (_t29 / "bin").mkdir()
 (_t29 / "bin" / "sing-box").write_bytes(b"\x7fELF" + b"0" * 1_200_000)
 (_t29 / "bin" / "sing-box").chmod(0o755)
@@ -1059,7 +1059,7 @@ print("\n[F30] 升级流程与安全校验")
 _t30 = pathlib.Path(tempfile.mkdtemp())
 _repo = _t30 / "repo"
 _repo.mkdir()
-for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "refresh-free-nodes.py"):
+for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "urilib.py"):
     (_repo / n).write_text(f"# {n}\n")
 (_repo / "proxyctl").write_text("#!/usr/bin/env python3\nVERSION='0.0.1'\n")
 (_repo / "proxyctl").chmod(0o755)
@@ -1084,7 +1084,7 @@ _rel = _t30 / "release"
 _rel.mkdir()
 _stage = _t30 / "stage" / "proxyctl-0.3.1-darwin-arm64"
 _stage.mkdir(parents=True)
-for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "refresh-free-nodes.py"):
+for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "urilib.py"):
     (_stage / n).write_text(f"# new {n}\n")
 (_stage / "proxyctl").write_text("#!/usr/bin/env python3\nVERSION='0.3.1'\n")
 (_stage / "proxyctl").chmod(0o755)

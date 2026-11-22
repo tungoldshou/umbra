@@ -5,7 +5,6 @@ runtime/
 nodes.json
 nodes.json.bak*
 subs.json
-free-nodes/
 monitor-vps.local.json
 # 例外：Rust 契约测试用的假数据 fixture（203.0.113.x 文档地址，无真实凭据）
 !macos/src-tauri/tests/fixtures/nodes.json

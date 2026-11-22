@@ -29,7 +29,10 @@ use tokio::sync::Notify;
 pub static NUDGE: Lazy<Notify> = Lazy::new(Notify::new);
 
 pub fn nudge(_app: &AppHandle) {
-    NUDGE.notify_waiters();
+    // notify_waiters() 不保存 permit：如果命令在事件循环刚进入 sleep 之前调用，
+    // 这次唤醒就丢了，用户点「启动」要等满一个轮询周期才看到变化。
+    // notify_one() 会留一个 permit 给下一次 notified()。
+    NUDGE.notify_one();
 }
 
 /// 启动所有事件循环。只在 setup 里调一次。

@@ -760,7 +760,7 @@ pkg_files() {
     done
     return 0
   fi
-  for f in proxyctl subcmd.py watchdog.py monitor-vps.py refresh-free-nodes.py helperd.py \
+  for f in proxyctl subcmd.py watchdog.py monitor-vps.py urilib.py helperd.py \
            monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
     if [ -f "$PKG_ROOT/$f" ]; then printf '%s\n' "$f"; fi
   done
@@ -906,11 +906,17 @@ CHECK_ROOT="$PREFIX"
 if [ "$NO_SERVICES" = 1 ]; then
   info "跳过定时任务（--no-services）"
 elif [ "$INIT_SYS" = "launchd" ] && [ -f "$CHECK_ROOT/launchd/install.sh" ]; then
-  if [ "$DRY_RUN" = 1 ]; then
+  # launchd/install.sh 装的是用户级 LaunchAgent（~/Library/LaunchAgents + gui/<uid>）。
+  # 在 root 下（sudo ./install.sh --system）跑它只会得到 gui/0：任务装不上，
+  # 以前也只 warn 一句，看起来像成功了。系统级安装时明确交给桌面用户自己装。
+  if [ "$(id -u)" = "0" ] && [ "$SYSTEM" = "1" ]; then
+    info "系统级安装：跳过用户级 launchd 任务"
+    info "请用你的桌面账号（不要 sudo）执行一次：$PREFIX/proxyctl agent install"
+  elif [ "$DRY_RUN" = 1 ]; then
     info "[dry-run] bash $PREFIX/launchd/install.sh install"
   else
     if bash "$PREFIX/launchd/install.sh" install; then
-      ok "launchd 任务已加载（看门狗/监控/刷新/自动更新/开机自救）"
+      ok "launchd 任务已加载（看门狗/监控/自动更新/开机自救）"
     else
       warn "launchd 任务安装失败：手动跑 bash $PREFIX/launchd/install.sh install"
     fi
@@ -920,7 +926,7 @@ elif [ "$INIT_SYS" = "systemd" ] && [ -f "$CHECK_ROOT/systemd/install.sh" ]; the
     info "[dry-run] bash $PREFIX/systemd/install.sh install"
   else
     if bash "$PREFIX/systemd/install.sh" install; then
-      ok "systemd --user 任务已启用（看门狗/监控/刷新/自动更新/开机自救）"
+      ok "systemd --user 任务已启用（看门狗/监控/自动更新/开机自救）"
     else
       warn "systemd 任务启用失败：手动跑 bash $PREFIX/systemd/install.sh install"
       info "SSH/无登录会话的机器需要先：sudo loginctl enable-linger $USER"

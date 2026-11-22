@@ -56,8 +56,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.3.4"
-ROOT = Path(__file__).resolve().parent
+VERSION = "0.3.5"
+# 代码目录（脚本自己所在处）与数据根目录分开：
+#   · 由特权助手执行时，代码是 /Library/Application Support/proxyctl/code 下 root 拥有的
+#     副本（PROXYCTL_HOME 指回仓库），root 不会执行用户可写的仓库脚本；
+#   · 直接运行时两者相同，行为与以前完全一致。
+CODE_HOME = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("PROXYCTL_HOME") or CODE_HOME)
 RUNTIME = ROOT / "runtime"
 ASSETS = ROOT / "assets"
 CFG_PATH = ROOT / "nodes.json"
@@ -227,7 +232,26 @@ def load_cfg(create=False):
         if not create:
             die(f"配置文件不存在：{CFG_PATH}\n先跑：proxyctl setup")
         save_cfg(DEFAULT_CFG)
-    cfg = json.loads(CFG_PATH.read_text())
+    try:
+        cfg = json.loads(CFG_PATH.read_text())
+    except (OSError, ValueError) as e:
+        # nodes.json 存全部节点凭据，又有多处写者（CLI/watchdog/订阅）。历史上
+        # 旧的外部脚本用 open(NODES,"w") 就地截断，launchd 900s 超时 SIGKILL
+        # 就会留下半截 JSON。这里先试 .bak；都没有就带着证据退出，绝不静默清空
+        # —— 那会把节点凭据一起毁掉。
+        bak = CFG_PATH.with_name(CFG_PATH.name + ".bak")
+        try:
+            cfg = json.loads(bak.read_text())
+        except (OSError, ValueError):
+            die(f"配置文件损坏：{CFG_PATH}\n"
+                f"  原因：{e}\n"
+                f"  也没有可用的备份：{bak}\n"
+                f"  节点凭据只在这个文件里，先手工修复或从 backups/ 恢复，别直接删掉")
+        warn(f"nodes.json 损坏（{e}），已用备份恢复：{bak}")
+        try:
+            os.replace(bak, CFG_PATH)
+        except OSError:
+            pass
     base = json.loads(json.dumps(DEFAULT_CFG))  # deep copy
 
     def merge(dst, src):
@@ -242,7 +266,14 @@ def load_cfg(create=False):
 
 
 def save_cfg(cfg):
-    # nodes.json 里有全部节点凭据：写一半崩掉就会毁掉整个配置，所以先写临时文件再原子替换
+    # nodes.json 里有全部节点凭据：写一半崩掉就会毁掉整个配置，所以先写临时文件再原子替换。
+    # 替换前把旧文件留成 .bak：load_cfg 在遇到损坏时会用它恢复（见上）。
+    if CFG_PATH.exists():
+        try:
+            secure_write(CFG_PATH.with_name(CFG_PATH.name + ".bak"),
+                         CFG_PATH.read_text(), 0o600)
+        except OSError:
+            pass
     tmp = CFG_PATH.with_suffix(".json.tmp")
     secure_write(tmp, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", 0o600)
     os.replace(tmp, CFG_PATH)
@@ -327,14 +358,17 @@ def overrides():
     return {}
 
 
-def eff_port(cfg=None):
+def eff_port(cfg=None, ov=None):
+    """生效端口：ov 覆盖优先。传 ov 是为了"先校验端口、再落盘覆盖"。"""
     cfg = cfg or load_cfg()
-    return int(overrides().get("mixed_port", cfg["client"]["mixed_port"]))
+    ov = overrides() if ov is None else ov
+    return int(ov.get("mixed_port", cfg["client"]["mixed_port"]))
 
 
-def eff_api_port(cfg=None):
+def eff_api_port(cfg=None, ov=None):
     cfg = cfg or load_cfg()
-    return int(overrides().get("api_port", cfg["client"]["api_port"]))
+    ov = overrides() if ov is None else ov
+    return int(ov.get("api_port", cfg["client"]["api_port"]))
 
 
 def node_by_name(cfg, name):
@@ -1237,14 +1271,23 @@ def stop_core(quiet=False, clear_active=True):
                 os.kill(pid, signal.SIGKILL)
             except PermissionError:
                 sh(["sudo", "-n", "kill", "-KILL", str(pid)], timeout=10)
-            time.sleep(0.3)
+            # 以前这里 sleep(0.3) 就直接报"内核已停止"并删 pid 文件：SIGKILL 可能
+            # 因为权限（sudo -n 失败）或进程卡在不可中断状态而无效，内核还在占端口
+            # 和 TUN，而我们告诉用户停掉了、还丢了 pid —— 只能靠 ps 手工收尸。
+            for _ in range(20):
+                if not pid_alive(pid):
+                    break
+                time.sleep(0.1)
+            if pid_alive(pid):
+                die(f"无法停止内核 pid {pid}（权限不足或进程卡在不可中断状态）\n"
+                    f"  未删除 pid 文件；请用：sudo {Path(__file__).name} down")
         if not quiet:
             ok(f"内核已停止（pid {pid}）")
     PID_PATH.unlink(missing_ok=True)
     if clear_active:
         ov = overrides()
         ov.pop("active", None)
-        OVERRIDE_PATH.write_text(json.dumps(ov))
+        secure_write(OVERRIDE_PATH, json.dumps(ov), 0o600)
     return True
 
 
@@ -1308,7 +1351,18 @@ def sysproxy_backup_load():
         return None
     try:
         state = json.loads(SYSPROXY_STATE.read_text())
-    except Exception:
+    except (OSError, ValueError) as e:
+        # 备份坏了就 fork 不出原始配置：不能静默当成"没有备份"然后一路关掉所有代理
+        # （那会把用户自己的代理设置抹掉）。留档 + 大声说清楚，再按"只关"处理。
+        bak = SYSPROXY_STATE.with_name(f"{SYSPROXY_STATE.name}.corrupt-{int(time.time())}")
+        where = SYSPROXY_STATE
+        try:
+            os.replace(SYSPROXY_STATE, bak)
+            where = bak
+        except OSError:
+            pass
+        warn(f"系统代理备份损坏（{e}）：{where}\n"
+             f"  无法还原你原来的代理配置，这次只会把它们关掉；请检查后手动恢复")
         return None
     return state if isinstance(state, dict) else None
 
@@ -1453,8 +1507,8 @@ def sysproxy_on(cfg):
         # 只在第一次接管前采集：后续 on 不能覆盖成"已经指向我们"的假原始状态
         state = sysproxy_state()
         SYSPROXY_STATE.parent.mkdir(parents=True, exist_ok=True)
-        SYSPROXY_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
-        handback(SYSPROXY_STATE)
+        secure_write(SYSPROXY_STATE,
+                     json.dumps(state, ensure_ascii=False, indent=2) + "\n", 0o600)
     for s in network_services():
         sh(["networksetup", "-setwebproxy", s, c["listen"], port], timeout=15)
         sh(["networksetup", "-setsecurewebproxy", s, c["listen"], port], timeout=15)
@@ -1645,8 +1699,7 @@ def dns_override_on(cfg):
             # 防投毒：DNS 已经等于 TUN 地址说明它本就是虚的（备份丢了/上次没还原干净），
             # 记成"原始值"会让以后的 down 把整机永久写死到死 TUN 上。
             state[s] = [] if addr in vals else vals
-        DNS_STATE.write_text(json.dumps(state, ensure_ascii=False, indent=2))
-        handback(DNS_STATE)
+        secure_write(DNS_STATE, json.dumps(state, ensure_ascii=False, indent=2), 0o644)
     # 0644 必须无条件：root 起的 TUN 之后，普通用户要能读备份才能跑 dns off 救整机 DNS。
     # （放进上面的 if 分支里是 bug：文件已存在且是 root:0600 时 chmod 永远轮不到）
     try:
@@ -1680,7 +1733,19 @@ def dns_override_off(quiet=False):
     except PermissionError:
         die(f"读不到 DNS 备份 {DNS_STATE}（属主 root 且无法 chmod）\n"
             f"  请用：sudo {Path(__file__).name} dns off")
-    except Exception:
+    except (OSError, ValueError) as e:
+        # 以前这里是 `except Exception: state = {}`：备份一坏就按"每块网卡 Empty"
+        # 全写一遍并删掉备份 —— 用户自定义 DNS 永久丢失，且下次无需 root 就能改 DNS。
+        # 现在先把坏文件留档，再明确告知"只能清成 DHCP"，绝不假装还原成功。
+        bak = DNS_STATE.with_name(f"{DNS_STATE.name}.corrupt-{int(time.time())}")
+        where = DNS_STATE
+        try:
+            os.replace(DNS_STATE, bak)
+            where = bak
+        except OSError:
+            pass
+        warn(f"DNS 备份损坏（{e}）：{where}\n"
+             f"  无法还原你原来的自定义 DNS（只能清成 DHCP）；需要的话请手动设置")
         state = {}
     failed = []
     for s in network_services():
@@ -2787,6 +2852,10 @@ def _after_domain_change(args, cfg):
         info("内核没在跑，下次 proxyctl up 生效")
         return
     if getattr(args, "restart", False):
+        if tun_configured(load_cfg()) and os.geteuid() != 0:
+            # 同 cmd_down/cmd_restart：TUN 内核是 root 起的，非 root 只能走 sudo -n；
+            # 走到 stop_core 里再失败就晚了，而且 DNS 还原根本没执行。
+            die(f"重启 TUN 内核需要 root：sudo {Path(__file__).name} restart")
         stop_core(quiet=True)
         sysproxy_off(quiet=True)
         time.sleep(0.5)
@@ -3168,10 +3237,10 @@ def cmd_helper(args):
     `helper` 子命令报错，而不是整个 proxyctl 起不来。
     """
     action = getattr(args, "action", None) or "status"
-    if str(ROOT) not in sys.path:
-        # 装在 PREFIX 下时 ROOT 就是脚本所在目录（sys.path[0]），但从别处 import
-        # 进来时不一定在；显式补一次，避免"找不到 helperd.py"。
-        sys.path.insert(0, str(ROOT))
+    if str(CODE_HOME) not in sys.path:
+        # 必须从代码目录 import：helperd.py 是 root 要执行的入口，不能从数据目录
+        # （仓库，用户可写）里加载 —— 那等于把"改仓库文件"又变回 root 执行。
+        sys.path.insert(0, str(CODE_HOME))
     try:
         import helperd
     except ImportError as e:
@@ -3236,20 +3305,33 @@ def cmd_up(args):
         if not node_by_name(cfg, args.node):
             die(f"没有节点 {args.node}")
         ov["active"] = args.node
-    OVERRIDE_PATH.write_text(json.dumps(ov))
-    port = eff_port(cfg)
+    port = eff_port(cfg, ov)
     pids = listener_pids(port)
     if pids:
         rc, o = sh(["ps", "-o", "comm=", "-p", str(pids[0])], timeout=5)
         die(f"端口 {port} 已被占用：pid {pids} {o}\n"
             f"  常见原因：v2rayN 在运行（退出它），或换端口 proxyctl up --port 10818")
+    # 覆盖文件必须在校验通过后才落盘：以前先写 overrides.json 再检查端口，
+    # die 之后残留的 mixed_port 会被后续每条命令（eff_port）继承，而且没有 CLI 能清它。
+    if getattr(args, "no_tun", False):
+        # 显式退出 TUN（GUI 开关关掉时走这条）。必须先还原系统 DNS：restart 已经
+        # 把内核停了，utun9 一消失，整机解析就打在死地址 172.19.0.2 上。
+        if tun_configured(cfg) and os.geteuid() != 0:
+            die("退出 TUN 需要 root：要把系统 DNS 从 TUN 还原回原值\n"
+                "  sudo proxyctl restart --no-tun")
+        if tun_configured(cfg):
+            # restart --no-tun 已经在上游还原过一次；这里兜底 up --no-tun 的直接调用。
+            dns_override_off(quiet=True)
+            cfg["client"].setdefault("tun", {})["enabled"] = False
+            save_cfg(cfg)
     want_tun = bool(args.tun) or tun_configured(cfg)
     if want_tun and os.geteuid() != 0:
         # 绝不静默降级成 mixed（那等于流量绕过 TUN 直接出去）
-        hint = ("  （当前已经是 TUN 模式；先 sudo proxyctl down 可回到系统代理模式）"
+        hint = ("  （当前已经是 TUN 模式；sudo proxyctl restart --no-tun 可回到系统代理模式）"
                 if tun_configured(cfg) else "  （或去掉 --tun，用系统代理模式：proxyctl up）")
         die("TUN 模式需要 root：sudo proxyctl up --tun\n"
             "  root 内核 + 系统 DNS 指向 TUN 才能做到无泄漏全局接管\n" + hint)
+    secure_write(OVERRIDE_PATH, json.dumps(ov), 0o600)
     was_tun = tun_configured(cfg)
     if args.tun:
         cfg["client"].setdefault("tun", {})["enabled"] = True
@@ -3315,6 +3397,19 @@ def cmd_down(args):
 
 
 def cmd_restart(args):
+    # 和 cmd_down 一样的 root 守卫：stop_core 在非 root 下会先试 `sudo -n kill`，
+    # sudo 时间戳还有效时它真能杀掉 root 内核；而提前的 dns_override_off 被
+    # euid==0 挡着不会执行 → utun9 没了、DNS 还指 172.19.0.2，整机断解析。
+    # 与其"部分成功"，不如在动手前就拒绝。
+    if tun_configured(load_cfg()) and os.geteuid() != 0:
+        die(f"重启 TUN 内核需要 root：要先还原系统 DNS 再停内核\n"
+            f"  sudo {Path(__file__).name} restart")
+    if (getattr(args, "no_tun", False) and os.geteuid() == 0
+            and tun_configured(load_cfg())):
+        # 退出 TUN 的 restart：先还原系统 DNS 再停内核。反过来 stop 之后到新内核起来之间，
+        # 解析还指着已经消失的 utun9（172.19.0.2），整机会白断几秒网。
+        # 只在 root 下做：非 root 后面 stop_core 必失败，不能先把 DNS 改掉再报"未改动任何状态"。
+        dns_override_off(quiet=True)
     stop_core(quiet=True)
     sysproxy_off(quiet=True)
     time.sleep(0.5)
@@ -3667,7 +3762,7 @@ SNAPSHOT_META = "snapshot.json"
 def _snapshot_items():
     """程序本体：升级时会被替换的文件。数据文件（nodes.json 等）不在其中。"""
     items = [ROOT / "proxyctl", ROOT / "subcmd.py", ROOT / "watchdog.py",
-             ROOT / "monitor-vps.py", ROOT / "refresh-free-nodes.py",
+             ROOT / "monitor-vps.py", ROOT / "urilib.py",
              ROOT / "helperd.py"]
     core = ROOT / "bin" / "sing-box"
     if core.exists():
@@ -4305,7 +4400,10 @@ def build_parser():
     sp.add_argument("--api-port", type=int, help="覆盖 clash api 端口")
     sp.add_argument("--no-sysproxy", action="store_true", help="不改系统代理")
     sp.add_argument("--sysproxy", action="store_true", help="TUN 模式下也强开系统代理")
-    sp.add_argument("--tun", action="store_true", help="启用 TUN（需要 root）")
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("--tun", action="store_true", help="启用 TUN（需要 root）")
+    g.add_argument("--no-tun", action="store_true",
+                   help="退出 TUN，回到系统代理模式（会先还原系统 DNS）")
     sp.add_argument("--no-test", action="store_true", help="启动后不做延迟自测")
     sp.set_defaults(func=cmd_up)
 
@@ -4319,7 +4417,10 @@ def build_parser():
     sp.add_argument("--api-port", type=int)
     sp.add_argument("--no-sysproxy", action="store_true")
     sp.add_argument("--sysproxy", action="store_true")
-    sp.add_argument("--tun", action="store_true")
+    g = sp.add_mutually_exclusive_group()
+    g.add_argument("--tun", action="store_true", help="启用 TUN（需要 root）")
+    g.add_argument("--no-tun", action="store_true",
+                   help="退出 TUN，回到系统代理模式（会先还原系统 DNS）")
     sp.add_argument("--no-test", action="store_true")
     sp.set_defaults(func=cmd_restart)
 

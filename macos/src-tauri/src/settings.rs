@@ -51,7 +51,9 @@ impl Settings {
         std::fs::create_dir_all(&dir)
             .map_err(|e| AppError::io(&format!("创建 {}", dir.display()), e))?;
         let path = settings_path();
-        let tmp = dir.join("settings.json.tmp");
+        // tmp 名必须唯一：以前固定 settings.json.tmp，两个 save 交错时
+        // 后来者会 rename 走前者正在写的文件，结果是一份被截断的 JSON。
+        let tmp = dir.join(format!("settings.json.tmp-{}", std::process::id()));
         let body = serde_json::to_string_pretty(self)?;
         std::fs::write(&tmp, body.as_bytes())
             .map_err(|e| AppError::io(&format!("写入 {}", tmp.display()), e))?;

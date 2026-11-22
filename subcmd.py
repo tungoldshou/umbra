@@ -27,9 +27,8 @@ SUB_UA = "v2rayN/7.14.5"
 def test_ports():
     """临时内核用的端口，按 pid 派生。
 
-    以前写死 11908/11913，而 refresh-free-nodes.py 用的是同一对端口：
-    两个脚本同时跑（比如 launchd 的 refresh 撞上手动 proxyctl sub update）
-    就会有一个抢不到端口，临时内核起不来，实测全部失败，看起来像"订阅节点全挂"。
+    以前写死 11908/11913：同时跑两个 `proxyctl sub update` 会有一个抢不到端口，
+    临时内核起不来，实测全部失败，看起来像"订阅节点全挂"。
     """
     # 20000-24000 之间，避开 macOS 临时端口段(49152+)与常用服务端口
     base = 20000 + (os.getpid() % 2000) * 2
@@ -62,17 +61,40 @@ def load_subs(ctx):
     if not p.exists():
         return {"subscriptions": []}
     try:
-        d = json.loads(p.read_text())
-    except Exception:  # noqa: BLE001
-        d = {}
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        # 以前这里静默返回 {}：下一次 save 就把订阅全量覆盖成空，用户的订阅
+        # 与节点来源标记一起消失。损坏时先留档再报错，绝不"看起来正常地清空"。
+        bak = p.with_name(f"{p.name}.corrupt-{int(time.time())}")
+        try:
+            p.replace(bak)
+        except OSError:
+            bak = p
+        ctx.die(f"订阅文件损坏：{p}\n  原因：{e}\n  已留档到：{bak}\n"
+                "  修好后重试，或删掉该文件重新 sub add")
+    if not isinstance(d, dict):
+        ctx.die(f"订阅文件格式不对（顶层不是对象）：{p}")
     d.setdefault("subscriptions", [])
     return d
 
 
 def save_subs(ctx, d):
+    """原子写 + 0600。订阅 URL 里常有 token，不能让它在 0644 下裸奔。"""
     p = _subs_path(ctx)
-    p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n")
-    os.chmod(p, 0o600)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    text = json.dumps(d, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def sub_entry(ctx, name):
@@ -84,15 +106,12 @@ def sub_entry(ctx, name):
 
 # --------------------------------------------------------------------------- 拉取与解析
 def _uri_lib(ctx):
-    """复用 refresh-free-nodes.py 的 URI 解析器。"""
-    import importlib.util
-    p = Path(ctx.ROOT) / "refresh-free-nodes.py"
-    if not p.exists():
-        ctx.die("缺少 refresh-free-nodes.py（URI 解析器依赖）")
-    spec = importlib.util.spec_from_file_location("proxyctl_uri_lib", p)
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
+    """URI 解析器：与 proxyctl 同目录的 urilib.py。"""
+    root = str(Path(__file__).resolve().parent)   # 代码目录，不是数据目录
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import urilib
+    return urilib
 
 
 def fetch_sub(ctx, url, ua=None, timeout=40):
@@ -448,7 +467,7 @@ def to_flat_node(o):
 
 
 def parse_extra_uri(links, start_tag=0):
-    """hysteria2 / tuic 的 URI 解析（refresh 那套解析器没覆盖这两种）。"""
+    """hysteria2 / tuic 的 URI 解析（urilib.parse_links 之外的两种）。"""
     out, meta = [], []
     for link in links:
         try:

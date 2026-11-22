@@ -184,7 +184,13 @@ export function SettingsPage() {
                 <div className="field-label">TUN 接口</div>
                 <div className="field-hint">全局透明代理使用的虚拟网卡</div>
               </div>
-              <div className="field-trail mono">{snapshot?.tun_iface ?? "未启用"}</div>
+              <div className="field-trail mono">
+                {!snapshot
+                  ? "—"
+                  : !snapshot.running
+                    ? (snapshot.tun_enabled ? "已配置（内核未运行）" : "未启用")
+                    : (snapshot.tun_iface ?? (snapshot.tun_enabled ? "未就绪" : "未启用"))}
+              </div>
             </div>
             <div className="field">
               <div>
@@ -340,7 +346,12 @@ export function SettingsPage() {
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                disabled={busy != null || !helper?.installed}
+                disabled={busy != null || !helper?.installed || Boolean(snapshot?.tun_ready)}
+                title={
+                  snapshot?.tun_ready
+                    ? "TUN 正在接管全局流量：先关掉 TUN 再卸载助手，否则会失去停内核/还原 DNS 的能力"
+                    : undefined
+                }
                 onClick={() => void uninstallHelper()}
               >
                 <Trash2 aria-hidden="true" />

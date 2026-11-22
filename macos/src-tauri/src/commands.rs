@@ -59,7 +59,22 @@ pub fn resolve_priv_action(action: &str, args: &[String]) -> AppResult<(String, 
     match a {
         "up" => Ok(("up".into(), jargs(&["--tun"]))),
         "down" => Ok(("down".into(), vec![])),
-        "restart" => Ok(("restart".into(), vec![])),
+        // restart 有三种语义：--tun = 重启后进入 TUN 全局接管；--no-tun = 退出 TUN
+        // 回到系统代理模式；不带参数 = 沿用当前模式。
+        // 这里曾经把 args 整个丢掉：面板上的「TUN 开关」发的是 restart + ["--tun"]，
+        // 到了助手手里只剩 `restart`，内核被重启成 mixed 模式、nodes.json 里
+        // tun.enabled 仍是 false，于是 UI 一直显示「未启用」。
+        // 助手白名单只认 `restart` / `restart --tun` / `restart --no-tun` 三种精确 argv。
+        "restart" => match args {
+            [] => Ok(("restart".into(), vec![])),
+            [only] if only.as_str() == "--tun" => Ok(("restart".into(), jargs(&["--tun"]))),
+            [only] if only.as_str() == "--no-tun" => {
+                Ok(("restart".into(), jargs(&["--no-tun"])))
+            }
+            _ => Err(AppError::invalid_arg(format!(
+                "restart 只接受 --tun 或 --no-tun：{args:?}"
+            ))),
+        },
         "repair" => Ok(("repair".into(), vec![])),
         "doctor" | "doctor_fix" | "doctor-fix" => Ok(("doctor".into(), jargs(&["--fix"]))),
         "ping" => Ok(("ping".into(), vec![])),
@@ -464,13 +479,9 @@ pub async fn traffic_history(
                 })
                 .cloned()
                 .collect();
-            // 内核停了很久时窗口内可能只剩 0–1 条；这时退回原始尾部，至少让用户看到历史。
-            let picked = if windowed.len() >= 2 {
-                windowed
-            } else {
-                samples
-            };
-            let traffic = samples_to_traffic(&picked);
+            // 以前窗口内不足 2 条会退回「全部原始尾部」：时间窗写着 1 小时，
+            // 图里却画了两天前的高峰，y 轴被顶到根本看不出当前流量。宁可空图也不撒谎。
+            let traffic = samples_to_traffic(&windowed);
             state.push_traffic(traffic.clone());
             // 直接返回本次窗口的序列，而不是再从环形缓冲取尾部——缓冲里可能还留着
             // 上一次更大窗口的旧采样，混进来会把时间轴弄乱。
@@ -645,14 +656,16 @@ async fn run_privileged(_state: &AppState, action: &str, args: &[String]) -> App
     let result = resp.to_priv_result();
     if !result.ok {
         // 助手明确拒绝（forbidden/invalid/busy/timeout）时，前端要看到原因而不是「成功」。
-        return Err(AppError::new(
-            format!(
-                "helper_{}",
-                resp.code_str().unwrap_or_else(|| "failed".into())
-            ),
-            result.err.clone(),
-        )
-        .hint("如果提示未安装/未授权，去设置里重装特权助手"));
+        // hint 必须跟着 code 走：以前一律劝「重装助手」，于是 busy/timeout 这种
+        // 纯等几秒就好的情况也在诱导用户走一次要输密码的重装。
+        let code = resp.code_str().unwrap_or_else(|| "failed".into());
+        let hint = match code.as_str() {
+            "forbidden" => "当前用户不在特权助手白名单：去设置里重装一次助手",
+            "invalid" | "too_large" => "客户端与特权助手版本不一致，重装助手即可",
+            "busy" | "timeout" => "助手正忙或上一条命令还没结束，等几秒再试",
+            _ => "如果提示未安装/未授权，去设置里重装特权助手",
+        };
+        return Err(AppError::new(format!("helper_{code}"), result.err.clone()).hint(hint));
     }
     Ok(result)
 }
@@ -732,6 +745,9 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     patch: Value,
 ) -> AppResult<Settings> {
+    // 读-改-写必须串行：前端四个开关是 fire-and-forget，快速连点时两次 save 会
+    // 各自基于同一份旧值合并，后写的静默吃掉先写的。
+    let _guard = state.lock_settings().await;
     let prev = state.settings();
     let mut next = prev.clone();
     if !next.apply_patch(&patch) {
@@ -826,6 +842,21 @@ mod tests {
             resolve_priv_action("doctor_fix", &[]).unwrap(),
             ("doctor".to_string(), vec!["--fix".to_string()])
         );
+        // restart 必须原样保留 --tun：丢掉它就会把 TUN 开关变成「重启回系统代理模式」。
+        assert_eq!(
+            resolve_priv_action("restart", &[]).unwrap(),
+            ("restart".to_string(), vec![])
+        );
+        assert_eq!(
+            resolve_priv_action("restart", &["--tun".to_string()]).unwrap(),
+            ("restart".to_string(), vec!["--tun".to_string()])
+        );
+        // 关掉 TUN 开关走 restart --no-tun：不能落到「沿用当前模式」那条分支。
+        assert_eq!(
+            resolve_priv_action("restart", &["--no-tun".to_string()]).unwrap(),
+            ("restart".to_string(), vec!["--no-tun".to_string()])
+        );
+        assert!(resolve_priv_action("restart", &["--bogus".to_string()]).is_err());
         assert!(resolve_priv_action("rm", &[]).is_err());
         assert!(resolve_priv_action("dns", &[]).is_err());
         assert!(resolve_priv_action("dns", &["maybe".to_string()]).is_err());

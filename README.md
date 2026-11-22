@@ -2,7 +2,7 @@
 
 macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Python 单文件、零第三方依赖。
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
-以及一组 launchd 守护任务（看门狗、VPS 流量监控、免费节点刷新、开机 DNS 自救）。
+以及一组 launchd 守护任务（看门狗、VPS 流量监控、开机 DNS 自救）。
 
 - 版本：0.3.3（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
@@ -67,7 +67,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl import` | 从 v2rayN 的 guiNDB.db 导入节点（只读） |
 | `proxyctl list / show <node>` | 节点列表 / 详情（脱敏） |
 | `proxyctl up [--node us] [--tun]` | 启动；默认开系统代理，`--tun` 为全局接管 |
-| `proxyctl down / restart` | 停止 / 重启（重启 TUN 需要 root） |
+| `proxyctl down / restart` | 停止 / 重启（重启 TUN 需要 root；`restart --no-tun` 退出 TUN 回到系统代理模式） |
 | `proxyctl reload` | 尝试热重载配置：内核真支持才生效；不支持时（sing-box 1.12.x 的 `PUT /configs` 是空实现）明确报错并提示重启，不再谎报成功 |
 | `proxyctl switch <node>` | 热切换节点（不重启内核） |
 | `proxyctl test [node...]` | 延迟测试（走 clash API） |
@@ -121,11 +121,11 @@ systemd/                Linux 守护任务模板（.service/.timer，__ROOT__ / 
 install.sh              顶层安装器：检测 OS/架构/init/依赖，安装、升级、回滚、卸载
 get.sh                  curl | bash 引导安装（PROXYCTL_BASE_URL 可换下载源）
 build-release.sh        打发布包：tar.gz + .sha256 + latest.txt（proxyctl update 的发布源）
-watchdog.py             看门狗：当前节点挂了自动切换，全挂则刷新节点列表
+watchdog.py             看门狗：当前节点挂了自动切换，全挂则告警
 monitor-vps.py          VPS 流量/服务健康/线路延迟巡检
 monitor-vps.local.example.json  VPS 连接信息示例（真实值放 monitor-vps.local.json，不入库）
 monitor-vps.local.json  真实的 VPS 地址/SSH 端口/trafficStats secret（0600，不入库）
-refresh-free-nodes.py   免费节点订阅刷新
+urilib.py               分享链接 → sing-box outbound 解析（订阅 / 导入共用）
 subcmd.py               订阅管理实现（proxyctl sub 调用）
 tests/test_tun.py       TUN/DNS 防泄漏补丁的回归测试（全部打桩，不碰真系统）
 TUN.md                  TUN / DNS 接管的设计与踩坑记录
@@ -147,10 +147,9 @@ bash launchd/install.sh uninstall # 全部卸载
 | Label | 频率 | 作用 |
 | --- | --- | --- |
 | `com.zc.proxyctl.repair` | 登录时 | DNS 自救：TUN 没跑却把 DNS 指向 TUN 时自动还原 |
-| `com.zc.proxyctl.watchdog` | 每 2 小时 + 登录 | 当前节点挂了自动切换；全挂则刷新节点列表 |
+| `com.zc.proxyctl.watchdog` | 每 2 小时 + 登录 | 当前节点挂了自动切换；全挂则告警 |
 | `com.zc.proxyctl.monitor` | 每小时 | VPS 流量/服务健康/线路延迟巡检 |
 | `com.zc.proxyctl.monitor-speed` | 每周一 05:10 | 额外做一次 10MB 测速（消耗流量） |
-| `com.zc.proxyctl.refresh` | 每周一 04:00 | 刷新免费节点列表 |
 
 日志：`runtime/launchd-*.log`、`runtime/watchdog.log`、`runtime/monitor.log`；
 `repair` 的输出在 `/tmp/proxyctl-repair.log`。
@@ -195,13 +194,13 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 
 1. 整体移动目录（同一磁盘内 `mv`，不会打断正在运行的内核）。
 2. `./proxyctl gen`：重新生成 `runtime/config.json`，把规则集/cache 的绝对路径刷新到新位置。
-3. `bash launchd/install.sh`：按新路径重渲染并重载 5 个守护任务。
+3. `bash launchd/install.sh`：按新路径重渲染并重载全部守护任务。
 4. 可选：`sudo ./proxyctl down && sudo ./proxyctl up --tun`，让内核进程的启动参数也指向新路径。
 5. `./proxyctl status && ./proxyctl doctor` 验证；`bash launchd/install.sh status` 确认路径匹配。
 
 ## 安全约定
 
-- `nodes.json`、`subs.json`、`free-nodes/` 含节点凭据 / 订阅地址，已在 `.gitignore` 中排除，**不要提交**。
+- `nodes.json`、`subs.json` 含节点凭据 / 订阅地址，已在 `.gitignore` 中排除，**不要提交**。
 - `monitor-vps.local.json` 含 VPS 地址、SSH 端口和 trafficStats secret，同样排除；仓库只放
   `monitor-vps.local.example.json` 占位示例，首次使用复制成 `.local.json` 并 `chmod 600`。
 - `runtime/` 内有生成的 config、日志、DNS 备份，同样不入库。
@@ -209,10 +208,31 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
   `runtime/api_secret`（0600）是 clash api 的 Bearer token，`doctor` 会检查两者是否泄漏。
 - clash api 默认**需要鉴权**（`experimental.clash_api.secret`，取自 `runtime/api_secret`）：
   只绑 `127.0.0.1` 不足以防同机进程和浏览器 DNS rebinding 读写代理状态。
-  `proxyctl` 自己的 `api_get/api_put`、`subcmd.py` 的实测实例、`refresh-free-nodes.py` 都会自动带 token。
+  `proxyctl` 自己的 `api_get/api_put`、`subcmd.py` 的实测实例都会自动带 token。
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+### 0.3.5（2026-11-22）
+
+安全加固与一批「看起来成功、实际没生效」的修复（特权助手需重装一次才全部生效）：
+- **特权助手不再执行仓库里的脚本**：`helperd.py`、`proxyctl`、`subcmd.py`、`urilib.py`
+  安装时复制到 `/Library/Application Support/proxyctl/code`（root:wheel，他人不可写），
+  launchd 与子进程都只跑这份副本；执行前校验属主是 root。以前任何能改仓库文件的进程
+  都能让 root 执行任意代码。
+- **补掉本地提权**：`handback()` 改为 `O_NOFOLLOW` 打开 `runtime/`、后续 stat/chown 走
+  `dir_fd`，只处理普通文件且硬链接数为 1。此前把 `runtime` 换成指向 `/etc` 的符号链接，
+  一次普通请求就能把 `/etc/sudoers` 的属主改成发起者。
+- **连接鉴权前移到并发门控之前**：任意 staff 用户开 8 条空连接不再能让 GUI 一直「助手正忙」。
+- 安装/卸载助手失败不再留下半装状态：bootstrap 失败回滚 plist/state/代码副本，卸载时
+  `bootout` 失败则不删任何文件。
+- `restart` 补 root 守卫：非 root 重启 TUN 内核会先还原 DNS 再拒绝，不再出现
+  "utun9 没了但 DNS 还指着 172.19.0.2" 的整机断解析。
+- 面板 TUN 开关不再说谎：内核没跑时显示「已配置（内核未运行）」且开关禁用；
+  TUN 运行中禁止一键卸载助手。
+- `get.sh` 拿不到 `.sha256` 时默认拒绝安装（`--allow-unsigned` 可显式放行），并拒绝明文 http 源。
+- 配置/DNS/系统代理备份损坏时改为「留档 + 明确告警」，不再静默清空覆盖。
+- 日志被截断后只回读尾部 256KB；`/traffic` 长连接不再被 6 秒总超时掐断（采样不再丢约 14%）。
 
 ### 0.3.4（2026-11-05）
 
@@ -319,8 +339,8 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
     `bad question name: dns: bad rdata`（实测 267 条）。定位过程见 [TUN.md](TUN.md)。
   - 开机自启统一为一套机制：`proxyctl agent install` 改用 `launchd/` 模板 + 现代
     `launchctl bootstrap`，TUN 模式下非 root 会明确放弃而不是静默降级成系统代理。
-  - `subcmd.py` / `refresh-free-nodes.py`：测试端口按 pid 派生（原来两个脚本都用 11908/11913，
-    同时跑会互踢）；临时内核改为轮询等端口就绪（原来固定 `sleep 2.5`，慢机器会 401）。
+  - `subcmd.py`：测试端口按 pid 派生（原来写死 11908/11913，重复运行会互踢）；
+    临时内核改为轮询等端口就绪（原来固定 `sleep 2.5`，慢机器会 401）。
   - 新增 `.github/workflows/test.yml`：语法检查、回归测试、凭据泄漏检查、plist 校验。
 
 - **0.1.3**（2026-10-23）：安全与健壮性补丁。

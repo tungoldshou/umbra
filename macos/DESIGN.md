@@ -304,7 +304,7 @@ v1 的 20 / 26px 不再出现；任何「卡片套卡片」的圆角叠加都是
 |---|---|
 | 头部 | 两行：① StatusDot + 已连接/已停止（13/600）+ 竖向发丝线 + 节点名（12 `--text-2`，省略）；② mono 11 `--text-3`：`hysteria2 · 已运行 6 天 4 小时 · 451 ms`；右侧 Power（启停）+ Minus（隐藏），均 26px IconButton |
 | 速率 / 曲线 | `.panel-rates` 下行/上行 22px mono（gap 28）+「下行 60 秒」标签 + 全宽 Sparkline（`width 320` / `height 28`，CSS 高度 auto 交给 viewBox），数据为 `rateHistory` 60 点（1 点/秒） |
-| 开关 | 两行 `.field`：系统代理（**只读** `Switch disabled` + title 说明）、TUN（可点，走 `restartTun` / `restart`） |
+| 开关 | 两行 `.field`：系统代理（**只读** `Switch disabled` + title 说明）、TUN（可点，开走 `restartTun`=`restart --tun`，关走 `restartSys`=`restart --no-tun`） |
 | 快速节点 | 3 行 `.panel-node`（30px）：状态点 + 名称 + 类型 mono + 尾部（当前 Check / 否则 DelayPill）；当前出口置顶，其余按「已测速优先、延迟升序」补足；区头 `全部` → `openMainWindow("nodes")` |
 | 页脚 | **打开主界面**（primary block）+ 退出 IconButton |
 
