@@ -56,6 +56,7 @@ pub fn run() {
             commands::traffic_history,
             commands::route,
             commands::set_route,
+            commands::apply_config,
             commands::explain,
             commands::doctor,
             commands::doctor_fix,

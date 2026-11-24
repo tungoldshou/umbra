@@ -8,14 +8,15 @@
 
 use crate::clash::Clash;
 use crate::cli::{
-    parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route, parse_route_change,
-    parse_stats, parse_status, parse_switch, parse_test, parse_update, samples_to_traffic,
+    parse_apply, parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route,
+    parse_route_change, parse_stats, parse_status, parse_switch, parse_test, parse_update,
+    samples_to_traffic,
 };
 use crate::config::{clash_controller, load_secret, ClientCfg, NodesFile, Paths, RuntimeConfig};
 use crate::dto::{
-    Bootstrap, ConnectionsPayload, DelayMap, DoctorReport, ExplainResult, HelperState, LogEntry,
-    LogErrors, NodeList, PrivResult, RouteChange, RouteLists, Settings, Snapshot, SwitchResult,
-    TrafficSample, UpdateInfo,
+    ApplyResult, Bootstrap, ConnectionsPayload, DelayMap, DoctorReport, ExplainResult, HelperState,
+    LogEntry, LogErrors, NodeList, PrivResult, RouteChange, RouteLists, Settings, Snapshot,
+    SwitchResult, TrafficSample, UpdateInfo,
 };
 use crate::error::{AppError, AppResult};
 use crate::events;
@@ -68,9 +69,7 @@ pub fn resolve_priv_action(action: &str, args: &[String]) -> AppResult<(String, 
         "restart" => match args {
             [] => Ok(("restart".into(), vec![])),
             [only] if only.as_str() == "--tun" => Ok(("restart".into(), jargs(&["--tun"]))),
-            [only] if only.as_str() == "--no-tun" => {
-                Ok(("restart".into(), jargs(&["--no-tun"])))
-            }
+            [only] if only.as_str() == "--no-tun" => Ok(("restart".into(), jargs(&["--no-tun"]))),
             _ => Err(AppError::invalid_arg(format!(
                 "restart 只接受 --tun 或 --no-tun：{args:?}"
             ))),
@@ -551,6 +550,45 @@ pub async fn set_route(
     }
     events::nudge(&app);
     Ok(change)
+}
+
+/// 应用配置：能热的当场热，必须重启的如实报（不谎报成功）。
+///
+/// 为什么不复用 `privileged("restart")`：`apply` 是**用户级**命令（改规则集文件、切节点），
+/// 只有真需要重启时才走特权助手 —— 而 App 里已经有「重启内核」按钮干那件事。
+/// 所以这里不给 `apply` 加特权白名单，`restart=true` 走的是 `apply --restart`，
+/// 在 TUN 模式下会因权限不足返回原因（前端提示用户点「重启内核」）。
+#[tauri::command]
+pub async fn apply_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    restart: bool,
+) -> AppResult<ApplyResult> {
+    let cli = state.cli();
+    let mut args = vec!["apply".to_string(), "--json".into()];
+    if restart {
+        // 重启后不做延迟自测：App 自己会刷节点延迟，别让按钮卡 6 秒
+        args.push("--restart".into());
+        args.push("--no-test".into());
+    }
+    let timeout = if restart { T_PRIV } else { T_QUICK };
+    let v = cli.run_json(&args, timeout).await?;
+    let result = parse_apply(&v);
+    if !result.ok {
+        // 校验没过 / 内核拒收 / 重启失败已回滚：把 CLI 的原话交给前端
+        let detail = if result.detail.trim().is_empty() {
+            "应用配置失败".to_string()
+        } else {
+            result.detail.trim().to_string()
+        };
+        return Err(AppError::new("apply_failed", detail)
+            .hint("看「日志」页的报错，或跑 proxyctl apply --dry-run 看会改什么"));
+    }
+    if result.restarted || !result.applied.is_empty() {
+        // 内核状态变了：让事件循环立刻推一帧新快照，不用等 3 秒轮询
+        events::nudge(&app);
+    }
+    Ok(result)
 }
 
 #[tauri::command]

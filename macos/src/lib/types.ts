@@ -130,6 +130,10 @@ export interface RouteChange {
   changed: string[];
   unchanged: string[];
   removed: string[];
+  /** 名单改动已经热生效（内核没重启）；老版本 CLI 不返回这个字段 */
+  hot?: boolean;
+  /** 同时还有别的改动必须重启才生效 */
+  needs_restart?: boolean;
 }
 
 export interface ExplainResult {
@@ -195,6 +199,34 @@ export interface SwitchResult {
   ok: boolean;
   node: string;
   delay: number | null;
+}
+
+/** 「必须重启才能生效」的一项（`proxyctl apply --json` 的 cold[]）。 */
+export interface ColdChange {
+  /** 稳定 key：inbounds / dns / outbounds / route.rules / log / experimental / baseline */
+  key: string;
+  /** 直接上屏的中文标签 */
+  label: string;
+}
+
+/**
+ * 应用配置的结果。
+ *
+ * `ok && needs_restart` 是正常状态（CLI 退出码 3）：能热的已经生效，剩下的要重启，
+ * 界面要显示「已热生效 · 还有 N 项待重启」，而不是报错。
+ */
+export interface ApplyResult {
+  ok: boolean;
+  pid: number | null;
+  /** 已热生效项："pc-proxy-domains" / "pc-direct-domains" / "active" */
+  applied: string[];
+  hot: boolean;
+  needs_restart: boolean;
+  cold: ColdChange[];
+  restarted: boolean;
+  downtime_ms: number | null;
+  active: string | null;
+  detail: string;
 }
 
 export interface AppError {

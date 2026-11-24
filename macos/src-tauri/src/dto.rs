@@ -212,6 +212,46 @@ pub struct RouteChange {
     pub changed: Vec<String>,
     pub unchanged: Vec<String>,
     pub removed: Vec<String>,
+    /// 名单改动是不是**已经热生效**（内核没重启）。老版本 CLI 不带这个字段。
+    #[serde(default)]
+    pub hot: bool,
+    /// 除名单外还有别的改动必须重启才能生效（比如同时改了日志级别）
+    #[serde(default)]
+    pub needs_restart: bool,
+}
+
+/// `proxyctl apply --json` 里「必须重启才能生效」的一项。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColdChange {
+    /// 稳定的机器可读 key：inbounds / dns / outbounds / route.rules / log / experimental / baseline
+    pub key: String,
+    /// 给人看的标签，直接上屏
+    pub label: String,
+}
+
+/// 应用配置的结果（`proxyctl apply --json`）。
+///
+/// 关键语义：`ok == true && needs_restart == true` 不是失败 —— 能热的部分已经生效，
+/// 剩下的必须重启内核，退出码是 3。前端要据此显示「部分生效，待重启」而不是报错。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyResult {
+    pub ok: bool,
+    /// 内核 pid；内核没在跑时为 None（这时只写好了磁盘配置）
+    pub pid: Option<i64>,
+    /// 已经热生效的项："pc-proxy-domains" / "pc-direct-domains" / "active"
+    pub applied: Vec<String>,
+    /// 这次有没有热生效的动作
+    pub hot: bool,
+    /// 还有改动必须重启内核才生效
+    pub needs_restart: bool,
+    pub cold: Vec<ColdChange>,
+    /// 这次真的重启过内核
+    pub restarted: bool,
+    /// 重启造成的停机毫秒数（没重启则 None）
+    pub downtime_ms: Option<i64>,
+    /// 内核此刻在用的节点
+    pub active: Option<String>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

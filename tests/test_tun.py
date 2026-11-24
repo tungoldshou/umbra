@@ -368,11 +368,15 @@ check(i_cn_dns is not None, "存在 geosite-cn → direct DNS 规则")
 check(i_gfw_dns is not None and i_cn_dns is not None and i_gfw_dns < i_cn_dns,
       f"gfw 远程 DNS({i_gfw_dns}) 在 cn 国内 DNS({i_cn_dns}) 之前")
 
-# proxy_domains 必须用远程 DNS，否则 Google 系域名会被国内 DNS 污染
+# proxy_domains 必须用远程 DNS，否则 Google 系域名会被国内 DNS 污染。
+# 名单本体在 runtime/rulesets/pc-proxy-domains.json（内核热换载），配置里只留引用。
 proxy_doms = pc.load_cfg()["client"].get("proxy_domains") or []
-i_pd_dns = _dns_idx(lambda r: r.get("server") == "remote" and set(proxy_doms) & set(r.get("domain") or []))
+i_pd_dns = _dns_idx(lambda r: r.get("server") == "remote"
+                    and pc.RS_PROXY in (r.get("rule_set") or []))
 check(bool(proxy_doms) and i_pd_dns is not None,
-      f"proxy_domains({proxy_doms}) 走远程 DNS（idx={i_pd_dns}）")
+      f"proxy_domains({proxy_doms}) 走远程 DNS（idx={i_pd_dns}，规则集引用）")
+pd_text = pc.render_rule_files(pc.load_cfg())[pc.RS_PROXY][1]
+check(all(f'"{d}"' in pd_text for d in proxy_doms), "代理名单的域名实际写进了规则集文件")
 
 # ---------------------------------------------------------------- 路由优先级
 print("\n[路由] geosite-gfw → proxy 必须在 geoip-cn / geosite-cn → direct 之前")
@@ -401,9 +405,12 @@ i_ads_dns = _dns_idx_ad(lambda r: r.get("action") == "predefined" and r.get("rco
                         and "geosite-category-ads-all" in (r.get("rule_set") or []))
 check(i_ads_dns is not None, "存在广告域名 → NXDOMAIN 的 DNS 规则")
 dd = cfg_ad["client"].get("direct_domains") or []
-i_dd_dns = _dns_idx_ad(lambda r: r.get("server") == "direct" and set(dd) & set(r.get("domain") or []))
+i_dd_dns = _dns_idx_ad(lambda r: r.get("server") == "direct"
+                       and pc.RS_DIRECT in (r.get("rule_set") or []))
 check(bool(dd) and i_dd_dns is not None and i_ads_dns is not None and i_dd_dns < i_ads_dns,
       f"direct_domains 国内 DNS({i_dd_dns}) 在广告拦截({i_ads_dns}) 之前（误杀可放行）")
+dd_text = pc.render_rule_files(cfg_ad)[pc.RS_DIRECT][1]
+check(all(f'"{d}"' in dd_text for d in dd), "直连名单的域名实际写进了规则集文件")
 i_gfw_ad = _dns_idx_ad(lambda r: "geosite-gfw" in (r.get("rule_set") or []) and r.get("server") == "remote")
 i_cn_ad = _dns_idx_ad(lambda r: "geosite-cn" in (r.get("rule_set") or []) and r.get("server") == "direct")
 check(i_gfw_ad is not None and i_ads_dns is not None and i_ads_dns < i_gfw_ad,
@@ -655,7 +662,8 @@ check(any(r.get("action") == "hijack-dns" for r in rules), "有 hijack-dns 规�
 tags = [r["outbound"] for r in rules if "outbound" in r]
 check("direct" in tags and "proxy" in tags, "直连与代理规则都存在")
 # 显式直连名单必须排在 reject 之前（否则用户放行的域名会被广告规则误杀）
-direct_i = next(i for i, r in enumerate(rules) if r.get("outbound") == "direct" and r.get("domain_suffix"))
+direct_i = next(i for i, r in enumerate(rules)
+                if r.get("outbound") == "direct" and pc.RS_DIRECT in (r.get("rule_set") or []))
 reject_i = next(i for i, r in enumerate(rules) if r.get("action") == "reject")
 check(direct_i < reject_i, "显式直连名单排在 reject 之前")
 # 域名匹配辅助函数
@@ -1191,121 +1199,162 @@ check(pc.core_quarantined(_fake_core) is False, "非 macOS 上没有 quarantine 
 check(pc.core_notarized(_fake_core) is True, "非 macOS 上不判公证")
 pc.platform_os, pc.sh = _saved_pf
 
-print("\n[F33] reload：内核真支持才热重载；空实现必须明确报错，不能谎报成功")
-_saved_reload = (pc.running_pid, pc.check_config, pc.api_put, pc.api_get, pc.eff_api_port)
+print("\n[F33] apply：能热的真热、必须重启的如实说、失败绝不动内核")
+_saved_apply = (pc.running_pid, pc.diff_plan, pc.baseline_from_running, pc.hot_apply,
+                pc.patch_applied, pc.prepared_restart, pc.check_rendered, pc.write_config,
+                pc.live_active, pc.ensure_rule_files)
 isolate()
-pc.eff_api_port = lambda cfg=None: 11111
-_api_calls = []
-_probe = str(pc.RUNTIME / pc.RELOAD_PROBE_NAME)
-_real = str(pc.RUNTIME / "config.json")
 
 
-def fake_api_put(path, payload, api_port=None, timeout=6, secret=None):
-    _api_calls.append((path, payload, api_port))
-    return 204, ""
+def _apply(argv):
+    """跑一次 apply，返回 (退出码, stdout+stderr)。"""
+    buf = io.StringIO()
+    code = 0
+    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+        try:
+            _a = pc.build_parser().parse_args(argv)
+            _a.func(_a)          # 走 argparse 注册的那个函数，顺带验证 reload 别名接线
+        except SystemExit as e:
+            code = e.code if isinstance(e.code, int) else 1
+    return code, buf.getvalue()
 
 
-pc.api_put = fake_api_put
+def _plan(hot=(), cold=(), baseline=False):
+    return {"baseline": baseline, "hot": list(hot), "shas": {},
+            "cold": [{"key": k, "label": pc.APPLY_LABELS[k]} for k in cold],
+            "wanted_active": "" if baseline else "n1"}
+
+
+# 内核没跑：只写配置，不报错（下次 up 自然生效）
+_written = []
+pc.write_config = lambda cfg: _written.append(1)
 pc.running_pid = lambda: None
-_exited = False
-try:
-    pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
-except SystemExit:
-    _exited = True
-check(_exited, "内核没跑时 reload 直接报错退出")
-check(_api_calls == [], "内核没跑时不发 API 请求")
+code, text = _apply(["apply"])
+check(code == 0 and "内核没在跑" in text, "内核没跑 → 写好配置并说明，不算失败")
+check(len(_written) == 1, "内核没跑时也把 config.json 准备好")
+
+# 配置校验不通过：exit 1，内核一个字节都没动
 pc.running_pid = lambda: 4242
-pc.check_config = lambda cfg: (False, "bad config")
-_exited = False
-try:
-    pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
-except SystemExit:
-    _exited = True
-check(_exited and _api_calls == [], "配置校验失败就不去动运行中的实例")
+_restarts = []
+pc.diff_plan = lambda cfg: _plan(cold=["inbounds"])
+pc.check_rendered = lambda cfg: (False, "FATAL[0000] bad")
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True: _restarts.append(1) or {"ok": True}
+code, text = _apply(["apply", "--restart"])
+check(code == 1 and "配置校验失败（内核没动）" in text, "校验失败 → exit 1 并说明内核没动")
+check(_restarts == [], "校验失败时连重启都不尝试")
 
-# sing-box 1.12.x：PUT /configs 是空实现，连不存在的路径都回 204 → 必须明确失败
-pc.check_config = lambda cfg: (True, "")
-_so, _se = io.StringIO(), io.StringIO()
-_exited = False
-with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(_se):
-    try:
-        pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
-    except SystemExit:
-        _exited = True
-_text = _so.getvalue() + _se.getvalue()
-check(_exited, "空实现内核上 reload 非零退出（不再假成功）")
-check("不支持热重载" in _text and "重启内核" in _text, "报错说清「不支持」并给出重启办法")
-check("已热重载" not in _text, "绝不打印「已热重载」")
-check(_api_calls == [("/configs?force=true", {"path": _probe}, 11111)],
-      "只发了探测请求（一定不存在的路径），没对 config.json 发无意义的 PUT")
+# 只有热改动：exit 0，如实说"内核没重启"
+pc.check_rendered = lambda cfg: (True, "")
+pc.diff_plan = lambda cfg: _plan(hot=["pc-proxy-domains"])
+_hot = []
+pc.hot_apply = lambda cfg, plan: _hot.append(1) or (True, ["pc-proxy-domains"], "")
+_patched = []
+pc.patch_applied = lambda cfg, tags=(), active=None: _patched.append((list(tags), active))
+code, text = _apply(["apply"])
+check(code == 0 and "已热生效（内核没重启）" in text, "纯热改动 → exit 0 且内核没重启")
+check(_hot == [1] and _patched == [(["pc-proxy-domains"], None)], "走了热应用并更新了应用快照")
+check("重启内核" not in text, "能热就不提重启")
 
-_so = io.StringIO()
-_exited = False
-with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(io.StringIO()):
-    try:
-        pc.cmd_reload(pc.build_parser().parse_args(["reload", "--json"]))
-    except SystemExit:
-        _exited = True
-_j = json.loads(_so.getvalue().strip().splitlines()[-1])
-check(_exited and _j["ok"] is False and _j["reloaded"] is False and _j["reason"] == "noop",
-      "--json 模式下也如实回 ok=false / reason=noop")
+# 热应用被内核拒收：exit 1，说清原因（不能悄悄当作成功）
+pc.hot_apply = lambda cfg, plan: (False, ["pc-proxy-domains"], "内核拒绝了规则集：bad")
+code, text = _apply(["apply"])
+check(code == 1 and "内核拒绝了规则集" in text, "热应用失败 → exit 1 并给出原因")
+pc.hot_apply = lambda cfg, plan: (True, ["pc-proxy-domains"], "")
 
-# 真实现：探测路径 4xx（读不到配置就拒绝），真实路径 204，/proxies 与配置一致
-_api_calls.clear()
+# 有冷改动但不加 --restart：exit 3（热的部分已生效），列出要重启的项
+pc.diff_plan = lambda cfg: _plan(cold=["inbounds"])
+code, text = _apply(["apply"])
+check(code == 3, "冷改动 → exit 3：热的部分已生效，不是失败")
+check("必须重启内核才生效" in text and "入站端口" in text, "说清哪些改动必须重启")
+check("apply --restart" in text, "给出重启办法（不用 sudo）")
+code, text = _apply(["apply", "--json"])
+_j = json.loads(text.strip().splitlines()[-1])
+check(_j["needs_restart"] is True and _j["cold_keys"] == ["inbounds"], "--json 如实给出 needs_restart / cold_keys")
+check(_j["restarted"] is False and _j["ok"] is True, "exit 3 在 JSON 里仍是 ok=true（待重启≠失败）")
 
+# --dry-run：只说不动
+code, text = _apply(["apply", "--dry-run"])
+check(code == 3 and "需重启" in text, "--dry-run 报告计划，并以 exit 3 提示还需重启")
+check(_hot == [1], "--dry-run 不热应用")
 
-def fake_api_put_real(path, payload, api_port=None, timeout=6, secret=None):
-    _api_calls.append((path, payload, api_port))
-    if payload.get("path") == _probe:
-        raise urllib.error.HTTPError("probe", 400, "Bad Request", None, None)
-    return 204, ""
+# 冷改动 + --restart：预检重启成功 → exit 0 并报停机时间
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+    "ok": True, "state": "restarted", "downtime_ms": 120, "detail": ""}
+code, text = _apply(["apply", "--restart"])
+check(code == 0 and "停机 120 ms" in text, "带 --restart 的冷改动 → 重启并报告停机时间")
 
+# 新配置起不来但回滚成功：exit 4
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+    "ok": False, "state": "rolled_back", "downtime_ms": 900,
+    "detail": "新配置启动失败：boom\n  已回滚到旧配置并重新启动"}
+code, text = _apply(["apply", "--restart"])
+check(code == 4 and "已回滚到旧配置" in text, "新配置起不来 → exit 4 且说明已回滚")
 
-def fake_api_get(path, api_port=None, timeout=4, secret=None):
-    names = [n["name"] for n in pc.enabled_nodes(pc.load_cfg())]
-    return {"proxies": {k: {"type": "x"} for k in names + ["proxy", "GLOBAL", "direct"]}}
+# 连回滚都失败：exit 1
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+    "ok": False, "state": "failed", "downtime_ms": 0, "detail": "回滚也失败"}
+code, text = _apply(["apply", "--restart"])
+check(code == 1 and "回滚也失败" in text, "连回滚都失败 → exit 1")
 
+# 没有应用快照（升级后第一次）：不许假装热生效
+pc.diff_plan = lambda cfg: _plan(baseline=True)
+pc.baseline_from_running = lambda cfg: None
+code, text = _apply(["apply"])
+check(code == 3 and "重启一次建立基线" in text, "缺快照 → exit 3，只要求重启一次建基线")
 
-pc.api_put, pc.api_get = fake_api_put_real, fake_api_get
-_so = io.StringIO()
-with contextlib.redirect_stdout(_so):
-    pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
-check("已热重载" in _so.getvalue(), "真实现 + /proxies 复核一致 → 正常报告成功")
-check(_api_calls[0] == ("/configs?force=true", {"path": _probe}, 11111), "先探测内核能力")
-check(_api_calls[1] == ("/configs?force=true", {"path": _real}, 11111), "再用真 config.json 重载")
+# reload 是 apply 的别名
+code, text = _apply(["reload"])
+check(code == 3 and "reload 已并入 apply" in text, "reload 是 apply 的别名，行为一致")
 
-pc.api_get = lambda path, api_port=None, timeout=4, secret=None: {
-    "proxies": {"proxy": {"type": "x"}, "GLOBAL": {"type": "x"}, "direct": {"type": "x"}}}
-_so, _se = io.StringIO(), io.StringIO()
-_exited = False
-with contextlib.redirect_stdout(_so), contextlib.redirect_stderr(_se):
-    try:
-        pc.cmd_reload(pc.build_parser().parse_args(["reload"]))
-    except SystemExit:
-        _exited = True
-check(_exited and "对不上" in (_so.getvalue() + _se.getvalue()),
-      "回了 2xx 但内核里的节点没换 → 照样判失败")
-pc.running_pid, pc.check_config, pc.api_put, pc.api_get, pc.eff_api_port = _saved_reload
+(pc.running_pid, pc.diff_plan, pc.baseline_from_running, pc.hot_apply,
+ pc.patch_applied, pc.prepared_restart, pc.check_rendered, pc.write_config,
+ pc.live_active, pc.ensure_rule_files) = _saved_apply
 
-print("\n[F34] 改分流名单后：内核不支持热重载就如实提示，不再假称「已热重载」")
-_saved_dom = (pc.running_pid, pc.write_config, pc.hot_reload)
+print("\n[F34] 改分流名单：立刻热生效，不再把「请重启内核」当默认答案")
+_saved_dom = (pc.running_pid, pc.diff_plan, pc.hot_apply, pc.patch_applied,
+              pc.check_rendered, pc.write_config, pc.live_active, pc.ensure_rule_files)
 isolate()
 pc.running_pid = lambda: 4242
+pc.check_rendered = lambda cfg: (True, "")
 pc.write_config = lambda cfg: None
-pc.hot_reload = lambda cfg, api_port=None: ("noop", "")
+pc.live_active = lambda cfg=None: "n"
+pc.patch_applied = lambda cfg, tags=(), active=None: None
+_seen = []
+pc.hot_apply = lambda cfg, plan: _seen.append(list(plan["hot"])) or (True, list(plan["hot"]), "")
+pc.diff_plan = lambda cfg: {"baseline": False, "hot": ["pc-proxy-domains"], "shas": {},
+                            "cold": [], "wanted_active": ""}
 _so = io.StringIO()
 with contextlib.redirect_stdout(_so):
-    pc._after_domain_change(pc.argparse.Namespace(no_gen=False, restart=False), pc.load_cfg())
+    pc.cmd_allow(pc.build_parser().parse_args(["allow", "hot.example"]))
 _text = _so.getvalue()
-check("不支持热重载" in _text, "空实现内核：提示「不支持热重载」")
-check("已热重载，新规则立刻生效" not in _text, "不再打印「新规则立刻生效（内核没重启）」")
-check("重启内核" in _text, "给出重启内核的办法")
-pc.hot_reload = lambda cfg, api_port=None: ("ok", "")
+check("已热生效（内核没重启）" in _text, "allow 一条域名 → 立刻热生效")
+check("重启内核" not in _text, "能热就不提重启内核")
+check(_seen and _seen[0] == ["pc-proxy-domains"], "改的正是运行时规则集（pc-proxy-domains）")
+
+# --json：老字段不变，新字段带上热生效结果（Rust 侧 serde 忽略未知字段）
+pc.diff_plan = lambda cfg: {"baseline": False, "hot": ["pc-direct-domains"], "shas": {},
+                            "cold": [], "wanted_active": ""}
 _so = io.StringIO()
 with contextlib.redirect_stdout(_so):
-    pc._after_domain_change(pc.argparse.Namespace(no_gen=False, restart=False), pc.load_cfg())
-check("已热重载，新规则立刻生效" in _so.getvalue(), "真实现内核：照常报告已热重载")
-pc.running_pid, pc.write_config, pc.hot_reload = _saved_dom
+    pc.cmd_deny(pc.build_parser().parse_args(["deny", "direct.example", "--json"]))
+_j = json.loads(_so.getvalue().strip().splitlines()[-1])
+check(_j["ok"] is True and _j["action"] == "direct_domains" and _j["changed"] == ["direct.example"],
+      "deny --json 的既有契约没变")
+check(_j.get("hot") == ["pc-direct-domains"] and _j.get("needs_restart") == [],
+      "--json 额外给出热生效结果与待重启项")
+
+# 需要重启时 --json 必须带上 needs_restart，App 才能提示"有改动待重启"
+pc.diff_plan = lambda cfg: {"baseline": False, "hot": [], "shas": {},
+                            "cold": [{"key": "log", "label": pc.APPLY_LABELS["log"]}],
+                            "wanted_active": ""}
+pc.check_rendered = lambda cfg: (True, "")
+_so = io.StringIO()
+with contextlib.redirect_stdout(_so):
+    pc.cmd_allow(pc.build_parser().parse_args(["allow", "second.example", "--json"]))
+_j = json.loads(_so.getvalue().strip().splitlines()[-1])
+check(_j.get("needs_restart") == ["log"], "有冷改动时 --json 带上 needs_restart")
+(pc.running_pid, pc.diff_plan, pc.hot_apply, pc.patch_applied,
+ pc.check_rendered, pc.write_config, pc.live_active, pc.ensure_rule_files) = _saved_dom
 
 # ---------------------------------------------------------------- 日志体积上限 / 唤醒自愈
 print("\n日志体积上限")
@@ -1339,66 +1388,88 @@ pc.build_parser().parse_args(["log-trim", "-q", "--json"])
 print("\n唤醒自愈")
 pc.CFG_PATH = _trim_tmp / "nodes.json"
 pc.CFG_PATH.write_text(REAL_NODES)
-_pc_wake_calls = []
-_saved_wake = (pc.hot_reload, pc.api_put, pc.check_config, pc.running_pid, pc.eff_api_port)
-
-
-def _fake_wake_reload(cfg, api_port=None):
-    _pc_wake_calls.append(("reload", api_port))
-    return "ok", ""
-
-
-def _fake_wake_api(path, payload, api_port=None, timeout=6, secret=None):
-    _pc_wake_calls.append((path, payload, api_port))
-    return 204, ""
-
-
-pc.hot_reload = _fake_wake_reload
-pc.api_put = _fake_wake_api
+_saved_wake = (pc.running_pid, pc.eff_api_port, pc.delay_test,
+               pc.prepared_restart, pc._ApplyLock)
+_restarts = []
 pc.eff_api_port = lambda cfg=None: 11111
-pc.check_config = lambda cfg: (True, "")
 pc.running_pid = lambda: 4242
+pc.delay_test = lambda name, api=None, timeout=6: 30
 
-# 空实现内核（sing-box 1.12.x）：必须如实跳过，不能假装"已重载传输层"
-pc.hot_reload = lambda cfg, api_port=None: ("noop", "")
-_buf = io.StringIO()
-with contextlib.redirect_stdout(_buf):
-    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "120"]))
-_wake_noop = json.loads(_buf.getvalue().strip().splitlines()[-1])
-check(_wake_noop["reloaded"] is False and "不支持热重载" in _wake_noop["skipped"],
-      "内核不支持热重载时，wake 如实回 reloaded=false + 原因")
-check("已重载传输层" not in pc.LOG_PATH.read_text(), "没真重载就不在日志里写「已重载传输层」")
-pc.hot_reload = _fake_wake_reload
+
+class _FakeLock:
+    def __init__(self, timeout=2.0):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+pc._ApplyLock = _FakeLock
+
+
+def _fake_restart(cfg, quiet=False, do_test=True):
+    _restarts.append(1)
+    return {"ok": True, "state": "restarted", "downtime_ms": 321, "detail": "内核已重启"}
+
+
+pc.prepared_restart = _fake_restart
 pc.WAKE_PATH.unlink(missing_ok=True)
-_pc_wake_calls.clear()
 
-_buf = io.StringIO()
-with contextlib.redirect_stdout(_buf):
-    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "300"]))
-_wake_json = json.loads(_buf.getvalue().strip().splitlines()[-1])
-check(_wake_json["ok"] is True and _wake_json["core"] is True, "唤醒结果返回 ok/core（客户端据此弹提示）")
-check(_wake_json["reloaded"] is True, "内核真支持时唤醒才跑一次热重载")
-check(_pc_wake_calls and _pc_wake_calls[-1][0] == "reload", "唤醒走 hot_reload（不重启进程）")
-check(_pc_wake_calls[-1][1] == 11111, "热重载用 override 里的 api 端口")
+
+def _wake(*argv):
+    _buf = io.StringIO()
+    with contextlib.redirect_stdout(_buf):
+        pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json"] + list(argv)))
+    return json.loads(_buf.getvalue().strip().splitlines()[-1])
+
+
+# 默认不碰内核：醒来自愈只压日志，别再假装"重载了传输层"
+_res = _wake("--gap", "120")
+check(_res["ok"] is True and _res["core"] is True, "唤醒结果返回 ok/core（客户端据此弹提示）")
+check(_res["reloaded"] is False and _restarts == [], "默认不动内核（没有热重载接口，就不假装）")
+check("--restart-if-unhealthy" in _res["skipped"], "跳过原因告诉你怎么才真重建连接")
+check("已预检重启" not in pc.LOG_PATH.read_text(), "没真重启就绝不写「已重启」日志")
+
+# 带开关 + 延迟健康 → 依然不动内核（不为一次闪断制造空窗）
+_res = _wake("--gap", "300", "--restart-if-unhealthy")
+check(_res["reloaded"] is False and _restarts == [], "延迟正常时诊断性重启也不做")
+check("健康" in _res["skipped"], "说清为什么不动：探测到延迟正常")
+
+# 带开关 + 探测不通 → 走预检重启，reloaded 才是 true
+pc.delay_test = lambda name, api=None, timeout=6: None
+_res = _wake("--gap", "300", "--restart-if-unhealthy")
+check(_res["reloaded"] is True and len(_restarts) == 1, "探测不通才预检重启（失败会回滚旧配置）")
+check(_res["downtime_ms"] == 321, "把真实停机时长报给客户端")
 _state = json.loads(pc.WAKE_PATH.read_text())
-check(_state["slept"] == 300 and _state["count"] == 1, "睡眠时长与次数记到 wake.json")
-check("--- wake" in pc.LOG_PATH.read_text(), "唤醒后在日志里留一行标记，日志页能看见")
-_pc_wake_calls.clear()
-with contextlib.redirect_stdout(io.StringIO()):
-    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--gap", "15"]))
-check(_pc_wake_calls == [], "20s 内重复唤醒不重复重载（DarkWake 会连着触发）")
-pc.running_pid = lambda: None
-_pc_wake_calls.clear()
-with contextlib.redirect_stdout(io.StringIO()):
-    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json"]))
-check(_pc_wake_calls == [], "内核没跑时不打 API")
-pc.running_pid = lambda: 4242
+check(_state["slept"] == 300 and _state["count"] >= 2, "睡眠时长与次数记到 wake.json")
+check("已预检重启" in pc.LOG_PATH.read_text(), "真重启了才在日志里留标记，日志页能看见")
+check("--- wake" in pc.LOG_PATH.read_text(), "标记格式沿用「--- wake」")
+
+# 20 秒节流：DarkWake 会连着触发，不能次次重启
+_res = _wake("--gap", "15", "--restart-if-unhealthy")
+check(_res["reloaded"] is False and len(_restarts) == 1, "20s 内重复唤醒不重复重启")
+check("不足" in _res["skipped"], "节流时也说明原因")
+
+# 重启失败 → 如实报，不谎报 reloaded
 pc.WAKE_PATH.unlink(missing_ok=True)
-_pc_wake_calls.clear()
-with contextlib.redirect_stdout(io.StringIO()):
-    pc.cmd_wake(pc.build_parser().parse_args(["wake", "--json", "--no-reload"]))
-check(_pc_wake_calls == [], "--no-reload 只压日志、不碰内核")
-pc.hot_reload, pc.api_put, pc.check_config, pc.running_pid, pc.eff_api_port = _saved_wake
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+    "ok": False, "state": "failed", "detail": "（测试）新配置起不来"}
+_res = _wake("--gap", "600", "--restart-if-unhealthy")
+check(_res["reloaded"] is False and "起不来" in _res["skipped"], "重启失败时 reloaded=false + 真实原因")
+pc.prepared_restart = _fake_restart
+
+# 前置条件不满足时一次都不碰内核
+pc.running_pid = lambda: None
+_res = _wake("--restart-if-unhealthy")
+check(_res["reloaded"] is False and _res["core"] is False and len(_restarts) == 1,
+      "内核没跑时不尝试重启")
+pc.running_pid = lambda: 4242
+_res = _wake("--no-reload", "--restart-if-unhealthy")
+check(_res["reloaded"] is False and len(_restarts) == 1, "--no-reload 只压日志、不碰内核")
+pc.running_pid, pc.eff_api_port, pc.delay_test, pc.prepared_restart, pc._ApplyLock = _saved_wake
 
 print()
 if FAILS:

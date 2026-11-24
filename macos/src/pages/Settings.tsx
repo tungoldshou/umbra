@@ -9,6 +9,7 @@ import {
   Info,
   LogOut,
   RefreshCw,
+  Save,
   ShieldCheck,
   Trash2,
   Wrench,
@@ -45,6 +46,7 @@ export function SettingsPage() {
 
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
+  const [applying, setApplying] = useState(false);
 
   const settings = boot?.settings ?? null;
   const helper = boot?.helper ?? null;
@@ -52,6 +54,28 @@ export function SettingsPage() {
   async function patchSettings(patch: Parameters<typeof saveSettings>[0]) {
     const next = await saveSettings(patch);
     if (!next) toastError(null, "设置保存失败");
+  }
+
+  // 应用配置：只做「能热的」和「报告要重启的」，绝不偷偷重启内核。
+  // 真要重启用户点旁边的「重启内核」（走特权助手，TUN 模式也免 sudo）。
+  async function applyConfig() {
+    setApplying(true);
+    try {
+      const result = await backend.applyConfig(false);
+      const pending = result.cold.map((item) => item.label).join("、");
+      if (result.applied.length > 0) {
+        toastOk("已热生效（内核没重启）", result.applied.join("、"));
+      } else if (!result.needs_restart) {
+        toastInfo("配置已是最新", result.detail || undefined);
+      }
+      if (result.needs_restart) {
+        toastInfo("这些改动必须重启内核才生效", pending);
+      }
+    } catch (error) {
+      toastError(error, "应用配置失败");
+    } finally {
+      setApplying(false);
+    }
   }
 
   async function checkUpdate() {
@@ -280,6 +304,16 @@ export function SettingsPage() {
               </div>
             </div>
             <div className="settings-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={applying || busy != null}
+                onClick={() => void applyConfig()}
+                title="能热的当场生效（改运行时规则集 / 切节点），必须重启的会列出来"
+              >
+                <Save aria-hidden="true" />
+                应用配置
+              </button>
               <button type="button" className="btn btn-sm" disabled={busy != null} onClick={() => void runPriv("restart")}>
                 <RefreshCw aria-hidden="true" />
                 重启内核

@@ -1,6 +1,8 @@
 // 浏览器预览（VITE_MOCK=1）与无 Tauri 环境下的假后端。数据取自真实输出并脱敏。
 import type {
+  ApplyResult,
   Bootstrap,
+  ColdChange,
   ConnectionsPayload,
   DelayMap,
   DoctorReport,
@@ -274,6 +276,8 @@ export async function trafficHistory(hours: number): Promise<TrafficSample[]> {
 }
 
 // 路由表：mock 下也持久化，保证增删清空在演示中自洽。
+const MOCK_PENDING_COLD: ColdChange[] = [{ key: "log", label: "日志级别 / 格式" }];
+
 const ROUTE: RouteLists = {
   proxy_domains: ["googleapis.cn", "gstatic.com", "openai.com"],
   direct_domains: ["opencode.ai", "z.ai", "openviking.local"],
@@ -283,13 +287,48 @@ export async function getRoute(): Promise<RouteLists> {
   return { proxy_domains: [...ROUTE.proxy_domains], direct_domains: [...ROUTE.direct_domains] };
 }
 
+/**
+ * 应用配置（mock）：模拟真实语义 —— 名单改动算「热生效」，日志级别这类算「待重启」。
+ * 设计稿里能看到两种态，才不会把「部分生效」画成失败。
+ */
+export async function applyConfig(restart = false): Promise<ApplyResult> {
+  const pending = MOCK_PENDING_COLD.slice();
+  if (restart) {
+    MOCK_PENDING_COLD.length = 0;
+    return {
+      ok: true,
+      pid: 4242,
+      applied: [],
+      hot: false,
+      needs_restart: false,
+      cold: [],
+      restarted: true,
+      downtime_ms: 640,
+      active: "t-hy2",
+      detail: "",
+    };
+  }
+  return {
+    ok: true,
+    pid: 4242,
+    applied: ["pc-proxy-domains"],
+    hot: true,
+    needs_restart: pending.length > 0,
+    cold: pending,
+    restarted: false,
+    downtime_ms: null,
+    active: "t-hy2",
+    detail: pending.length > 0 ? "以下改动必须重启内核才生效" : "配置已是最新",
+  };
+}
+
 export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove" | "clear", domains: string[]): Promise<RouteChange> {
   const key = kind === "proxy" ? "proxy_domains" : "direct_domains";
   const list = ROUTE[key];
   if (action === "clear") {
     const removed = [...list];
     list.length = 0;
-    return { ok: true, action: `${kind}:clear`, changed: [], unchanged: [], removed };
+    return { ok: true, action: `${kind}:clear`, changed: [], unchanged: [], removed, hot: true, needs_restart: false };
   }
   const changed: string[] = [];
   const unchanged: string[] = [];
@@ -309,7 +348,7 @@ export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove
       }
     }
   }
-  return { ok: true, action: `${kind}:${action}`, changed, unchanged, removed: [] };
+  return { ok: true, action: `${kind}:${action}`, changed, unchanged, removed: [], hot: true, needs_restart: false };
 }
 
 export async function explain(domain: string): Promise<ExplainResult[]> {

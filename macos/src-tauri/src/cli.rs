@@ -10,9 +10,9 @@
 //!    这些坑必须在解析层一次性吃掉，不能漏到前端。
 
 use crate::dto::{
-    DelayMap, DoctorCheck, DoctorReport, ExplainResult, Fixable, LogEntry, LogErrors, LogGroup,
-    Node, NodeList, RouteChange, RouteLists, SwitchResult, SysProxyState, TrafficSample,
-    UpdateInfo,
+    ApplyResult, ColdChange, DelayMap, DoctorCheck, DoctorReport, ExplainResult, Fixable, LogEntry,
+    LogErrors, LogGroup, Node, NodeList, RouteChange, RouteLists, SwitchResult, SysProxyState,
+    TrafficSample, UpdateInfo,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
@@ -659,6 +659,40 @@ pub fn parse_route_change(v: &Value, kind: &str, action: &str) -> RouteChange {
         changed: str_list(v.get("changed")),
         unchanged: str_list(v.get("unchanged")),
         removed: str_list(v.get("removed")),
+        hot: as_bool(v.get("hot")),
+        needs_restart: as_bool(v.get("needs_restart")),
+    }
+}
+
+/// `apply --json`。
+///
+/// 注意 `ok == true && needs_restart == true` 是**正常**结果（退出码 3）：
+/// 能热的已经热了，剩下的必须重启。前端不要把它当错误弹红框。
+pub fn parse_apply(v: &Value) -> ApplyResult {
+    let cold = v
+        .get("cold")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|item| ColdChange {
+                    key: as_str(&item["key"]),
+                    // 老内核/老脚本可能只给 key，没有 label，兜底用 key 上屏
+                    label: as_opt_str(item.get("label")).unwrap_or_else(|| as_str(&item["key"])),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ApplyResult {
+        ok: as_bool(v.get("ok")),
+        pid: as_i64_loose(v.get("pid")).filter(|p| *p > 0),
+        applied: str_list(v.get("applied")),
+        hot: as_bool(v.get("hot")),
+        needs_restart: as_bool(v.get("needs_restart")),
+        cold,
+        restarted: as_bool(v.get("restarted")),
+        downtime_ms: as_i64_loose(v.get("downtime_ms")).filter(|d| *d >= 0),
+        active: as_opt_str(v.get("active")),
+        detail: as_opt_str(v.get("detail")).unwrap_or_default(),
     }
 }
 
@@ -1021,6 +1055,40 @@ mod tests {
         assert_eq!(c.action, "proxy:add");
         assert_eq!(c.changed, vec!["a.com".to_string()]);
         assert!(c.removed.is_empty());
+    }
+
+    #[test]
+    fn apply_exit_3_is_not_an_error() {
+        // apply 在「热的部分已生效、还有改动要重启」时退出码是 3，
+        // stdout 里仍是合法 JSON —— 前端必须看成"部分成功"，不是失败。
+        let v: Value = serde_json::from_str(
+            r#"{"ok":true,"pid":424,"applied":["pc-proxy-domains"],"hot":true,
+                "needs_restart":true,"cold":[{"key":"log","label":"日志级别 / 格式"}],
+                "cold_keys":["log"],"restarted":false,"downtime_ms":null,
+                "active":"t-hy2","config":"/tmp/config.json","tun":false,
+                "detail":"以下改动必须重启内核才生效","dry_run":false}"#,
+        )
+        .unwrap();
+        let r = parse_apply(&v);
+        assert!(r.ok);
+        assert!(r.needs_restart);
+        assert_eq!(r.pid, Some(424));
+        assert_eq!(r.applied, vec!["pc-proxy-domains".to_string()]);
+        assert_eq!(r.cold.len(), 1);
+        assert_eq!(r.cold[0].key, "log");
+        assert_eq!(r.cold[0].label, "日志级别 / 格式");
+        assert!(!r.restarted);
+        assert_eq!(r.downtime_ms, None);
+    }
+
+    #[test]
+    fn apply_cold_without_label_falls_back_to_key() {
+        let v: Value =
+            serde_json::from_str(r#"{"ok":true,"cold":[{"key":"inbounds"}],"detail":""}"#).unwrap();
+        let r = parse_apply(&v);
+        assert_eq!(r.cold[0].label, "inbounds");
+        assert!(!r.hot && !r.restarted);
+        assert_eq!(r.downtime_ms, None);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import * as mock from "./mock";
 import type {
+  ApplyResult,
   BackendEvent,
   Bootstrap,
   ConnectionsPayload,
@@ -70,6 +71,11 @@ export const backend = {
     USE_MOCK
       ? mock.setRoute(kind, action, domains)
       : invoke<RouteChange>("set_route", { kind, action, domains }),
+
+  // 应用配置：能热的当场热（改运行时规则集 / 切节点），要重启的如实回 needs_restart。
+  // 想真重启就传 true —— 那会走 `apply --restart`（TUN 模式下可能因权限不足返回原因）。
+  applyConfig: (restart = false): Promise<ApplyResult> =>
+    USE_MOCK ? mock.applyConfig(restart) : invoke<ApplyResult>("apply_config", { restart }),
 
   explain: (domain: string): Promise<ExplainResult[]> =>
     USE_MOCK ? mock.explain(domain) : invoke<ExplainResult[]>("explain", { domain }),

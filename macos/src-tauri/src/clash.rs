@@ -182,7 +182,9 @@ impl Clash {
     pub async fn traffic_stream(
         &self,
     ) -> AppResult<futures_util::stream::BoxStream<'static, reqwest::Result<bytes::Bytes>>> {
-        let mut rb = self.stream.request(reqwest::Method::GET, format!("{}/traffic", self.base));
+        let mut rb = self
+            .stream
+            .request(reqwest::Method::GET, format!("{}/traffic", self.base));
         if let Some(secret) = &self.secret {
             if !secret.is_empty() {
                 rb = rb.bearer_auth(secret.expose());
