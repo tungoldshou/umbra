@@ -19,14 +19,15 @@ proxyctl status            # 看状态（普通用户即可）
 proxyctl dns state         # 每张网卡的 DNS 现状
 sudo proxyctl dns off      # 只救 DNS（TUN 异常时的急救）
 proxyctl repair            # 自动判断：TUN 没跑却把 DNS 指过去就还原（登录时自动跑）
-proxyctl reload            # 热重载配置：内核不重启、连接不断、不需要 root
+proxyctl apply             # 应用配置：能热的真热（名单/规则集/切节点），其余列出来等重启
 ```
 
 `proxyctl switch` / `proxyctl sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题）。
-改完**分流规则**（`allow`/`deny`/`route`、手工编辑 nodes.json 的 `client` 段）想立刻生效，
-跑 `proxyctl reload` 就够了 —— 它走 clash api 的 `PUT /configs`，只换 route/dns 规则，
-不需要 sudo；只有要**重建 utun**（改 TUN 地址/MTU/`tun.enabled`）才需要
-`sudo proxyctl restart`。
+改完**分流名单**（`allow`/`deny`/`route`）想立刻生效，什么都不用做：名单藏在
+`runtime/rulesets/pc-*.json` 里，写盘就被内核的 fswatch 换载，TUN 模式下同样**不需要 sudo**。
+手工编辑 nodes.json 的 `client` 段之后跑 `proxyctl apply`：能热的当场热，剩下的告诉你
+「必须重启」（退出码 3）；要**重建 utun**（改 TUN 地址/MTU/`tun.enabled`）就得
+`sudo proxyctl restart`（或 `sudo proxyctl apply --restart`）。
 
 ## 重启之后
 
@@ -295,9 +296,11 @@ DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to int
 
 处置分两层（0.3.3）：
 
-1. **内核层 `proxyctl wake`**：热重载配置重建 hy2 的 QUIC 与 DoH 的 http2 连接，顺手把日志压回
-   `client.log_max_mb`（默认 8MB）。20s 内重复唤醒只做一次（DarkWake 会连着来），结果写
-   `runtime/wake.json`，成功时日志里留 `--- wake <时间>：睡了 Ns，已重载传输层 ---` 标记。
+1. **内核层 `proxyctl wake`**：默认只把日志压回 `client.log_max_mb`（默认 8MB）—— 内核没有
+   「重建 outbound」这类接口，所以**不假装**重载传输层。加 `--restart-if-unhealthy` 时先测一次
+   延迟，确实不通才走预检重启（新配置起不来会自动回滚旧配置），成功时日志里留
+   `--- wake <时间>：睡了 Ns，延迟不通，已预检重启内核 ---`。20s 内重复唤醒只做一次
+   （DarkWake 会连着来），结果写 `runtime/wake.json`。
 2. **客户端层 `macos/src-tauri/src/power.rs`**：1s 心跳比对墙钟（睡着时 `Instant` 停走、
    `SystemTime` 照走），跳变 ≥5s 判定刚睡醒 → 调 `proxyctl wake` → 推 `power` 事件弹
    「已从睡眠恢复」。刻意不用 NSWorkspace/IOKit：不加新依赖、不写 unsafe，也不需要 root。

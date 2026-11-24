@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Compass, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { backend } from "@/lib/backend";
-import { toastError, toastOk } from "@/lib/errors";
+import { toastError, toastInfo, toastOk } from "@/lib/errors";
 import type { ExplainResult, RouteLists } from "@/lib/types";
 import { Card, ErrorState, PageHeader, Skeleton, Toolbar } from "@/components/primitives";
 import { Modal } from "@/components/Modal";
@@ -92,14 +92,19 @@ export function RulesPage() {
     try {
       const result = await backend.setRoute(kind, action, trimmed);
       const changed = result.changed.length + result.removed.length;
+      // 名单改动现在是真热生效（写运行时规则集，内核 fswatch 换载），别再提示「请重启」
+      const live = result.hot ? "（已生效，内核没重启）" : "";
       if (action === "add") {
-        toastOk(changed > 0 ? `已加入${KIND_LABEL[kind]}列表` : "域名已在列表中", trimmed.join("、"));
+        toastOk(changed > 0 ? `已加入${KIND_LABEL[kind]}列表${live}` : "域名已在列表中", trimmed.join("、"));
         if (kind === "proxy") setProxyDraft("");
         else setDirectDraft("");
       } else if (action === "remove") {
-        toastOk(`已从${KIND_LABEL[kind]}列表移除`, trimmed.join("、"));
+        toastOk(`已从${KIND_LABEL[kind]}列表移除${live}`, trimmed.join("、"));
       } else {
-        toastOk(`已清空${KIND_LABEL[kind]}列表`, `${result.removed.length} 个域名`);
+        toastOk(`已清空${KIND_LABEL[kind]}列表${live}`, `${result.removed.length} 个域名`);
+      }
+      if (result.needs_restart) {
+        toastInfo("另外还有改动需要重启内核", "设置页 →「重启内核」");
       }
       await load();
     } catch (error) {
