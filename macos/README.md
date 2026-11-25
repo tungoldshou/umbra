@@ -15,7 +15,7 @@ proxyctl 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台�
 │  Rust core                                                                │
 │      ├── nodes.json / runtime/config.json / runtime/api_secret（只读）      │
 │      ├── Clash API 127.0.0.1:10813（Bearer；/traffic SSE、/connections）    │
-│      ├── power.rs：睡眠唤醒检测 → proxyctl wake（热重载 + 压日志）          │
+│      ├── power.rs：睡眠唤醒检测 → proxyctl wake（默认只压日志，不重启内核） │
 │      ├── proxyctl CLI（用户级：list / test / stats / explain / route …）    │
 │      └── Unix socket /var/run/proxyctl-helper.sock                        │
 │              │ NDJSON 单请求                                                │
@@ -113,7 +113,7 @@ sudo ./proxyctl helper uninstall
 - `runtime/api_secret`：Clash API Bearer secret（只在 Rust 内使用，绝不进 WebView）
 - `runtime/stats.json`：5 分钟采样、保留 24 小时（累计字节，图表用相邻差分算速率）
 - `runtime/sing-box.log`：内核日志（带 ANSI 色码，Rust 侧解析）
-- `runtime/wake.json`：上次唤醒自愈的记录（睡眠时长、是否重载、压缩字节数），节流与提示用
+- `runtime/wake.json`：上次唤醒自愈的记录（睡眠时长、跳过原因、压缩字节数），节流与提示用
 - `proxyctl --json` 子命令：status / list / test / stats / explain / doctor / route / update
 
 ## 设置
@@ -148,7 +148,7 @@ cd macos/src-tauri && cargo test
 - **Clash API 401**：`runtime/api_secret` 属主不是当前用户（历史上被 root 写过）。用助手重启一次内核会自动 chown；或 `sudo ./proxyctl down && ./proxyctl up`。
 - **Python 探测失败**：设置里手动指定解释器，或设 `PROXYCTL_PYTHON`。
 - **端口冲突**：mixed 10808、Clash API 10813 被占用时先看 `./proxyctl status`。
-- **刚睡醒弹「已从睡眠恢复」**：正常现象 —— 睡眠会掐断所有连接，`power.rs` 发现墙钟跳变后自动跑一次 `proxyctl wake`（热重载传输层 + 压日志），失败只在控制台打日志、绝不弹错误框。
+- **刚睡醒弹「已从睡眠恢复」**：正常现象 —— 睡眠会掐断所有连接。`power.rs` 发现墙钟跳变后会以普通用户身份跑一次 `proxyctl wake --gap 5 --json`，**默认只压缩日志、刷新快照，不重启内核**（TUN 下普通用户也没有权限重启）。所以它不会替你修复睡死的内核；需要异常自动重启请用 CLI `proxyctl wake --restart-if-unhealthy`，或在 App 里手动点「重启内核」。失败只在控制台打日志、绝不弹错误框。
 - **日志**：内核 `runtime/sing-box.log`（默认上限 8MB，原地截断）；助手 `/var/log/proxyctl-helper.log`。
 
 ## 安全

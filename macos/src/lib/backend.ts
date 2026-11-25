@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import * as mock from "./mock";
 import type {
+  ApplyResult,
   BackendEvent,
   Bootstrap,
   ConnectionsPayload,
@@ -70,6 +71,11 @@ export const backend = {
     USE_MOCK
       ? mock.setRoute(kind, action, domains)
       : invoke<RouteChange>("set_route", { kind, action, domains }),
+
+  // 应用配置：只跑用户级 `apply --json`，能热的当场热，要重启的如实回 needs_restart。
+  // 需要真重启请用「重启内核」按钮（privileged restart，走特权助手）。
+  applyConfig: (): Promise<ApplyResult> =>
+    USE_MOCK ? mock.applyConfig() : invoke<ApplyResult>("apply_config"),
 
   explain: (domain: string): Promise<ExplainResult[]> =>
     USE_MOCK ? mock.explain(domain) : invoke<ExplainResult[]>("explain", { domain }),

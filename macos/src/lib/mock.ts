@@ -1,6 +1,9 @@
 // 浏览器预览（VITE_MOCK=1）与无 Tauri 环境下的假后端。数据取自真实输出并脱敏。
 import type {
+  AppliedStatus,
+  ApplyResult,
   Bootstrap,
+  ColdChange,
   ConnectionsPayload,
   DelayMap,
   DoctorReport,
@@ -58,6 +61,20 @@ const DELAYS: DelayMap = {
 let active = "vps-hy2";
 let running = true;
 
+// 应用配置后仍待重启的冷改动：日志级别必须重启内核才能换。
+const MOCK_PENDING_COLD: ColdChange[] = [{ key: "log", label: "日志级别 / 格式" }];
+
+// `status --json` 的 applied 快照：内核实际应用过的那份配置。
+// 和真实 CLI 一样，内核没跑时 snapshot() 会把它整个置为 null。
+let appliedState: AppliedStatus = {
+  at: "2026-11-24 16:40:21",
+  pid: 65721,
+  core_version: "1.12.12",
+  cold: MOCK_PENDING_COLD.slice(),
+  drift: ["pc-direct-domains"],
+  baseline: false,
+};
+
 function snapshot(): Snapshot {
   return {
     running,
@@ -92,6 +109,13 @@ function snapshot(): Snapshot {
     version: "0.3.4",
     core_version: "1.12.12",
     helper,
+    applied: running
+      ? {
+          ...appliedState,
+          cold: appliedState.cold.map((item) => ({ ...item })),
+          drift: [...appliedState.drift],
+        }
+      : null,
     updated_at: Date.now() / 1000,
   };
 }
@@ -283,13 +307,100 @@ export async function getRoute(): Promise<RouteLists> {
   return { proxy_domains: [...ROUTE.proxy_domains], direct_domains: [...ROUTE.direct_domains] };
 }
 
+/**
+ * 应用配置（mock）：模拟真实语义 —— 名单改动算「热生效」，日志级别这类算「待重启」。
+ * 内核没跑时只写盘（pid=null），绝不冒充「配置已是最新」；设计稿里能看到
+ * 热生效 / 待重启 / 未运行三种态，才不会把「部分生效」画成失败。
+ */
+export async function applyConfig(): Promise<ApplyResult> {
+  if (!running) {
+    appliedState = { ...appliedState, pid: null, cold: [] };
+    return {
+      ok: true,
+      state: "ok",
+      code: 0,
+      written: true,
+      pid: null,
+      applied: [],
+      hot: false,
+      needs_restart: false,
+      cold: [],
+      cold_keys: [],
+      restarted: false,
+      downtime_ms: null,
+      active: null,
+      detail: "内核没在跑，配置已写好（proxyctl up 后生效）",
+    };
+  }
+  const pending = appliedState.cold.slice();
+  appliedState = {
+    ...appliedState,
+    at: new Date().toISOString().replace("T", " ").slice(0, 19),
+    pid: 65721,
+    cold: pending.slice(),
+    // 真 apply 会把运行时规则集补齐，漂移随之消失。
+    drift: [],
+  };
+  if (pending.length > 0) {
+    return {
+      ok: true,
+      state: "needs_restart",
+      code: 3,
+      written: true,
+      pid: 65721,
+      applied: ["pc-proxy-domains"],
+      hot: true,
+      needs_restart: true,
+      cold: pending,
+      cold_keys: pending.map((item) => item.key),
+      restarted: false,
+      downtime_ms: null,
+      active,
+      detail: "以下改动必须重启内核才生效",
+    };
+  }
+  return {
+    ok: true,
+    state: "ok",
+    code: 0,
+    written: true,
+    pid: 65721,
+    applied: [],
+    hot: false,
+    needs_restart: false,
+    cold: [],
+    cold_keys: [],
+    restarted: false,
+    downtime_ms: null,
+    active,
+    detail: "配置已是最新",
+  };
+}
+
 export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove" | "clear", domains: string[]): Promise<RouteChange> {
   const key = kind === "proxy" ? "proxy_domains" : "direct_domains";
   const list = ROUTE[key];
+  const tags = kind === "proxy" ? ["pc-proxy-domains"] : ["pc-direct-domains"];
   if (action === "clear") {
-    const removed = [...list];
-    list.length = 0;
-    return { ok: true, action: `${kind}:clear`, changed: [], unchanged: [], removed };
+    // 真实 CLI 的 `route clear` 清空两张显式名单，不只是当前这一张。
+    const removed = [...ROUTE.proxy_domains, ...ROUTE.direct_domains];
+    ROUTE.proxy_domains.length = 0;
+    ROUTE.direct_domains.length = 0;
+    appliedState = { ...appliedState, drift: [] };
+    return {
+      ok: true,
+      action: `${kind}:clear`,
+      changed: [],
+      unchanged: [],
+      removed,
+      hot: removed.length > 0,
+      needs_restart: false,
+      hot_tags: removed.length > 0 ? ["pc-proxy-domains", "pc-direct-domains"] : [],
+      cold_keys: [],
+      restarted: false,
+      detail: removed.length > 0 ? "" : "分流名单本就为空",
+      code: 0,
+    };
   }
   const changed: string[] = [];
   const unchanged: string[] = [];
@@ -309,7 +420,23 @@ export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove
       }
     }
   }
-  return { ok: true, action: `${kind}:${action}`, changed, unchanged, removed: [] };
+  if (changed.length > 0) {
+    appliedState = { ...appliedState, drift: appliedState.drift.filter((item) => !tags.includes(item)) };
+  }
+  return {
+    ok: true,
+    action: `${kind}:${action}`,
+    changed,
+    unchanged,
+    removed: [],
+    hot: changed.length > 0,
+    needs_restart: false,
+    hot_tags: changed.length > 0 ? tags : [],
+    cold_keys: [],
+    restarted: false,
+    detail: "",
+    code: 0,
+  };
 }
 
 export async function explain(domain: string): Promise<ExplainResult[]> {
@@ -372,8 +499,26 @@ export async function helperUninstall(): Promise<PrivResult> {
 }
 
 export async function privileged(action: string, args: string[] = []): Promise<PrivResult> {
-  if (action === "down") running = false;
-  if (action === "up") running = true;
+  if (action === "down") {
+    running = false;
+    appliedState = { ...appliedState, pid: null };
+  }
+  if (action === "up") {
+    running = true;
+    appliedState = { ...appliedState, pid: 65721 };
+  }
+  if (action === "restart") {
+    // 真重启会重新应用配置并刷新 applied 基线，待重启的冷改动随之清空。
+    running = true;
+    appliedState = {
+      ...appliedState,
+      at: new Date().toISOString().replace("T", " ").slice(0, 19),
+      pid: 65721,
+      core_version: "1.12.12",
+      cold: [],
+      baseline: false,
+    };
+  }
   if (action === "enable" || action === "disable") {
     const target = NODES.find((node) => node.name === args[0]);
     if (!target) {

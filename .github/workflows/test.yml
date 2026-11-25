@@ -9,6 +9,8 @@ on:
 jobs:
   test:
     runs-on: macos-latest
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v7
 
@@ -18,13 +20,14 @@ jobs:
 
       - name: 语法检查
         run: |
-          python -m py_compile proxyctl helperd.py subcmd.py urilib.py watchdog.py monitor-vps.py tests/test_tun.py tests/test_helper.py
+          python -m py_compile proxyctl helperd.py subcmd.py urilib.py watchdog.py monitor-vps.py tests/test_tun.py tests/test_helper.py tests/test_apply.py
           echo "✔ 全部文件编译通过"
 
       - name: 回归测试（打桩，不需要 root / 网络）
         run: |
           python tests/test_tun.py
           python tests/test_helper.py
+          python tests/test_apply.py
 
       - name: 检查仓库里没有凭据
         run: |

@@ -56,6 +56,7 @@ pub fn run() {
             commands::traffic_history,
             commands::route,
             commands::set_route,
+            commands::apply_config,
             commands::explain,
             commands::doctor,
             commands::doctor_fix,
@@ -104,7 +105,7 @@ pub fn run() {
             // 事件循环全部跑在 tauri 的 async runtime 上，出错只打日志不退出。
             events::spawn_all(handle.clone());
 
-            // 睡眠唤醒自愈：墙钟跳变检测 + `proxyctl wake`（热重载传输层、压日志）。
+            // 睡眠唤醒自愈：墙钟跳变检测 + `proxyctl wake`（默认只压日志，不重启内核）。
             power::spawn_wake_loop(handle.clone());
 
             // 启动即显示主窗口：双击 App 后如果只有菜单栏图标，用户会以为没启动。

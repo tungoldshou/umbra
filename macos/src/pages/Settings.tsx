@@ -9,6 +9,7 @@ import {
   Info,
   LogOut,
   RefreshCw,
+  Save,
   ShieldCheck,
   Trash2,
   Wrench,
@@ -29,11 +30,23 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
   { value: "system", label: "跟随系统" },
 ];
 
+/** CLI 的 tag 是机器名，界面上要给人看的中文。 */
+const TAG_LABEL: Record<string, string> = {
+  "pc-proxy-domains": "走代理名单",
+  "pc-direct-domains": "直连名单",
+  active: "当前节点",
+};
+
+function tagLabel(tag: string): string {
+  return TAG_LABEL[tag] ?? tag;
+}
+
 export function SettingsPage() {
   const boot = useDataStore((state) => state.boot);
   const bootStatus = useDataStore((state) => state.bootStatus);
   const snapshot = useDataStore((state) => state.snapshot);
   const busy = useDataStore((state) => state.busy);
+  const setBusy = useDataStore((state) => state.setBusy);
   const saveSettings = useDataStore((state) => state.saveSettings);
   const runPriv = useDataStore((state) => state.runPriv);
   const installHelper = useDataStore((state) => state.installHelper);
@@ -52,6 +65,64 @@ export function SettingsPage() {
   async function patchSettings(patch: Parameters<typeof saveSettings>[0]) {
     const next = await saveSettings(patch);
     if (!next) toastError(null, "设置保存失败");
+  }
+
+  // 应用配置：只做「能热的」和「报告要重启的」，绝不偷偷重启内核。
+  // 真要重启用户点旁边的「重启内核」（走特权助手，TUN 模式也免 sudo）。
+  // 失败也保留 CLI 的 state/code/detail，按「回滚 / 已停 / 其他」分别说清楚。
+  async function applyConfig() {
+    if (busy) return;
+    setBusy("apply");
+    try {
+      const result = await backend.applyConfig();
+      const applied = result.applied.map(tagLabel).join("、");
+      const pending = result.cold.map((item) => item.label).join("、");
+      if (!result.ok) {
+        const fallback =
+          result.state === "rolled_back"
+            ? "重启失败，已回滚到旧配置"
+            : result.state === "failed"
+              ? "重启失败且内核已停止"
+              : "应用配置失败";
+        const hint =
+          result.state === "rolled_back"
+            ? "内核仍在跑旧配置；修好配置后可再试"
+            : result.state === "failed"
+              ? "内核当前没有运行，检查配置后重新启动"
+              : "看「日志」页的报错，或跑 proxyctl apply --dry-run 看会改什么";
+        toastError({
+          code: `apply_${result.code}`,
+          message: result.detail.trim() || fallback,
+          hint,
+        });
+        return;
+      }
+      // 内核没跑时 CLI 只校验并写盘；此时说「配置已是最新」是谎报。
+      if (result.pid == null) {
+        toastInfo("配置已校验并写好", "内核未运行，下次启动生效");
+        return;
+      }
+      if (result.needs_restart) {
+        if (result.applied.length > 0) {
+          toastInfo(
+            "已热生效，另有改动待重启",
+            `${applied}；另有 ${result.cold.length} 项需重启内核${pending ? `：${pending}` : ""}`,
+          );
+        } else {
+          toastInfo("这些改动必须重启内核才生效", pending || undefined);
+        }
+        return;
+      }
+      if (result.applied.length > 0) {
+        toastOk("已热生效", `${applied}（内核没重启）`);
+        return;
+      }
+      toastInfo("配置已是最新", result.detail || undefined);
+    } catch (error) {
+      toastError(error, "应用配置失败");
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function checkUpdate() {
@@ -279,7 +350,33 @@ export function SettingsPage() {
                 </span>
               </div>
             </div>
+            {snapshot?.applied &&
+            (snapshot.applied.baseline || snapshot.applied.cold.length > 0 || snapshot.applied.drift.length > 0) ? (
+              <div className="applied-badges">
+                {snapshot.applied.baseline ? <span className="chip chip-warn">需重启建基线</span> : null}
+                {snapshot.applied.cold.length > 0 ? (
+                  <span className="chip chip-warn" title={snapshot.applied.cold.map((item) => item.label).join("、")}>
+                    {snapshot.applied.cold.length} 项待重启
+                  </span>
+                ) : null}
+                {snapshot.applied.drift.length > 0 ? (
+                  <span className="chip chip-accent" title={snapshot.applied.drift.join("、")}>
+                    规则集有漂移
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
             <div className="settings-actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy != null}
+                onClick={() => void applyConfig()}
+                title="能热的当场生效（改运行时规则集 / 切节点），必须重启的会列出来"
+              >
+                <Save aria-hidden="true" />
+                应用配置
+              </button>
               <button type="button" className="btn btn-sm" disabled={busy != null} onClick={() => void runPriv("restart")}>
                 <RefreshCw aria-hidden="true" />
                 重启内核

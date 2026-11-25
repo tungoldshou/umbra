@@ -8,12 +8,16 @@
 //! - `SystemTime`（墙钟）却一直在走；
 //! - 所以 1s 一次的心跳只要看到「墙钟跳了 ≥5s」，就说明刚从一个 ≥5s 的睡眠里回来。
 //!
-//! 醒来后调 `proxyctl wake`（不需要 root）：热重载配置 → hy2 的 QUIC 会话、DoH 的
-//! http2 连接全部重建，那批醒来后只会报 i/o timeout / stateless reset 的半死连接
-//! 不再重试（2026-10-30 那波 3,700 条报错就是它们刷出来的）；顺手把日志压回体积上限。
+//! 醒来后调 `proxyctl wake --gap N --json`（不需要 root）。默认**只压日志、不动内核**：
+//! 睡眠会掐断 hy2 的 QUIC 会话和 DoH 的 http2 连接，醒来后那批半死连接只会刷
+//! i/o timeout / stateless reset（2026-10-30 那波 3,700 条报错就是它们刷出来的），
+//! 压回日志上限就能把噪音收掉。sing-box 1.12.x 没有热重载 outbound 的接口，
+//! 想真正重建连接只能重启内核；而 App 以普通用户运行，TUN 模式下无权重启，
+//! 所以这里不假装「热重载传输层」。需要异常自动重启时用 CLI：
+//! `proxyctl wake --restart-if-unhealthy`（先探测，确实不通才预检重启 + 回滚）。
 //!
 //! 节流：一次睡眠通常跟着好几轮 DarkWake（醒来十几秒又睡回去），所以两次自愈之间
-//! 至少隔 `COOLDOWN`，别把 reload 当心跳打。
+//! 至少隔 `COOLDOWN`，别把压日志当心跳打。
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -28,7 +32,7 @@ const TICK: Duration = Duration::from_secs(1);
 const WAKE_GAP: Duration = Duration::from_secs(5);
 /// 两次唤醒自愈的最小间隔。
 const COOLDOWN: Duration = Duration::from_secs(60);
-/// `proxyctl wake` 的超时：压日志 + 一次热重载，30s 足够。
+/// `proxyctl wake` 的超时：只压日志 + 刷新快照（大日志原地截断也不慢），30s 足够。
 const HEAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 起一个后台心跳：检测到睡眠唤醒就调 `proxyctl wake` 自愈，并推 `power` 事件给前端。
@@ -85,11 +89,25 @@ async fn heal(app: &AppHandle, slept: Duration) {
             WakeOutcome::failed(slept.as_secs(), e.to_string())
         }
     };
+    // 如实记录这次到底做了什么：默认路径只压日志，skipped 会写清「没动内核」的原因；
+    // reloaded 只可能来自 CLI 的 --restart-if-unhealthy（App 没传这个开关）。
     if outcome.reloaded {
         println!(
-            "[proxyctl] 睡眠 {}s 后已重连（热重载传输层）",
+            "[proxyctl] 睡眠 {}s 后检测到网络不通，CLI 已预检重启内核",
             slept.as_secs()
         );
+    } else if !outcome.skipped.is_empty() {
+        println!(
+            "[proxyctl] 睡眠 {}s 后未重启内核：{}",
+            slept.as_secs(),
+            outcome.skipped
+        );
+    }
+    if outcome.trimmed > 0 {
+        println!("[proxyctl] 唤醒后压缩日志 {} 字节", outcome.trimmed);
+    }
+    if !outcome.error.is_empty() {
+        eprintln!("[proxyctl] 唤醒自愈失败：{}", outcome.error);
     }
     let _ = app.emit("power", &outcome);
 }

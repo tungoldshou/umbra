@@ -10,9 +10,9 @@
 //!    这些坑必须在解析层一次性吃掉，不能漏到前端。
 
 use crate::dto::{
-    DelayMap, DoctorCheck, DoctorReport, ExplainResult, Fixable, LogEntry, LogErrors, LogGroup,
-    Node, NodeList, RouteChange, RouteLists, SwitchResult, SysProxyState, TrafficSample,
-    UpdateInfo,
+    AppliedStatus, ApplyResult, ColdChange, DelayMap, DoctorCheck, DoctorReport, ExplainResult,
+    Fixable, LogEntry, LogErrors, LogGroup, Node, NodeList, RouteChange, RouteLists, SwitchResult,
+    SysProxyState, TrafficSample, UpdateInfo,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
@@ -351,6 +351,8 @@ pub struct StatusJson {
     pub dns_misconfigured: Vec<String>,
     pub ad_block: bool,
     pub sysproxy: BTreeMap<String, SysProxyState>,
+    /// 内核实际应用过的配置；内核没在跑时是 None。
+    pub applied: Option<AppliedStatus>,
 }
 
 /// `core_version` 在 CLI 里是 "sing-box 1.12.12"，前端只要版本号。
@@ -391,7 +393,51 @@ pub fn parse_status(v: &Value) -> StatusJson {
         dns_misconfigured: str_list(v.get("dns_misconfigured")),
         ad_block: as_bool(v.get("ad_block")),
         sysproxy,
+        applied: parse_applied_status(v.get("applied")),
     }
+}
+
+/// 解析 `status --json` 的 `applied`；`null`/缺失都表示内核没在跑。
+///
+/// 精确结构以 proxyctl 的 `applied_status()` 为准：
+/// `{at, pid, core_version, cold:[{key,label}], drift:[...], baseline}`。
+pub fn parse_applied_status(value: Option<&Value>) -> Option<AppliedStatus> {
+    let obj = value?.as_object()?;
+    Some(AppliedStatus {
+        at: as_opt_str(obj.get("at")),
+        pid: as_u32_loose(obj.get("pid")),
+        core_version: normalize_core_version(
+            &as_opt_str(obj.get("core_version")).unwrap_or_default(),
+        ),
+        cold: parse_cold_list(obj.get("cold")),
+        drift: str_list(obj.get("drift")),
+        baseline: as_bool(obj.get("baseline")),
+    })
+}
+
+/// `cold: [{key,label}]`；老输出可能只给 key，label 兜底成 key。
+fn parse_cold_list(value: Option<&Value>) -> Vec<ColdChange> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::String(key) if !key.is_empty() => Some(ColdChange {
+                key: key.clone(),
+                label: key.clone(),
+            }),
+            Value::Object(map) => {
+                let key = as_str(map.get("key").unwrap_or(&Value::Null));
+                if key.is_empty() {
+                    return None;
+                }
+                let label = as_opt_str(map.get("label")).unwrap_or_else(|| key.clone());
+                Some(ColdChange { key, label })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- list
@@ -652,13 +698,64 @@ pub fn parse_route(v: &Value) -> RouteLists {
 /// allow/deny/route rm/route clear 的统一出口。
 /// `kind` 是 "proxy"|"direct"，`action` 是 "add"|"remove"|"clear"；
 /// 输出 action 拼成 "proxy:add" 这种，前端按它决定 toast 文案。
+///
+/// CLI 新版给 `hot` / `needs_restart` 布尔值；旧版曾把 `applied`/`cold_keys`
+/// 数组直接塞进这两个字段，所以这里对非空数组也兜底成 true。
 pub fn parse_route_change(v: &Value, kind: &str, action: &str) -> RouteChange {
+    let code = as_i64_loose(v.get("code")).unwrap_or(0) as i32;
+    let ok_field = match v.get("ok") {
+        Some(_) => as_bool(v.get("ok")),
+        None => matches!(code, 0 | 3),
+    };
+    // 退出码 1/4/5 明确是失败，即使旧版 CLI 仍硬编码 ok=true。
+    let ok = ok_field && !matches!(code, 1 | 4 | 5);
     RouteChange {
-        ok: as_bool(v.get("ok")),
+        ok,
         action: format!("{kind}:{action}"),
         changed: str_list(v.get("changed")),
         unchanged: str_list(v.get("unchanged")),
         removed: str_list(v.get("removed")),
+        hot: bool_or_nonempty_array(v.get("hot")),
+        needs_restart: bool_or_nonempty_array(v.get("needs_restart")),
+        hot_tags: str_list(v.get("hot_tags")),
+        cold_keys: str_list(v.get("cold_keys")),
+        restarted: as_bool(v.get("restarted")),
+        detail: as_opt_str(v.get("detail")).unwrap_or_default(),
+        code,
+    }
+}
+
+/// 布尔字段的宽松解析：`true`/`false` 之外，也把旧版 CLI 的非空数组当成 true。
+fn bool_or_nonempty_array(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Array(items)) => !items.is_empty(),
+        other => as_bool(other),
+    }
+}
+
+/// `apply --json`。
+///
+/// 注意 `ok == true && needs_restart == true` 是**正常**结果（退出码 3）：
+/// 能热的已经热了，剩下的必须重启。前端不要把它当错误弹红框。
+pub fn parse_apply(v: &Value) -> ApplyResult {
+    let code = as_i64_loose(v.get("code")).unwrap_or(0) as i32;
+    // 退出码 4/5 是失败，即使旧版/异常输出把 ok 写成 true 也不能信。
+    let ok = as_bool(v.get("ok")) && !matches!(code, 1 | 4 | 5);
+    ApplyResult {
+        ok,
+        state: as_opt_str(v.get("state")).unwrap_or_default(),
+        code,
+        written: as_bool(v.get("written")),
+        pid: as_i64_loose(v.get("pid")).filter(|p| *p > 0),
+        applied: str_list(v.get("applied")),
+        hot: as_bool(v.get("hot")),
+        needs_restart: as_bool(v.get("needs_restart")),
+        cold: parse_cold_list(v.get("cold")),
+        cold_keys: str_list(v.get("cold_keys")),
+        restarted: as_bool(v.get("restarted")),
+        downtime_ms: as_i64_loose(v.get("downtime_ms")).filter(|d| *d >= 0),
+        active: as_opt_str(v.get("active")),
+        detail: as_opt_str(v.get("detail")).unwrap_or_default(),
     }
 }
 
@@ -1021,6 +1118,40 @@ mod tests {
         assert_eq!(c.action, "proxy:add");
         assert_eq!(c.changed, vec!["a.com".to_string()]);
         assert!(c.removed.is_empty());
+    }
+
+    #[test]
+    fn apply_exit_3_is_not_an_error() {
+        // apply 在「热的部分已生效、还有改动要重启」时退出码是 3，
+        // stdout 里仍是合法 JSON —— 前端必须看成"部分成功"，不是失败。
+        let v: Value = serde_json::from_str(
+            r#"{"ok":true,"pid":424,"applied":["pc-proxy-domains"],"hot":true,
+                "needs_restart":true,"cold":[{"key":"log","label":"日志级别 / 格式"}],
+                "cold_keys":["log"],"restarted":false,"downtime_ms":null,
+                "active":"t-hy2","config":"/tmp/config.json","tun":false,
+                "detail":"以下改动必须重启内核才生效","dry_run":false}"#,
+        )
+        .unwrap();
+        let r = parse_apply(&v);
+        assert!(r.ok);
+        assert!(r.needs_restart);
+        assert_eq!(r.pid, Some(424));
+        assert_eq!(r.applied, vec!["pc-proxy-domains".to_string()]);
+        assert_eq!(r.cold.len(), 1);
+        assert_eq!(r.cold[0].key, "log");
+        assert_eq!(r.cold[0].label, "日志级别 / 格式");
+        assert!(!r.restarted);
+        assert_eq!(r.downtime_ms, None);
+    }
+
+    #[test]
+    fn apply_cold_without_label_falls_back_to_key() {
+        let v: Value =
+            serde_json::from_str(r#"{"ok":true,"cold":[{"key":"inbounds"}],"detail":""}"#).unwrap();
+        let r = parse_apply(&v);
+        assert_eq!(r.cold[0].label, "inbounds");
+        assert!(!r.hot && !r.restarted);
+        assert_eq!(r.downtime_ms, None);
     }
 
     #[test]

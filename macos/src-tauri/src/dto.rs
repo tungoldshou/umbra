@@ -118,7 +118,24 @@ pub struct Snapshot {
     pub version: String,
     pub core_version: String,
     pub helper: HelperState,
+    /// `status --json` 的 `applied`：内核没在跑时为 null。
+    pub applied: Option<AppliedStatus>,
     pub updated_at: f64,
+}
+
+/// 内核当前实际应用过的配置快照（`status --json` 的 `applied`）。
+///
+/// 字段直接对应 Python 侧 `applied_status()`：`at` / `pid` / `core_version`
+/// 来自 applied.json；`cold` 是必须重启才能生效的段；`drift` 是运行中的规则集
+/// 与期望内容不一致的项；`baseline == true` 表示还没有应用快照。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppliedStatus {
+    pub at: Option<String>,
+    pub pid: Option<u32>,
+    pub core_version: String,
+    pub cold: Vec<ColdChange>,
+    pub drift: Vec<String>,
+    pub baseline: bool,
 }
 
 // ---------------------------------------------------------------- 节点
@@ -212,6 +229,74 @@ pub struct RouteChange {
     pub changed: Vec<String>,
     pub unchanged: Vec<String>,
     pub removed: Vec<String>,
+    /// 名单改动是不是**已经热生效**（内核没重启）。老版本 CLI 不带这个字段。
+    #[serde(default)]
+    pub hot: bool,
+    /// 除名单外还有别的改动必须重启才能生效（比如同时改了日志级别）
+    #[serde(default)]
+    pub needs_restart: bool,
+    /// 已经热生效的 tag（`pc-proxy-domains` / `pc-direct-domains` / `active`）
+    #[serde(default)]
+    pub hot_tags: Vec<String>,
+    /// 必须重启才生效的稳定 key（`log` / `dns` / `outbounds` …）
+    #[serde(default)]
+    pub cold_keys: Vec<String>,
+    /// 这次操作里内核有没有真的重启过
+    #[serde(default)]
+    pub restarted: bool,
+    /// CLI 给出的原因/补充说明；成功时通常为空串
+    #[serde(default)]
+    pub detail: String,
+    /// CLI 退出码：0/3 成功，1/4/5 失败
+    #[serde(default)]
+    pub code: i32,
+}
+
+/// `proxyctl apply --json` 里「必须重启才能生效」的一项。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ColdChange {
+    /// 稳定的机器可读 key：inbounds / dns / outbounds / route.rules / log / experimental / baseline
+    pub key: String,
+    /// 给人看的标签，直接上屏
+    pub label: String,
+}
+
+/// 应用配置的结果（`proxyctl apply --json`）。
+///
+/// 关键语义：`ok == true && needs_restart == true` 不是失败 —— 能热的部分已经生效，
+/// 剩下的必须重启内核，退出码是 3。前端要据此显示「部分生效，待重启」而不是报错。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyResult {
+    pub ok: bool,
+    /// 结果状态：ok / needs_restart / dry_run / not_running / error /
+    /// root / port / rolled_back / failed。老版本 CLI 不带这个字段。
+    #[serde(default)]
+    pub state: String,
+    /// CLI 退出码（0/1/3/4/5）
+    #[serde(default)]
+    pub code: i32,
+    /// 这次有没有把配置写到磁盘
+    #[serde(default)]
+    pub written: bool,
+    /// 内核 pid；内核没在跑时为 None（这时只写好了磁盘配置）
+    pub pid: Option<i64>,
+    /// 已经热生效的项："pc-proxy-domains" / "pc-direct-domains" / "active"
+    pub applied: Vec<String>,
+    /// 这次有没有热生效的动作
+    pub hot: bool,
+    /// 还有改动必须重启内核才生效
+    pub needs_restart: bool,
+    pub cold: Vec<ColdChange>,
+    /// `cold` 的稳定 key 列表（和 `cold[].key` 同序）
+    #[serde(default)]
+    pub cold_keys: Vec<String>,
+    /// 这次真的重启过内核
+    pub restarted: bool,
+    /// 重启造成的停机毫秒数（没重启则 None）
+    pub downtime_ms: Option<i64>,
+    /// 内核此刻在用的节点
+    pub active: Option<String>,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,11 +386,11 @@ pub struct PrivResult {
 pub struct WakeOutcome {
     /// 这次睡了多久（秒）。
     pub slept: u64,
-    /// 配置有没有真的热重载（false = 内核没跑 / 配置坏了 / 被 20s 节流）。
+    /// 内核有没有被预检重启（只可能来自 CLI `--restart-if-unhealthy`）。
     pub reloaded: bool,
     /// 被丢掉的日志字节数。
     pub trimmed: u64,
-    /// 跳过重载的原因；成功时为空串。
+    /// 没动内核的原因；有实际动作时为空串。
     pub skipped: String,
     /// 出错信息；正常时为空串。
     pub error: String,

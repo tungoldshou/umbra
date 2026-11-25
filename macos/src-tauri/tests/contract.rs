@@ -6,8 +6,8 @@
 
 use proxyctl_mac_lib::clash::{parse_connections, parse_traffic_line};
 use proxyctl_mac_lib::cli::{
-    parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route, parse_stats,
-    parse_status, parse_update, samples_to_traffic, strip_ansi,
+    parse_apply, parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route,
+    parse_route_change, parse_stats, parse_status, parse_update, samples_to_traffic, strip_ansi,
 };
 use proxyctl_mac_lib::commands::build_snapshot;
 use proxyctl_mac_lib::config::{NodesFile, RuntimeConfig};
@@ -323,4 +323,289 @@ fn helper_request_rejects_commands_outside_whitelist() {
     // 请求体不能超过 8KB（助手会直接拒）
     let big = "x".repeat(9000);
     assert!(helper::encode_request("up", &[big]).is_err());
+}
+
+// ---------------------------------------------------------------- 跨语言契约：apply / route / applied
+
+#[test]
+fn apply_exit_0_hot_only_is_success() {
+    let a = parse_apply(&serde_json::json!({
+        "ok": true,
+        "code": 0,
+        "state": "ok",
+        "written": true,
+        "pid": 4242,
+        "applied": ["pc-proxy-domains", "active"],
+        "hot": true,
+        "needs_restart": false,
+        "cold": [],
+        "cold_keys": [],
+        "restarted": false,
+        "downtime_ms": null,
+        "active": "node-hy2",
+        "config": "/tmp/runtime/config.json",
+        "tun": false,
+        "detail": "",
+        "dry_run": false
+    }));
+    assert!(a.ok);
+    assert_eq!(a.code, 0);
+    assert_eq!(a.state, "ok");
+    assert!(a.written);
+    assert_eq!(a.pid, Some(4242));
+    assert_eq!(a.applied, vec!["pc-proxy-domains", "active"]);
+    assert!(a.hot && !a.needs_restart && !a.restarted);
+    assert_eq!(a.active.as_deref(), Some("node-hy2"));
+    assert_eq!(a.cold.len(), 0);
+}
+
+#[test]
+fn apply_exit_0_without_changes_or_running_kernel() {
+    // 无改动：ok=true，但没有 hot，也没有待重启项。
+    let noop = parse_apply(&serde_json::json!({
+        "ok": true, "code": 0, "state": "ok", "written": false,
+        "pid": 4242, "applied": [], "hot": false, "needs_restart": false,
+        "cold": [], "detail": "配置已是最新"
+    }));
+    assert!(noop.ok && !noop.hot && !noop.needs_restart);
+    assert_eq!(noop.detail, "配置已是最新");
+
+    // 内核没跑：只写盘，pid=null；不能当成「已热生效」。
+    let stopped = parse_apply(&serde_json::json!({
+        "ok": true, "code": 0, "state": "not_running", "written": true,
+        "pid": null, "applied": [], "hot": false, "needs_restart": false,
+        "cold": [], "detail": "内核没在跑，配置已写好"
+    }));
+    assert!(stopped.ok);
+    assert_eq!(stopped.pid, None);
+    assert!(stopped.written);
+    assert!(!stopped.hot);
+}
+
+#[test]
+fn apply_exit_3_hot_plus_cold_is_still_ok() {
+    let a = parse_apply(&serde_json::json!({
+        "ok": true, "code": 3, "state": "needs_restart", "written": true,
+        "pid": 4242, "applied": ["pc-proxy-domains"], "hot": true,
+        "needs_restart": true,
+        "cold": [{"key": "log", "label": "日志级别"}],
+        "cold_keys": ["log"], "restarted": false, "downtime_ms": null
+    }));
+    assert!(a.ok, "退出码 3 是成功：热的部分已生效");
+    assert_eq!(a.code, 3);
+    assert_eq!(a.state, "needs_restart");
+    assert!(a.hot && a.needs_restart);
+    assert_eq!(a.cold[0].key, "log");
+    assert_eq!(a.cold[0].label, "日志级别");
+    assert_eq!(a.cold_keys, vec!["log"]);
+}
+
+#[test]
+fn apply_exit_4_rolled_back_is_failure_even_if_ok_says_true() {
+    let a = parse_apply(&serde_json::json!({
+        "ok": true, "code": 4, "state": "rolled_back", "written": true,
+        "pid": 4242, "applied": [], "hot": false, "needs_restart": false,
+        "cold": [{"key": "baseline", "label": "配置基线"}],
+        "restarted": true, "downtime_ms": 1234,
+        "detail": "新配置启动失败，已回滚到旧配置"
+    }));
+    assert!(!a.ok, "code=4 绝不能因为 ok=true 就被当成功");
+    assert_eq!(a.state, "rolled_back");
+    assert!(a.restarted);
+    assert_eq!(a.downtime_ms, Some(1234));
+    assert!(a.detail.contains("回滚"));
+}
+
+#[test]
+fn apply_exit_5_failed_is_failure() {
+    let a = parse_apply(&serde_json::json!({
+        "ok": false, "code": 5, "state": "failed", "written": true,
+        "pid": null, "applied": [], "hot": false, "needs_restart": false,
+        "cold": [], "restarted": true, "downtime_ms": 2500,
+        "detail": "新配置启动失败且回滚失败，内核已停止"
+    }));
+    assert!(!a.ok);
+    assert_eq!(a.code, 5);
+    assert_eq!(a.state, "failed");
+    assert_eq!(a.pid, None);
+    assert!(a.restarted);
+}
+
+#[test]
+fn apply_exit_1_validation_or_lock_failure() {
+    for state in ["port", "error"] {
+        let a = parse_apply(&serde_json::json!({
+            "ok": false, "code": 1, "state": state, "written": false,
+            "pid": null, "applied": [], "hot": false, "needs_restart": false,
+            "cold": [], "restarted": false, "downtime_ms": null,
+            "detail": "端口 10808 被占用"
+        }));
+        assert!(!a.ok, "{state} 必须是失败");
+        assert_eq!(a.code, 1);
+        assert!(!a.written);
+        assert_eq!(a.state, state);
+    }
+}
+
+#[test]
+fn route_change_allow_is_hot_success() {
+    let r = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "action": "proxy_domains", "changed": ["a.com"],
+            "unchanged": ["b.com"], "removed": [], "hot": true,
+            "needs_restart": false, "hot_tags": ["pc-proxy-domains"],
+            "cold_keys": [], "restarted": false, "detail": "", "code": 0
+        }),
+        "proxy",
+        "add",
+    );
+    assert!(r.ok);
+    assert_eq!(r.action, "proxy:add");
+    assert_eq!(r.changed, vec!["a.com"]);
+    assert_eq!(r.unchanged, vec!["b.com"]);
+    assert!(r.hot && !r.needs_restart && !r.restarted);
+    assert_eq!(r.hot_tags, vec!["pc-proxy-domains"]);
+    assert_eq!(r.code, 0);
+}
+
+#[test]
+fn route_change_deny_and_remove_keep_real_lists() {
+    let deny = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "action": "direct_domains", "changed": [], "unchanged": ["x.com"],
+            "removed": [], "hot": true, "needs_restart": false,
+            "hot_tags": ["pc-direct-domains"], "code": 0
+        }),
+        "direct",
+        "add",
+    );
+    assert_eq!(deny.action, "direct:add");
+    assert!(deny.changed.is_empty());
+    assert_eq!(deny.unchanged, vec!["x.com"]);
+
+    let rm = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "action": "rm", "changed": [], "unchanged": [],
+            "removed": ["old.example.com"], "hot": true, "needs_restart": false,
+            "hot_tags": ["pc-proxy-domains"], "code": 0
+        }),
+        "proxy",
+        "remove",
+    );
+    assert_eq!(rm.action, "proxy:remove");
+    assert_eq!(rm.removed, vec!["old.example.com"]);
+    assert!(rm.hot);
+}
+
+#[test]
+fn route_change_clear_reports_real_removed_list() {
+    let clear = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "action": "clear", "changed": [], "unchanged": [],
+            "removed": ["a.com", "b.com", "c.com"], "hot": true,
+            "needs_restart": false, "hot_tags": ["pc-proxy-domains"],
+            "code": 0, "detail": ""
+        }),
+        "proxy",
+        "clear",
+    );
+    assert!(clear.ok);
+    assert_eq!(clear.removed.len(), 3, "清空必须给出真实被删的域名");
+    assert!(clear.hot);
+}
+
+#[test]
+fn route_change_failure_keeps_detail_and_code() {
+    let r = parse_route_change(
+        &serde_json::json!({
+            "ok": false, "action": "proxy_domains", "changed": [], "unchanged": [],
+            "removed": [], "hot": false, "needs_restart": false,
+            "detail": "nodes.json 不可写", "code": 1
+        }),
+        "proxy",
+        "add",
+    );
+    assert!(!r.ok);
+    assert_eq!(r.code, 1);
+    assert_eq!(r.detail, "nodes.json 不可写");
+}
+
+#[test]
+fn route_change_hot_plus_needs_restart_is_not_failure() {
+    let r = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "action": "proxy_domains", "changed": ["a.com"],
+            "removed": [], "hot": true, "needs_restart": true,
+            "hot_tags": ["pc-proxy-domains"], "cold_keys": ["log"],
+            "detail": "另有 1 项需重启", "code": 3
+        }),
+        "proxy",
+        "add",
+    );
+    assert!(r.ok, "code=3 是成功");
+    assert!(r.hot && r.needs_restart);
+    assert_eq!(r.cold_keys, vec!["log"]);
+}
+
+#[test]
+fn route_change_accepts_legacy_array_fields_and_distrusts_bad_code() {
+    // 旧版 CLI 把数组塞进 hot / needs_restart：非空数组兜底成 true。
+    let legacy = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "hot": ["pc-proxy-domains"], "needs_restart": [],
+            "changed": ["a.com"], "removed": []
+        }),
+        "proxy",
+        "add",
+    );
+    assert!(legacy.ok);
+    assert!(legacy.hot);
+    assert!(!legacy.needs_restart);
+
+    // 旧版曾硬编码 ok=true：code=5 仍必须判失败。
+    let lying = parse_route_change(
+        &serde_json::json!({
+            "ok": true, "code": 5, "detail": "内核已停止",
+            "changed": [], "removed": []
+        }),
+        "proxy",
+        "add",
+    );
+    assert!(!lying.ok);
+    assert_eq!(lying.code, 5);
+}
+
+#[test]
+fn status_applied_object_matches_python_shape() {
+    let st = parse_status(&serde_json::json!({
+        "running": true, "pid": 4242, "core_version": "sing-box 1.12.12",
+        "applied": {
+            "at": "2026-11-24T16:40:21+08:00",
+            "pid": 4242,
+            "core_version": "sing-box 1.12.12",
+            "cold": [{"key": "log", "label": "日志级别"}],
+            "drift": ["pc-direct-domains"],
+            "baseline": false
+        }
+    }));
+    let a = st.applied.expect("applied 对象要保留");
+    assert_eq!(a.at.as_deref(), Some("2026-11-24T16:40:21+08:00"));
+    assert_eq!(a.pid, Some(4242));
+    assert_eq!(a.core_version, "1.12.12", "内核版本要剥掉 sing-box 前缀");
+    assert_eq!(a.cold[0].key, "log");
+    assert_eq!(a.cold[0].label, "日志级别");
+    assert_eq!(a.drift, vec!["pc-direct-domains"]);
+    assert!(!a.baseline);
+}
+
+#[test]
+fn status_applied_null_or_missing_when_kernel_stopped() {
+    let stopped = parse_status(&serde_json::json!({
+        "running": false, "pid": null, "applied": null
+    }));
+    assert!(stopped.applied.is_none());
+
+    // 老版本 CLI 没有 applied 字段，也不能崩。
+    let old = parse_status(&serde_json::json!({"running": true, "pid": 1}));
+    assert!(old.applied.is_none());
 }

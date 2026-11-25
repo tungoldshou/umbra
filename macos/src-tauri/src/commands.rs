@@ -8,14 +8,15 @@
 
 use crate::clash::Clash;
 use crate::cli::{
-    parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route, parse_route_change,
-    parse_stats, parse_status, parse_switch, parse_test, parse_update, samples_to_traffic,
+    parse_apply, parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route,
+    parse_route_change, parse_stats, parse_status, parse_switch, parse_test, parse_update,
+    samples_to_traffic,
 };
 use crate::config::{clash_controller, load_secret, ClientCfg, NodesFile, Paths, RuntimeConfig};
 use crate::dto::{
-    Bootstrap, ConnectionsPayload, DelayMap, DoctorReport, ExplainResult, HelperState, LogEntry,
-    LogErrors, NodeList, PrivResult, RouteChange, RouteLists, Settings, Snapshot, SwitchResult,
-    TrafficSample, UpdateInfo,
+    ApplyResult, Bootstrap, ConnectionsPayload, DelayMap, DoctorReport, ExplainResult, HelperState,
+    LogEntry, LogErrors, NodeList, PrivResult, RouteChange, RouteLists, Settings, Snapshot,
+    SwitchResult, TrafficSample, UpdateInfo,
 };
 use crate::error::{AppError, AppResult};
 use crate::events;
@@ -30,6 +31,9 @@ use tauri::{AppHandle, Manager, State};
 // 超时：python 启动约 150ms，正常命令都在 1s 内；留大余量是为了「机器很卡/内核在重启」时
 // 不误报超时。测速/体检/升级这类会碰网络或遍历节点的单独给更长的时间。
 const T_QUICK: Duration = Duration::from_secs(25);
+/// `apply` 会渲染配置、做校验、热应用，必要时还会走一次预检重启；
+/// 25s 在慢机器/大规则集上不够，容易出现「CLI 还在跑，前端已经超时」。
+const T_APPLY: Duration = Duration::from_secs(120);
 const T_DOCTOR: Duration = Duration::from_secs(150);
 const T_TEST: Duration = Duration::from_secs(180);
 const T_SWITCH: Duration = Duration::from_secs(90);
@@ -68,9 +72,7 @@ pub fn resolve_priv_action(action: &str, args: &[String]) -> AppResult<(String, 
         "restart" => match args {
             [] => Ok(("restart".into(), vec![])),
             [only] if only.as_str() == "--tun" => Ok(("restart".into(), jargs(&["--tun"]))),
-            [only] if only.as_str() == "--no-tun" => {
-                Ok(("restart".into(), jargs(&["--no-tun"])))
-            }
+            [only] if only.as_str() == "--no-tun" => Ok(("restart".into(), jargs(&["--no-tun"]))),
             _ => Err(AppError::invalid_arg(format!(
                 "restart 只接受 --tun 或 --no-tun：{args:?}"
             ))),
@@ -192,6 +194,7 @@ pub fn build_snapshot(
         version: st.version,
         core_version: st.core_version,
         helper: helper_state,
+        applied: st.applied,
         updated_at: sys::now_unix(),
     }
 }
@@ -543,14 +546,43 @@ pub async fn set_route(
         other => return Err(AppError::invalid_arg(format!("未知的操作：{other}"))),
     };
 
-    let v = cli.run_json(&args, T_QUICK).await?;
+    let v = cli.run_json(&args, T_APPLY).await?;
     let change = parse_route_change(&v, &kind, &tag);
     if !change.ok {
-        return Err(AppError::new("route_failed", "修改分流规则失败")
-            .hint("看 `proxyctl route --json` 的输出，或者检查 nodes.json 是否可写"));
+        let detail = if change.detail.trim().is_empty() {
+            "修改分流规则失败".to_string()
+        } else {
+            change.detail.trim().to_string()
+        };
+        return Err(AppError::new("route_failed", detail)
+            .hint("看「日志」页的报错，或跑 proxyctl route --json 检查 nodes.json 是否可写"));
     }
     events::nudge(&app);
     Ok(change)
+}
+
+/// 应用配置：只跑用户级的 `proxyctl apply --json`（不传 `--restart`）。
+///
+/// 为什么不在 Rust 里偷偷加 `--restart`：`apply --restart` 会以**当前用户**身份
+/// 重启内核，TUN 模式下必然因权限不足失败；即使侥幸成功，也绕过了特权助手的
+/// 预检/回滚/停机统计。需要重启时统一走设置页的「重启内核」按钮 →
+/// `privileged("restart")`（特权助手，TUN 模式也免 sudo）。
+///
+/// 失败/回滚**不在这里压成字符串 Err**：`ApplyResult` 带着 `state` / `code` /
+/// `detail` 原样交给前端，由界面按 rolled_back / failed 给出准确文案。
+#[tauri::command]
+pub async fn apply_config(app: AppHandle, state: State<'_, AppState>) -> AppResult<ApplyResult> {
+    let cli = state.cli();
+    let args = jargs(&["apply", "--json"]);
+    let v = cli.run_json(&args, T_APPLY).await?;
+    let result = parse_apply(&v);
+    if result.restarted || !result.applied.is_empty() {
+        // 内核状态变了：让事件循环立刻推一帧新快照，不用等 3 秒轮询
+        events::nudge(&app);
+    }
+    // 只有 CLI 根本跑不起来 / 超时 / stdout 没有 JSON 才进 Err（run_json 已处理）；
+    // 业务失败（校验不过、锁超时、回滚、内核已停）都保留结构交给前端。
+    Ok(result)
 }
 
 #[tauri::command]
@@ -654,6 +686,13 @@ async fn run_privileged(_state: &AppState, action: &str, args: &[String]) -> App
     let socket = helper::socket_path();
     let resp = helper::call(&socket, &cmd, &cargs, helper::EXEC_TIMEOUT).await?;
     let result = resp.to_priv_result();
+    // restart 的回滚/失败要抢在通用 !ok 分支前面：helperd 对非零 rc 回 ok=false，
+    // 若先走通用分支，code=4/5 会被错报成普通 helper_failed。
+    if action == "restart" && matches!(result.code, 4 | 5) {
+        if let Some(err) = helper_exit_error(&cmd, action, &result) {
+            return Err(err);
+        }
+    }
     if !result.ok {
         // 助手明确拒绝（forbidden/invalid/busy/timeout）时，前端要看到原因而不是「成功」。
         // hint 必须跟着 code 走：以前一律劝「重装助手」，于是 busy/timeout 这种
@@ -667,7 +706,50 @@ async fn run_privileged(_state: &AppState, action: &str, args: &[String]) -> App
         };
         return Err(AppError::new(format!("helper_{code}"), result.err.clone()).hint(hint));
     }
+
+    // 纵深防御：旧版 helperd（< 0.3.6）对非 doctor 命令只回 ok = (rc == 0)，
+    // 但也可能把「重启后新配置起不来、已回滚」错报成 ok=true + code=4/5。
+    if let Some(err) = helper_exit_error(&cmd, action, &result) {
+        return Err(err);
+    }
     Ok(result)
+}
+
+/// 把特权助手的非零退出码翻译成前端能分辨的错误。
+///
+/// `doctor --fix` 的退出码 1 表示"发现问题但已修复"，所以 doctor 不看 code。
+/// 单独抽成纯函数，契约测试才能在不起 Tauri 的情况下覆盖 4/5。
+fn helper_exit_error(cmd: &str, action: &str, result: &PrivResult) -> Option<AppError> {
+    if cmd == "doctor" || result.code == 0 {
+        return None;
+    }
+    let detail = if result.err.trim().is_empty() {
+        format!("特权操作退出码 {}", result.code)
+    } else {
+        result.err.trim().to_string()
+    };
+    if action == "restart" && result.code == 4 {
+        return Some(
+            AppError::new(
+                "restart_rolled_back",
+                format!("新配置启动失败，已回滚到旧配置：{detail}"),
+            )
+            .hint("新配置启动失败，已自动回滚到旧配置，内核仍在跑旧配置"),
+        );
+    }
+    if action == "restart" && result.code == 5 {
+        return Some(
+            AppError::new(
+                "restart_failed",
+                format!("新配置启动失败且回滚失败：{detail}"),
+            )
+            .hint("新配置启动失败且回滚失败，内核当前已停止，请检查配置并重新启动"),
+        );
+    }
+    Some(
+        AppError::new(format!("helper_exit_{}", result.code), detail)
+            .hint("命令没有成功：看「日志」页，或在终端手跑同一条 proxyctl 命令"),
+    )
 }
 
 #[tauri::command]
@@ -860,6 +942,38 @@ mod tests {
         assert!(resolve_priv_action("rm", &[]).is_err());
         assert!(resolve_priv_action("dns", &[]).is_err());
         assert!(resolve_priv_action("dns", &["maybe".to_string()]).is_err());
+    }
+
+    #[test]
+    fn helper_nonzero_exit_codes_become_distinct_errors() {
+        let mut r = PrivResult {
+            ok: true,
+            code: 4,
+            out: String::new(),
+            err: "new config failed to boot".into(),
+        };
+        let e = helper_exit_error("restart", "restart", &r).unwrap();
+        assert_eq!(e.code, "restart_rolled_back");
+        assert!(e.hint.unwrap().contains("回滚"));
+        assert!(e.message.contains("new config failed to boot"));
+
+        r.code = 5;
+        r.err = "rollback also failed".into();
+        let e = helper_exit_error("restart", "restart", &r).unwrap();
+        assert_eq!(e.code, "restart_failed");
+        assert!(e.hint.unwrap().contains("已停止"));
+
+        // 其他非零退出码不能静默成功，也不该伪装成回滚。
+        r.code = 2;
+        let e = helper_exit_error("up", "up", &r).unwrap();
+        assert_eq!(e.code, "helper_exit_2");
+
+        // doctor --fix 的 1 = 发现问题但已修复，必须放行。
+        r.code = 1;
+        assert!(helper_exit_error("doctor", "doctorFix", &r).is_none());
+        // code 0 正常放行。
+        r.code = 0;
+        assert!(helper_exit_error("restart", "restart", &r).is_none());
     }
 
     #[test]

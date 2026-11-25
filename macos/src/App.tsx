@@ -118,9 +118,9 @@ export default function App() {
   useBackendEvent("traffic", applyRates);
   useBackendEvent("helper", applyHelper);
 
-  // 睡眠唤醒自愈（Rust power.rs）：热重载完刷一帧，并告诉用户「刚断过」。
-  // 没重载（内核没跑 / 被 20s 节流）就当无事发生——半夜 DarkWake 每几分钟一次，
-  // 每次都弹提示会闹翻天。
+  // 睡眠唤醒自愈（Rust power.rs）：默认只压日志、刷一帧，不重启内核。
+  // 没动内核（skipped）或没有实际动作时就当无事发生——半夜 DarkWake 每几分钟一次，
+  // 每次都弹提示会闹翻天。只有真的重启过（CLI --restart-if-unhealthy）或压过日志才说。
   useBackendEvent("power", (payload) => {
     const wake = payload as WakeOutcome | null;
     if (!wake) return;
@@ -129,13 +129,18 @@ export default function App() {
       toastInfo("从睡眠恢复时出了点小问题", wake.error);
       return;
     }
-    if (!wake.reloaded) return;
-    toastOk(
-      "已从睡眠恢复",
-      wake.trimmed > 0
-        ? `传输层已重连，顺手压缩了 ${formatBytes(wake.trimmed)} 日志`
-        : "传输层已重连，连接不再走死路",
-    );
+    if (wake.reloaded) {
+      toastOk(
+        "已从睡眠恢复",
+        wake.trimmed > 0
+          ? `内核已按健康检查自动重启，顺手压缩了 ${formatBytes(wake.trimmed)} 日志`
+          : "内核已按健康检查自动重启",
+      );
+      return;
+    }
+    if (wake.trimmed > 0) {
+      toastInfo("已从睡眠恢复", `压缩了 ${formatBytes(wake.trimmed)} 日志（内核没重启）`);
+    }
   });
 
   useEffect(() => {
