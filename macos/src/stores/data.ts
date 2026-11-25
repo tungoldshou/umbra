@@ -72,6 +72,7 @@ interface DataState {
   logsStatus: LoadStatus;
 
   busy: string | null;
+  setBusy: (label: string | null) => void;
 
   init: () => Promise<void>;
   loadBootstrap: () => Promise<Bootstrap | null>;
@@ -137,6 +138,10 @@ export const useDataStore = create<DataState>()((set, get) => ({
   logsStatus: "idle",
 
   busy: null,
+
+  // 让「应用配置」这类不在 store 里的动作也能接入全局互斥，
+  // 避免和「重启内核」「修复」同时下发，在 CLI/助手侧撞锁。
+  setBusy: (label) => set({ busy: label }),
 
   init: async () => {
     set({ bootStatus: "loading", bootError: null });
@@ -381,9 +386,31 @@ export const useDataStore = create<DataState>()((set, get) => ({
     set({ busy: key });
     try {
       const { action, args } = PRIV[key];
-      // 助手拒绝时后端直接返回 Err（invoke reject），不会走到这里；
-      // 所以成功分支不再需要判断 result.ok。
-      await backend.privileged(action, args);
+      const res = await backend.privileged(action, args);
+      // 纵深防御：旧版 helperd 可能把「重启后回滚/失败」错报成 ok=true + code=4/5，
+      // 所以除 doctorFix（doctor --fix 的 1 表示已修复）外，code 非 0 一律当失败。
+      if (!res.ok || (key !== "doctorFix" && res.code !== 0)) {
+        if (key === "restart" && res.code === 4) {
+          toastError({
+            code: "restart_rolled_back",
+            message: "新配置启动失败，已自动回滚到旧配置",
+            hint: "内核仍在跑旧配置；检查配置后再重启",
+          });
+        } else if (key === "restart" && res.code === 5) {
+          toastError({
+            code: "restart_failed",
+            message: "新配置启动失败且回滚失败",
+            hint: "内核当前已停止，请检查配置并重新启动",
+          });
+        } else {
+          toastError({
+            code: res.ok ? `helper_exit_${res.code}` : "helper_failed",
+            message: res.err.trim() || "特权操作没有成功",
+            hint: res.ok ? `助手返回退出码 ${res.code}` : null,
+          });
+        }
+        return false;
+      }
       toastOk(PRIV_LABEL[key]);
       await Promise.all([get().loadSnapshot(), get().loadNodes(false)]);
       if (key === "doctorFix" || key === "repair") await get().loadDoctor();

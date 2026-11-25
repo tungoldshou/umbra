@@ -4,7 +4,7 @@ macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Pyt
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
 以及一组 launchd 守护任务（看门狗、VPS 流量监控、开机 DNS 自救）。
 
-- 版本：0.3.3（`./proxyctl -V`）
+- 版本：0.3.6（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -54,8 +54,9 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 （`geosite-category-ads-all`：DNS 回 NXDOMAIN + 路由 reject）。
 
 - 开关：`nodes.json` → `client.ad_block`（默认 `true`）
-- 误杀放行：加进 `client.direct_domains`（国内站）或 `client.proxy_domains`（海外站）
-- 生效：`./proxyctl gen` 后重启（TUN 模式 `sudo ./proxyctl up --tun`，会短暂断网）
+- 误杀放行 / 强制分流：`./proxyctl allow <域名>`（走代理）、`./proxyctl deny <域名>`（直连）
+- 生效：**自动热生效，不用重启内核、不需要 root**（名单落在运行时规则集文件，内核 fswatch 换载）；
+  直接改 `nodes.json` 的 `client.direct_domains` / `client.proxy_domains` 后跑一次 `./proxyctl apply` 等价
 - 规则集刷新：`./proxyctl rules update`（上游 2026-10 起 `.srs` 直链下架，自动回退到 `geosite.db` 导出；导出的 ads 列表比 `setup` 自带的 v2rayN 版窄，体积骤降时会提示）
 - 细节与坑：[TUN.md](TUN.md) 的「广告拦截」「DNS 分流」两节
 
@@ -68,7 +69,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl list / show <node>` | 节点列表 / 详情（脱敏） |
 | `proxyctl up [--node us] [--tun]` | 启动；默认开系统代理，`--tun` 为全局接管 |
 | `proxyctl down / restart` | 停止 / 重启（重启 TUN 需要 root；`restart --no-tun` 退出 TUN 回到系统代理模式） |
-| `proxyctl apply [-r]` | **应用配置**：能热的真热（运行时规则集 / 切节点，内核不重启），必须重启的先校验新配置再最短空窗重启，起不来自动回滚；`-r/--restart` 允许重启，`--dry-run` 只看不改。退出码 `0` 全生效 / `3` 热已生效但还有改动要重启 / `1` 什么都没动 / `4` 重启失败已回滚（`reload` 是它的别名） |
+| `proxyctl apply [-r]` | **应用配置**：能热的真热（运行时规则集 / 切节点，内核不重启），必须重启的先校验新配置再最短空窗重启，起不来自动回滚；`-r/--restart` 允许重启，`--dry-run` 只看不改。退出码 `0` 全生效 / `3` 热已生效或 dry-run 检出待重启 / `1` 零停机失败（什么都没动） / `4` 重启失败已回滚 / `5` 重启失败且内核已停（`reload` 是它的别名） |
 | `proxyctl switch <node>` | 热切换节点（不重启内核） |
 | `proxyctl test [node...]` | 延迟测试（走 clash API） |
 | `proxyctl speed [--parallel 4]` | 单连接 / 多并发下载测速 |
@@ -113,7 +114,7 @@ sing-box **没有整体热重载**。`experimental/clashapi/configs.go` 里 `PUT
 `proxyctl apply` 就是按这个矩阵工作的：
 
 ```
-proxyctl apply --dry-run   # 只算差异，一个字节都不写
+proxyctl apply --dry-run   # 只算差异：不改 config.json / applied.json（预检临时文件会删掉）
 proxyctl apply             # 能热的当场热；剩下必须重启的列出来，退出码 3
 proxyctl apply --restart   # 允许重启：先 sing-box check 新配置 → 停 → 起 → 健康检查
 ```
@@ -124,8 +125,16 @@ proxyctl apply --restart   # 允许重启：先 sing-box check 新配置 → 停
 一旦内核拒收就把旧内容写回去 —— 否则坏文件会让下一次重启直接起不来。
 
 代价与事实：代理模式空窗约 0.2–0.7s，TUN 模式 1–3s，`--json` 里的 `downtime_ms` 是实测值。
-首次升级到带 `apply` 的版本会因为「内联名单 → 引用规则集」这次表示变化，需要一次 `apply --restart`
-建立基线（脚本里会明确提示）。`status` 与 `doctor` 都显示「有改动还没生效」和规则集漂移。
+升级后第一次跑 `apply` 时，`baseline_from_running()` 会先用运行中的进程参数、API 状态和磁盘
+证据推断内核实际载入的是哪份配置并**自动建立基线**，能推断出来就不无谓重启；推断不出来才要求
+`apply --restart` 重启一次。`--dry-run` 只做推断（`persist=False`）和差异计算，**不写
+`applied.json`、不碰 `config.json`**。`status` 与 `doctor` 都显示「有改动还没生效」和规则集漂移。
+
+退出码契约（脚本/App 只看它，不要解析文案）：`0` 全部生效；`3` 热的部分已生效，或 dry-run
+检出「有改动必须重启」；`1` 零停机失败（没校验过 / 没有 root / 内核拒收，什么都没动）；
+`4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `proxyctl up`）。
+`reload --json` 保留向后兼容字段 `reloaded`（是否真的热生效或重启）与 `reason`（即 `state`），
+老客户端不用改也能读。
 
 ## Mac 客户端（ProxyCtl.app）
 
@@ -263,10 +272,12 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - **冷改动走预检重启**：先 `sing-box check`（不碰运行中的 config.json）→ 停 → 起 →
   `/version` + `/proxies` 复核 → 失败用 `runtime/rollback-config.json` 回滚并如实说「已回滚」。
   校验不过时内核一次都不停。
-- **退出码定死**：`0` 全部生效、`3` 热已生效但还有改动要重启、`1` 什么都没动（错误）、
-  `4` 重启失败已回滚。脚本与 App 据此判断，不再靠人读文案。
+- **退出码定死**：`0` 全部生效、`3` 热已生效或 dry-run 检出待重启、`1` 零停机失败（什么都没动）、
+  `4` 重启失败已回滚、`5` 重启失败且内核已停。脚本与 App 据此判断，不再靠人读文案。
 - **`wake` 诚实化**：删掉「热重载传输层」那条假路径（内核根本没有这个接口），改为默认只压日志，
-  `--restart-if-unhealthy` 时先测延迟、确实不通才预检重启；`reloaded` 只在真重启时为 true。
+  `--restart-if-unhealthy` 时先测延迟，失败后隔 2s 复测一次，两次都不通才预检重启；重启把内核
+  弄停时在 `wake.json` 记 `needs_recovery`，下次 `wake --restart-if-unhealthy` 会尝试恢复启动。
+  JSON 的 `ok` 如实反映重启结果，`reloaded` 只在真重启时为 true。
 - **`status` / `doctor` 暴露待生效改动**：显示「有改动还没生效」、规则集漂移、内核热能力
   （规则集 fswatch 可用 / `PUT /configs` 不可用）；`doctor --fix` 能直接跑一次 `apply --restart`。
 - **`rules update` 报换载结果**：换掉 .srs 后等 1.2s 扫日志，成功打印「内核已换载（没重启）」，
@@ -274,6 +285,11 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 - **新增 `tests/test_apply.py`**（打桩不碰真机 + 真内核校验）：规则集语义、原子写幂等、
   diff 分类、快照与回滚语义、热应用预检/写回、预检重启与回滚、apply 锁、日志解析；
   重写 `test_tun.py` 的 F33/F34 与唤醒自愈区块，CI 一并跑。
+- **特权助手同步受信任内核**：安装助手代码副本时把 `bin/sing-box` 一并复制到
+  `/Library/Application Support/proxyctl/code/bin/sing-box`（root:wheel，0755）；
+  子进程通过 `PROXYCTL_TRUSTED_CORE` 指向它，`core_path()` 会校验属主/权限/非符号链接，
+  不再执行用户目录里可被替换的二进制。助手 `run_command` 的 `ok` 改为严格按退出码判定
+  （`doctor` 除外——它 rc 非零只表示检出了问题）。
 
 ### 0.3.5（2026-11-22）
 

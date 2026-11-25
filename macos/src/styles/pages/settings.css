@@ -13,6 +13,14 @@
   padding-top: 10px;
 }
 
+/* 「应用配置」上方的紧凑状态徽章：待重启 / 漂移 / 建基线。 */
+.applied-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 10px;
+}
+
 /* 关于：24px 单色描边品牌图形 + 名称版本。 */
 .about-block {
   display: flex;
