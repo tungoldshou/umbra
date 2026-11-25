@@ -4,12 +4,14 @@
 不碰真实系统：所有 networksetup / sing-box / 进程操作都被替换成桩。
 跑法：python3 tests/test_tun.py
 """
+import atexit
 import contextlib
 import importlib.util
 import io
 import json
 import os
 import pathlib
+import shutil
 import stat
 import sys
 import tarfile
@@ -20,7 +22,13 @@ from importlib.machinery import SourceFileLoader
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-sys.dont_write_bytecode = True   # 不给无扩展名的 proxyctl 留 __pycache__
+sys.dont_write_bytecode = True
+
+
+def _tmpdir(prefix="pc-tun-"):
+    d = pathlib.Path(tempfile.mkdtemp(prefix=prefix))
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
+    return d   # 不给无扩展名的 proxyctl 留 __pycache__
 loader = SourceFileLoader("pc", str(ROOT / "proxyctl"))
 spec = importlib.util.spec_from_loader("pc", loader)
 pc = importlib.util.module_from_spec(spec)
@@ -45,13 +53,19 @@ if not (pathlib.Path(getattr(pc, "ASSETS", ROOT / "assets")) / "srss").exists():
             tags += ["geosite-gfw", "geosite-cn", "geoip-cn"]
         if cfg["client"].get("ad_block", True):
             tags.append("geosite-category-ads-all")
-        return [{"tag": t, "type": "remote", "format": "binary",
+        defs = [{"tag": t, "type": "remote", "format": "binary",
                  "url": f"https://example.invalid/{t}.srs"} for t in tags]
+        # 动态名单是热通道：真实实现按内核版本添加；测试里固定给出，
+        # 否则干净 checkout 没有 assets/srss 时 RS_PROXY/RS_DIRECT 根本不存在。
+        for t in (pc.RS_PROXY, pc.RS_DIRECT):
+            defs.append({"tag": t, "type": "local", "format": "source",
+                         "path": str(pc.ruleset_path(t))})
+        return defs
     pc.rule_set_defs = _fake_rule_set_defs
 
 CORE_STUB = None
 if not (ROOT / "bin" / "sing-box").exists():
-    _stub_dir = pathlib.Path(tempfile.mkdtemp(prefix="pc-core-stub-"))
+    _stub_dir = _tmpdir("pc-core-stub-")
     _stub = _stub_dir / "sing-box"
     _stub.write_text("#!/bin/sh\nexit 0\n")
     _stub.chmod(0o755)
@@ -67,6 +81,20 @@ REAL_SYSPROXY_STATE = pc.sysproxy_state
 REAL_SYSPROXY_OFF = pc.sysproxy_off
 REAL_RUNNING_PID = pc.running_pid
 REAL_START_CORE = pc.start_core
+_ORIG_GLOBALS = (pc.sh, pc.ROOT, pc.ASSETS, pc.CFG_PATH, pc.RUNTIME, pc.PID_PATH,
+                 pc.OVERRIDE_PATH, pc.DNS_STATE, pc.LOG_PATH, pc.SYSPROXY_STATE,
+                 pc.API_SECRET_PATH, pc.APPLIED_PATH, pc.APPLIED_CONFIG_PATH,
+                 pc.ROLLBACK_CONFIG_PATH, pc.APPLY_LOCK_PATH, pc.WAKE_PATH, pc.STATS_PATH)
+
+
+def _restore_globals():
+    (pc.sh, pc.ROOT, pc.ASSETS, pc.CFG_PATH, pc.RUNTIME, pc.PID_PATH,
+     pc.OVERRIDE_PATH, pc.DNS_STATE, pc.LOG_PATH, pc.SYSPROXY_STATE,
+     pc.API_SECRET_PATH, pc.APPLIED_PATH, pc.APPLIED_CONFIG_PATH,
+     pc.ROLLBACK_CONFIG_PATH, pc.APPLY_LOCK_PATH, pc.WAKE_PATH, pc.STATS_PATH) = _ORIG_GLOBALS
+
+
+atexit.register(_restore_globals)
 
 
 def check(cond, msg):
@@ -80,7 +108,7 @@ def check(cond, msg):
 def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True,
             sysproxies=None, stub_sysproxy=True):
     """隔离到临时目录，把所有外部副作用换成桩。返回 calls 列表。"""
-    tmp = pathlib.Path(tempfile.mkdtemp())
+    tmp = _tmpdir()
     pc.CFG_PATH = tmp / "nodes.json"
     pc.CFG_PATH.write_text(REAL_NODES)
     pc.RUNTIME = tmp
@@ -90,6 +118,13 @@ def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True,
     pc.LOG_PATH = tmp / "sing-box.log"
     pc.SYSPROXY_STATE = tmp / "sysproxy_backup.json"
     pc.API_SECRET_PATH = tmp / "api_secret"
+    # apply / wake / stats 的持久化路径也必须隔离，绝不能落到仓库的真实 runtime/。
+    pc.APPLIED_PATH = tmp / "applied.json"
+    pc.APPLIED_CONFIG_PATH = tmp / "applied-config.json"
+    pc.ROLLBACK_CONFIG_PATH = tmp / "rollback-config.json"
+    pc.APPLY_LOCK_PATH = tmp / "apply.lock"
+    pc.WAKE_PATH = tmp / "wake.json"
+    pc.STATS_PATH = tmp / "stats.json"
     pc.running_pid = lambda: None
     pc.listener_pids = lambda p: []
     pc.network_services = lambda: list(services)
@@ -99,7 +134,11 @@ def isolate(services=("Wi-Fi", "Belkin USB-C LAN"), dns=None, stub_dns=True,
 
     calls = []
     pc.start_core = lambda cfg, quiet=False: calls.append("start_core")
-    pc.stop_core = lambda quiet=False, clear_active=True: calls.append("stop_core")
+    def fake_stop(quiet=False, clear_active=True, strict=True):
+        calls.append("stop_core")
+        return True
+
+    pc.stop_core = fake_stop
     if stub_sysproxy:
         pc.sysproxy_on = lambda cfg: calls.append("sysproxy_on")
         pc.sysproxy_off = lambda quiet=False: calls.append("sysproxy_off")
@@ -586,7 +625,7 @@ real_euid = os.geteuid()
 pc.invoking_user = lambda: (4242, 20)          # 模拟 SUDO_UID 指向另一个用户
 chowned = []
 pc_os_chown = os.chown
-os.chown = lambda path, uid, gid: chowned.append((str(path), uid, gid))
+os.chown = lambda path, uid, gid, **kw: chowned.append((str(path), uid, gid))
 try:
     out = pc.write_config(pc.load_cfg())
 finally:
@@ -598,7 +637,7 @@ check(all(c[1] == 4242 for c in chowned), "属主 uid 是发起命令的用户�
 check(pc.invoking_user() != (real_euid, os.getegid()) or True, "桩生效")
 pc.invoking_user = lambda: (os.geteuid(), os.getegid())
 chowned2 = []
-os.chown = lambda path, uid, gid: chowned2.append(path)
+os.chown = lambda path, uid, gid, **kw: chowned2.append(path)
 try:
     pc.api_secret()
 finally:
@@ -662,9 +701,13 @@ check(any(r.get("action") == "hijack-dns" for r in rules), "有 hijack-dns 规�
 tags = [r["outbound"] for r in rules if "outbound" in r]
 check("direct" in tags and "proxy" in tags, "直连与代理规则都存在")
 # 显式直连名单必须排在 reject 之前（否则用户放行的域名会被广告规则误杀）
-direct_i = next(i for i, r in enumerate(rules)
-                if r.get("outbound") == "direct" and pc.RS_DIRECT in (r.get("rule_set") or []))
-reject_i = next(i for i, r in enumerate(rules) if r.get("action") == "reject")
+direct_i = next((i for i, r in enumerate(rules)
+                 if r.get("outbound") == "direct" and pc.RS_DIRECT in (r.get("rule_set") or [])), None)
+reject_i = next((i for i, r in enumerate(rules) if r.get("action") == "reject"), None)
+check(direct_i is not None and reject_i is not None,
+      "规则里同时存在显式直连名单与 reject（缺任一都是规则生成回归）")
+if direct_i is None or reject_i is None:
+    direct_i, reject_i = 0, 0
 check(direct_i < reject_i, "显式直连名单排在 reject 之前")
 # 域名匹配辅助函数
 check(pc._domain_hit({"domain_suffix": [".opencode.ai"]}, "api.opencode.ai") != "", "domain_suffix 匹配子域")
@@ -691,6 +734,9 @@ check(cfg["client"]["proxy_domains"].count("example.com") == 1, "重复 allow �
 check(pc._norm_domain("  HTTPS://Example.COM:443/path?q=1  ") == "example.com", "去掉 scheme/端口/路径并小写")
 check(pc._norm_domain(".foo.bar.") == "foo.bar", "去掉前导与结尾的点")
 check(pc._norm_domain("user@host.tld") == "host.tld", "去掉 user@ 前缀")
+check(pc._norm_domain("*.example.com") == "", "拒绝通配符 *（内核不认）")
+check(pc._norm_domain("   ") == "", "拒绝空白域名")
+check(pc._norm_domain("bad domain.com") == "", "拒绝含空格的域名")
 
 
 print("\n[F23] stats 采样：历史裁剪、字节格式化、内核没跑时也留痕")
@@ -778,7 +824,8 @@ check(not pc._log_is_noise("dns: exchange failed for host. IN A: read tcp addr->
 
 # ---------------------------------------------------------------- rules update
 print("\n[rules] 直链已下架 → 回退 geo db 导出；gfw 不凭空生成")
-tmp_rules = pathlib.Path(tempfile.mkdtemp(prefix="pc-rules-"))
+tmp_rules = _tmpdir("pc-rules-")
+_saved_rules = (pc.CFG_PATH, pc.ASSETS, pc.sh)
 # 桩内核也要写进配置，否则 CI 上 core_path() 指向不存在的 bin/sing-box，
 # export 分支根本进不去（本地有二进制所以看不出来）。
 (tmp_rules / "nodes.json").write_text(
@@ -812,10 +859,11 @@ for tag in ("geosite-private", "geosite-cn", "geoip-cn", "geosite-category-ads-a
     p = tmp_rules / "srss" / f"{tag}.srs"
     check(p.exists() and p.read_bytes()[:4] == b"SRS\x02", f"rules update 回退导出 {tag}.srs")
 check(not (tmp_rules / "srss" / "geosite-gfw.srs").exists(), "gfw 缺失只提示、不创建")
+pc.CFG_PATH, pc.ASSETS, pc.sh = _saved_rules
 
 # ---------------------------------------------------------------- F26 backup/restore
 print("\n[F26] backup / restore")
-tmp_bk = pathlib.Path(tempfile.mkdtemp(prefix="pc-bk-"))
+tmp_bk = _tmpdir("pc-bk-")
 isolate()
 # restore 会把归档写回 ROOT/RUNTIME，测试必须把这两个根也指到临时目录，
 # 否则会覆盖真实的 nodes.json（踩过一次：测试把仓库里的 nodes.json 写成了 {}）
@@ -994,7 +1042,7 @@ check(_out[0]["type"] == "shadowsocks", "缺 PyYAML 时 ss 节点转出正确类
 
 # ---------------------------------------------------------------- 快照 / 回滚 / 升级
 print("\n[F29] 版本快照与回滚")
-_t29 = pathlib.Path(tempfile.mkdtemp())
+_t29 = _tmpdir()
 pc.ROOT = _t29
 pc.RUNTIME = _t29 / "runtime"
 pc.RUNTIME.mkdir()
@@ -1064,7 +1112,7 @@ check(pc._ver_newer("0.9.0", "0.10.0") is False, "按数字段比较（0.9 < 0.1
 check(pc._ver_newer("1.0.0", "0.99.99") is True, "主版本号优先")
 
 print("\n[F30] 升级流程与安全校验")
-_t30 = pathlib.Path(tempfile.mkdtemp())
+_t30 = _tmpdir()
 _repo = _t30 / "repo"
 _repo.mkdir()
 for n in ("subcmd.py", "watchdog.py", "monitor-vps.py", "urilib.py"):
@@ -1130,7 +1178,7 @@ with tarfile.open(_evil, "w:gz") as tf:
     info.size = len(data)
     import io as _io
     tf.addfile(info, _io.BytesIO(data))
-_work = pathlib.Path(tempfile.mkdtemp())
+_work = _tmpdir()
 try:
     with tarfile.open(_evil) as tf:
         bad = [m for m in tf.getmembers() if m.name.startswith("/") or ".." in pathlib.Path(m.name).parts]
@@ -1184,7 +1232,7 @@ def fake_gk_sh(cmd, timeout=30, check=False):
 
 
 pc.sh = fake_gk_sh
-_fake_core = pathlib.Path(tempfile.mkdtemp()) / "sing-box"
+_fake_core = _tmpdir() / "sing-box"
 _fake_core.write_bytes(b"\x7fELF")
 _gk["quarantined"], _gk["rejected"] = False, False
 check(pc.core_quarantined(_fake_core) is False, "没有 quarantine 属性 = 不隔离")
@@ -1227,6 +1275,7 @@ def _plan(hot=(), cold=(), baseline=False):
 
 # 内核没跑：只写配置，不报错（下次 up 自然生效）
 _written = []
+pc.check_rendered = lambda cfg: (True, "")
 pc.write_config = lambda cfg: _written.append(1)
 pc.running_pid = lambda: None
 code, text = _apply(["apply"])
@@ -1238,7 +1287,7 @@ pc.running_pid = lambda: 4242
 _restarts = []
 pc.diff_plan = lambda cfg: _plan(cold=["inbounds"])
 pc.check_rendered = lambda cfg: (False, "FATAL[0000] bad")
-pc.prepared_restart = lambda cfg, quiet=False, do_test=True: _restarts.append(1) or {"ok": True}
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True, **kw: _restarts.append(1) or {"ok": True}
 code, text = _apply(["apply", "--restart"])
 check(code == 1 and "配置校验失败（内核没动）" in text, "校验失败 → exit 1 并说明内核没动")
 check(_restarts == [], "校验失败时连重启都不尝试")
@@ -1278,27 +1327,27 @@ check(code == 3 and "需重启" in text, "--dry-run 报告计划，并以 exit 3
 check(_hot == [1], "--dry-run 不热应用")
 
 # 冷改动 + --restart：预检重启成功 → exit 0 并报停机时间
-pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True, **kw: {
     "ok": True, "state": "restarted", "downtime_ms": 120, "detail": ""}
 code, text = _apply(["apply", "--restart"])
 check(code == 0 and "停机 120 ms" in text, "带 --restart 的冷改动 → 重启并报告停机时间")
 
 # 新配置起不来但回滚成功：exit 4
-pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True, **kw: {
     "ok": False, "state": "rolled_back", "downtime_ms": 900,
     "detail": "新配置启动失败：boom\n  已回滚到旧配置并重新启动"}
 code, text = _apply(["apply", "--restart"])
 check(code == 4 and "已回滚到旧配置" in text, "新配置起不来 → exit 4 且说明已回滚")
 
-# 连回滚都失败：exit 1
-pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+# 连回滚都失败：exit 5（内核当前已停）
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True, **kw: {
     "ok": False, "state": "failed", "downtime_ms": 0, "detail": "回滚也失败"}
 code, text = _apply(["apply", "--restart"])
-check(code == 1 and "回滚也失败" in text, "连回滚都失败 → exit 1")
+check(code == 5 and "回滚也失败" in text, "连回滚都失败 → exit 5（内核已停）")
 
 # 没有应用快照（升级后第一次）：不许假装热生效
 pc.diff_plan = lambda cfg: _plan(baseline=True)
-pc.baseline_from_running = lambda cfg: None
+pc.baseline_from_running = lambda cfg, persist=True: None
 code, text = _apply(["apply"])
 check(code == 3 and "重启一次建立基线" in text, "缺快照 → exit 3，只要求重启一次建基线")
 
@@ -1340,7 +1389,8 @@ with contextlib.redirect_stdout(_so):
 _j = json.loads(_so.getvalue().strip().splitlines()[-1])
 check(_j["ok"] is True and _j["action"] == "direct_domains" and _j["changed"] == ["direct.example"],
       "deny --json 的既有契约没变")
-check(_j.get("hot") == ["pc-direct-domains"] and _j.get("needs_restart") == [],
+check(_j.get("hot") is True and _j.get("needs_restart") is False
+      and _j.get("hot_tags") == ["pc-direct-domains"] and _j.get("cold_keys") == [],
       "--json 额外给出热生效结果与待重启项")
 
 # 需要重启时 --json 必须带上 needs_restart，App 才能提示"有改动待重启"
@@ -1352,13 +1402,79 @@ _so = io.StringIO()
 with contextlib.redirect_stdout(_so):
     pc.cmd_allow(pc.build_parser().parse_args(["allow", "second.example", "--json"]))
 _j = json.loads(_so.getvalue().strip().splitlines()[-1])
-check(_j.get("needs_restart") == ["log"], "有冷改动时 --json 带上 needs_restart")
+check(_j.get("needs_restart") is True and _j.get("cold_keys") == ["log"]
+      and _j.get("hot") is False, "有冷改动时 --json 带上 needs_restart / cold_keys")
 (pc.running_pid, pc.diff_plan, pc.hot_apply, pc.patch_applied,
  pc.check_rendered, pc.write_config, pc.live_active, pc.ensure_rule_files) = _saved_dom
 
+print("\n[F34b] allow 集成：真实 diff_plan + hot_apply，改完名单后 diff 变空")
+_saved_integration = (pc.validate_ruleset_file, pc.wait_ruleset_reload)
+isolate()
+pc.running_pid = lambda: 4242
+pc.check_rendered = lambda cfg: (True, "")
+pc.live_active = lambda cfg=None: "sample-hy2"
+pc.validate_ruleset_file = lambda cfg, tag, text: (True, "")
+pc.wait_ruleset_reload = lambda tags, offset, timeout=0.8: {}
+pc.write_config(pc.load_cfg())
+pc.record_applied(pc.load_cfg())
+before_rules = pc.ruleset_path(pc.RS_PROXY).read_text()
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    pc.cmd_allow(pc.build_parser().parse_args(["allow", "integ.example"]))
+check("integ.example" in pc.ruleset_path(pc.RS_PROXY).read_text(),
+      "allow 真的写进了运行时规则集")
+check(pc.ruleset_path(pc.RS_PROXY).read_text() != before_rules, "规则集内容确实变了")
+check(pc.diff_plan(pc.load_cfg())["hot"] == [], "真实 diff_plan 在 hot_apply 后变空")
+check(pc.diff_plan(pc.load_cfg())["cold"] == [], "名单改动不产生冷改动")
+pc.validate_ruleset_file, pc.wait_ruleset_reload = _saved_integration
+
+print("\n[F34c] allow/deny 应用失败：JSON ok=false 且用退出码说话")
+for _code in (1, 4):
+    isolate()
+    pc.check_rendered = lambda cfg: (True, "")
+    pc._apply_core = lambda *a, **k: _code
+    _buf = io.StringIO()
+    _rc = 0
+    with contextlib.redirect_stdout(_buf):
+        try:
+            pc.cmd_allow(pc.build_parser().parse_args(["allow", "fail.example", "--json"]))
+        except SystemExit as e:
+            _rc = e.code if isinstance(e.code, int) else 0
+    _j = json.loads(_buf.getvalue().strip().splitlines()[-1])
+    check(_j["ok"] is False and _j["code"] == _code and _rc == _code,
+          f"_apply_core 返回 {_code} → JSON ok=false、进程 exit {_code}")
+
+print("\n[F34d] route clear：真实 removed 列表；空名单 no-op 不写盘")
+isolate()
+_cfg = pc.load_cfg()
+_cfg["client"]["proxy_domains"] = ["a.example", "b.example"]
+_cfg["client"]["direct_domains"] = ["c.example"]
+pc.save_cfg(_cfg)
+pc._after_domain_change = lambda args, cfg: {
+    "ok": True, "hot": False, "needs_restart": False, "hot_tags": [], "cold_keys": [],
+    "restarted": False, "detail": "", "code": 0}
+_saves = []
+_real_save = pc.save_cfg
+pc.save_cfg = lambda cfg: (_saves.append(1), _real_save(cfg))[1]
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    pc.cmd_route(pc.build_parser().parse_args(["route", "clear", "--json"]))
+_j = json.loads(_buf.getvalue().strip().splitlines()[-1])
+check(sorted(_j["removed"]) == ["a.example", "b.example", "c.example"],
+      "route clear 的 removed 是真实清掉的名单")
+check(_j["hot"] is False and _j["needs_restart"] is False, "route clear 的空结果字段是布尔")
+_before_saves = len(_saves)
+_buf = io.StringIO()
+with contextlib.redirect_stdout(_buf):
+    pc.cmd_route(pc.build_parser().parse_args(["route", "clear", "--json"]))
+_j = json.loads(_buf.getvalue().strip().splitlines()[-1])
+check(_j["removed"] == [] and len(_saves) == _before_saves,
+      "名单已空时 no-op：removed=[] 且不 save_cfg")
+pc.save_cfg = _real_save
+
 # ---------------------------------------------------------------- 日志体积上限 / 唤醒自愈
 print("\n日志体积上限")
-_trim_tmp = pathlib.Path(tempfile.mkdtemp())
+_trim_tmp = _tmpdir()
 pc.RUNTIME = _trim_tmp
 pc.LOG_PATH = _trim_tmp / "sing-box.log"
 pc.WAKE_PATH = _trim_tmp / "wake.json"
@@ -1410,12 +1526,14 @@ class _FakeLock:
 pc._ApplyLock = _FakeLock
 
 
-def _fake_restart(cfg, quiet=False, do_test=True):
+def _fake_restart(cfg, quiet=False, do_test=True, **kw):
     _restarts.append(1)
     return {"ok": True, "state": "restarted", "downtime_ms": 321, "detail": "内核已重启"}
 
 
 pc.prepared_restart = _fake_restart
+_real_sleep = pc.time.sleep
+pc.time.sleep = lambda *a, **k: None
 pc.WAKE_PATH.unlink(missing_ok=True)
 
 
@@ -1455,22 +1573,29 @@ check("不足" in _res["skipped"], "节流时也说明原因")
 
 # 重启失败 → 如实报，不谎报 reloaded
 pc.WAKE_PATH.unlink(missing_ok=True)
-pc.prepared_restart = lambda cfg, quiet=False, do_test=True: {
+pc.prepared_restart = lambda cfg, quiet=False, do_test=True, **kw: {
     "ok": False, "state": "failed", "detail": "（测试）新配置起不来"}
 _res = _wake("--gap", "600", "--restart-if-unhealthy")
 check(_res["reloaded"] is False and "起不来" in _res["skipped"], "重启失败时 reloaded=false + 真实原因")
 pc.prepared_restart = _fake_restart
 
-# 前置条件不满足时一次都不碰内核
+# 上次失败留下 needs_recovery：下一次带开关时先尝试恢复启动
 pc.running_pid = lambda: None
 _res = _wake("--restart-if-unhealthy")
-check(_res["reloaded"] is False and _res["core"] is False and len(_restarts) == 1,
-      "内核没跑时不尝试重启")
+check(_res["reloaded"] is True and _res["core"] is False and len(_restarts) == 2,
+      "上次失败留下 needs_recovery → 下一次唤醒直接恢复启动")
+_state = json.loads(pc.WAKE_PATH.read_text())
+check("needs_recovery" not in _state, "恢复成功后清掉 needs_recovery")
+_res = _wake("--restart-if-unhealthy")
+check(_res["reloaded"] is False and _res["core"] is False and len(_restarts) == 2,
+      "没有可恢复标记且内核没跑时，不尝试重启")
 pc.running_pid = lambda: 4242
 _res = _wake("--no-reload", "--restart-if-unhealthy")
-check(_res["reloaded"] is False and len(_restarts) == 1, "--no-reload 只压日志、不碰内核")
+check(_res["reloaded"] is False and len(_restarts) == 2, "--no-reload 只压日志、不碰内核")
 pc.running_pid, pc.eff_api_port, pc.delay_test, pc.prepared_restart, pc._ApplyLock = _saved_wake
+pc.time.sleep = _real_sleep
 
+_restore_globals()
 print()
 if FAILS:
     print(f"✘ {len(FAILS)} 项失败")

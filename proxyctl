@@ -1565,12 +1565,23 @@ def diff_plan(cfg):
     plan["cold"] = [{"key": k, "label": APPLY_LABELS.get(k, k)}
                     for k, _label in COLD_SECTIONS
                     if _plan_section(old, k) != _plan_section(new, k)]
-    # 兜底：老版本升级后新增/改名的顶层段不在 COLD_SECTIONS 里，不比对就会
-    # 出现「配置明明变了、apply 却说已是最新」。宁可多报一次重启，不能漏。
-    known = {k for k, _label in COLD_SECTIONS}
-    extra_old = {k: v for k, v in old.items() if k not in known}
-    extra_new = {k: v for k, v in new.items() if k not in known}
-    if canon(extra_old) != canon(extra_new):
+    # 兜底：老版本升级后新增/改名的顶层段或未列出的子字段不在 COLD_SECTIONS 里，
+    # 不比对就会出现「配置明明变了、apply 却说已是最新」。按点号路径剥离已覆盖项后再比。
+    def _uncovered(conf):
+        rem = copy.deepcopy(conf) if isinstance(conf, dict) else {}
+        for k, _label in COLD_SECTIONS:
+            parts = k.split(".")
+            cur = rem
+            for p in parts[:-1]:
+                if not isinstance(cur, dict) or p not in cur:
+                    cur = None
+                    break
+                cur = cur[p]
+            if isinstance(cur, dict):
+                cur.pop(parts[-1], None)
+        return rem
+
+    if canon(_uncovered(old)) != canon(_uncovered(new)):
         plan["cold"].append({"key": "other", "label": "其他配置"})
     shas = {tag: sha256_text(t) for tag, (_p, t) in render_rule_files(cfg).items()}
     prev = applied.get("rulesets") or {}

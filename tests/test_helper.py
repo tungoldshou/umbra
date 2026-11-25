@@ -8,6 +8,7 @@
 跑法：
   python3 tests/test_helper.py
 """
+import atexit
 import fcntl
 import importlib.util
 import io
@@ -28,6 +29,7 @@ from importlib.machinery import SourceFileLoader
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 loader = SourceFileLoader("hd", str(ROOT / "helperd.py"))
 spec = importlib.util.spec_from_loader("hd", loader)
@@ -44,6 +46,9 @@ def check(cond, msg):
     else:
         print(f"  ✘ {msg}")
         FAILS.append(msg)
+
+
+check(hd.VERSION == "0.3.6", "helperd VERSION 与 proxyctl 0.3.6 同步")
 
 
 def capture(fn, *a, **kw):
@@ -92,10 +97,14 @@ if m == "work":
 if m == "fail":
     sys.stderr.write("boom\n")
     sys.exit(3)
+if m == "fail4":
+    sys.stderr.write("boom4\n")
+    sys.exit(4)
 print("fake ok " + " ".join(sys.argv[1:]))
 '''
 
 TMP = pathlib.Path(tempfile.mkdtemp(prefix="proxyctl-helper-test."))
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 
 
 def sandbox():
@@ -560,8 +569,19 @@ check(pathlib.Path(rec["cwd"]).resolve() == hd.ROOT.resolve(), "cwd = 程序目�
 set_mode("fail")
 with Server():
     r = call({"v": 1, "cmd": "down", "args": []})
-check(r.get("ok") is True and r.get("code") == 3, "proxyctl 非 0 退出 → ok=true + 真实退出码")
+check(r.get("ok") is False and r.get("code") == 3,
+      "proxyctl 非 0 退出 → ok=false + 真实退出码")
 check("boom" in (r.get("err") or ""), "stderr 原样带回")
+with Server():
+    r = call({"v": 1, "cmd": "doctor", "args": ["--fix"]})
+check(r.get("ok") is True and r.get("code") == 3,
+      "doctor 非 0 退出仍 ok=true（诊断结果本身是有效输出）")
+set_mode("fail4")
+with Server():
+    r = call({"v": 1, "cmd": "restart", "args": []})
+check(r.get("ok") is False and r.get("code") == 4,
+      "restart rc=4 → ok=false + code=4（内核已停的契约）")
+check("boom4" in (r.get("err") or ""), "restart 失败 stderr 原样带回")
 set_mode("ok")
 
 print("\n[F14] 收尾：属主是 root 的文件交还发起者（含符号链接提权防护）")
