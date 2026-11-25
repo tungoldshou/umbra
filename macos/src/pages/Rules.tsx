@@ -91,20 +91,51 @@ export function RulesPage() {
     setBusy(`${kind}:${action}:${trimmed.join(",")}`);
     try {
       const result = await backend.setRoute(kind, action, trimmed);
-      const changed = result.changed.length + result.removed.length;
-      // 名单改动现在是真热生效（写运行时规则集，内核 fswatch 换载），别再提示「请重启」
-      const live = result.hot ? "（已生效，内核没重启）" : "";
+      if (!result.ok) {
+        toastError({
+          code: "route_failed",
+          message: result.detail.trim() || "修改分流规则失败",
+          hint: "看「日志」页的报错，或检查 nodes.json 是否可写",
+        });
+        return;
+      }
+      const count =
+        action === "add"
+          ? result.changed.length
+          : action === "remove"
+            ? result.removed.length || result.changed.length
+            : result.removed.length;
+      // 三种真实结局分开说：热生效 / 已写盘但要重启 / 内核没跑只写了盘。
+      // changed 为 0 时没有实际动作，不加任何「已生效」尾巴。
+      const tail =
+        count === 0
+          ? ""
+          : result.hot
+            ? "（已生效，内核没重启）"
+            : result.needs_restart
+              ? "（已写入，另有改动待重启）"
+              : "（内核未运行，下次启动生效）";
       if (action === "add") {
-        toastOk(changed > 0 ? `已加入${KIND_LABEL[kind]}列表${live}` : "域名已在列表中", trimmed.join("、"));
-        if (kind === "proxy") setProxyDraft("");
-        else setDirectDraft("");
+        if (result.changed.length > 0) {
+          toastOk(`已加入${KIND_LABEL[kind]}列表${tail}`, result.changed.join("、"));
+          if (kind === "proxy") setProxyDraft("");
+          else setDirectDraft("");
+        } else {
+          toastInfo("域名已在列表中", trimmed.join("、"));
+        }
       } else if (action === "remove") {
-        toastOk(`已从${KIND_LABEL[kind]}列表移除${live}`, trimmed.join("、"));
+        if (count > 0) {
+          toastOk(`已从${KIND_LABEL[kind]}列表移除${tail}`, result.removed.join("、") || trimmed.join("、"));
+        } else {
+          toastInfo("名单里没有这些域名", trimmed.join("、"));
+        }
+      } else if (count > 0) {
+        toastOk(`已清空${KIND_LABEL[kind]}列表${tail}`, `${count} 个域名`);
       } else {
-        toastOk(`已清空${KIND_LABEL[kind]}列表${live}`, `${result.removed.length} 个域名`);
+        toastInfo("分流名单本就为空", "没有需要清空的域名");
       }
       if (result.needs_restart) {
-        toastInfo("另外还有改动需要重启内核", "设置页 →「重启内核」");
+        toastInfo("另有改动需要重启内核才生效", "设置页 →「重启内核」");
       }
       await load();
     } catch (error) {

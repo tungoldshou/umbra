@@ -15,6 +15,7 @@
 sudo proxyctl up --tun     # 开：全局接管 + DNS 指向 TUN
 sudo proxyctl down         # 关：还原 DNS → 停内核 → 清 TUN 标记
 sudo proxyctl restart --no-tun   # 退出 TUN 但仍要用代理：还原 DNS → 内核重启成系统代理模式
+sudo proxyctl restart --tun      # 反向：从系统代理模式切进 TUN（同样走预检 + 失败回滚）
 proxyctl status            # 看状态（普通用户即可）
 proxyctl dns state         # 每张网卡的 DNS 现状
 sudo proxyctl dns off      # 只救 DNS（TUN 异常时的急救）
@@ -27,7 +28,13 @@ proxyctl apply             # 应用配置：能热的真热（名单/规则集/�
 `runtime/rulesets/pc-*.json` 里，写盘就被内核的 fswatch 换载，TUN 模式下同样**不需要 sudo**。
 手工编辑 nodes.json 的 `client` 段之后跑 `proxyctl apply`：能热的当场热，剩下的告诉你
 「必须重启」（退出码 3）；要**重建 utun**（改 TUN 地址/MTU/`tun.enabled`）就得
-`sudo proxyctl restart`（或 `sudo proxyctl apply --restart`）。
+`sudo proxyctl restart`（或 `sudo proxyctl apply --restart`）。`restart --tun` / `--no-tun`
+不是"绕过预检直接重启"：参数会合进内存里的配置，仍旧先 `sing-box check`、再最短空窗重启，
+失败自动回滚，并且 `--port` / `--api-port` / `--node` 也走同一条路径。
+
+`apply` / `restart` 的退出码是同一套契约：`0` 全部生效；`3` 热的部分已生效或 dry-run 检出
+待重启（`restart` 不会返回 3，它总是尝试重启）；`1` 零停机失败（校验没过 / 非 root / 内核拒收，
+什么都没动）；`4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `sudo proxyctl up`）。
 
 ## 重启之后
 
@@ -294,13 +301,15 @@ DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to int
 3,742 条报错有 3,714 条（99.3%）落在睡眠/唤醒前后 90 秒内 —— 内核没坏，这是 macOS 的省电路径，
 不是代理故障。
 
-处置分两层（0.3.3）：
+处置分两层（0.3.6）：
 
 1. **内核层 `proxyctl wake`**：默认只把日志压回 `client.log_max_mb`（默认 8MB）—— 内核没有
    「重建 outbound」这类接口，所以**不假装**重载传输层。加 `--restart-if-unhealthy` 时先测一次
-   延迟，确实不通才走预检重启（新配置起不来会自动回滚旧配置），成功时日志里留
-   `--- wake <时间>：睡了 Ns，延迟不通，已预检重启内核 ---`。20s 内重复唤醒只做一次
-   （DarkWake 会连着来），结果写 `runtime/wake.json`。
+   延迟，失败后隔 2s 复测；**两次都不通**才走预检重启（新配置起不来会自动回滚旧配置），成功时
+   日志里留 `--- wake <时间>：睡了 Ns，延迟不通，已预检重启内核 ---`。20s 内重复唤醒只做一次
+   （DarkWake 会连着来），结果写 `runtime/wake.json`。若重启失败且内核已停，`wake.json` 记
+   `needs_recovery: true`；下次 `wake --restart-if-unhealthy` 发现没有 pid 且带这个标记时，
+   会先尝试恢复启动，而不是一直拿"延迟不通"去测一个根本没跑的内核。
 2. **客户端层 `macos/src-tauri/src/power.rs`**：1s 心跳比对墙钟（睡着时 `Instant` 停走、
    `SystemTime` 照走），跳变 ≥5s 判定刚睡醒 → 调 `proxyctl wake` → 推 `power` 事件弹
    「已从睡眠恢复」。刻意不用 NSWorkspace/IOKit：不加新依赖、不写 unsafe，也不需要 root。

@@ -56,7 +56,7 @@ from pathlib import Path
 # 与 proxyctl 的 VERSION 同步：安装时写进 state，用来判断"助手是不是这套程序的"。
 # 0.3.4：restart 多放行 --no-tun（界面关掉 TUN 开关用）。**必须在旧助手重装/重启后
 # 才生效** —— 白名单是进程内存里的常量，光改文件不会热更新。
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 
 # 代码目录：helperd.py 与 proxyctl 永远在同一层，所以从这里反推即可。
 #
@@ -458,9 +458,19 @@ def run_command(argv, peer_uid, peer_gid, timeout=None):
         # 代码副本被换过/权限不对：拒绝执行，而不是"照跑但心里没底"。
         raise SpawnError(f"proxyctl 代码副本不可信：{script}（属主须为 root，且不可组/他人写）")
     full = [_python_bin(), str(script)] + list(argv)
+    env = _child_env(peer_uid, peer_gid)
+    # 受信任的内核二进制：与 proxyctl:core_path() 的约定一致，只在 root 身份下
+    # 指向 root:wheel、0755、非符号链接的副本；校验不过就不设，让 proxyctl 自己回退。
+    trusted_core = CODE_INSTALL_DIR / "bin" / "sing-box"
+    try:
+        if (trusted_core.is_file() and not trusted_core.is_symlink()
+                and _trusted_bin(trusted_core)):
+            env["PROXYCTL_TRUSTED_CORE"] = str(trusted_core)
+    except OSError:
+        pass
     t0 = time.monotonic()
     try:
-        p = subprocess.Popen(full, cwd=str(data_root()), env=_child_env(peer_uid, peer_gid),
+        p = subprocess.Popen(full, cwd=str(data_root()), env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8",
                              errors="replace", start_new_session=True)
@@ -626,7 +636,10 @@ def process_request(raw, peer_uid, peer_gid):
             if rc is None:
                 resp = _fail(E_TIMEOUT, _fail_text(E_TIMEOUT) + f"：{cmd}")
             else:
-                resp = {"ok": True, "code": rc, "out": o, "err": e, "ms": ms}
+                # doctor 的"检出问题"本身是成功执行（rc 非零只表示有毛病可修）；
+                # 其余命令（up/down/restart/dns/repair）rc 非零就是真的失败。
+                resp = {"ok": (cmd == "doctor" or rc == 0), "code": rc,
+                        "out": o, "err": e, "ms": ms}
     finally:
         try:
             os.close(lock)            # close 即释放 flock
@@ -985,11 +998,23 @@ def _install_code():
             shutil.copy2(tpl, dst)
             os.chown(dst, 0, 0)
             os.chmod(dst, 0o644)
+        # 内核二进制也放进受信任目录：root 启动/重启时用这份 root:wheel 0755 的
+        # 副本（proxyctl 通过 PROXYCTL_TRUSTED_CORE 拿到），不再执行用户目录里
+        # 可被替换的 bin/sing-box。没有这个文件就跳过（用户可能用系统 sing-box）。
+        core_src = CODE_DIR / "bin" / "sing-box"
+        if core_src.is_file():
+            core_dst = tmp / "bin" / "sing-box"
+            core_dst.parent.mkdir(mode=0o755)
+            shutil.copy2(core_src, core_dst)
+            os.chown(core_dst, 0, 0)
+            os.chmod(core_dst, 0o755)
         for dirpath, _dirnames, filenames in os.walk(tmp):
             os.chown(dirpath, 0, 0)
             os.chmod(dirpath, 0o755)
             for f in filenames:
-                os.chmod(os.path.join(dirpath, f), 0o755 if f == "proxyctl" else 0o644)
+                # sing-box 必须保持可执行；其余按"只有主程序可执行"收敛权限。
+                os.chmod(os.path.join(dirpath, f),
+                         0o755 if f in ("proxyctl", "sing-box") else 0o644)
     except (OSError, RuntimeError):
         shutil.rmtree(tmp, ignore_errors=True)
         raise

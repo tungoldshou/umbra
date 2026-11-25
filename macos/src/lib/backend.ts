@@ -72,10 +72,10 @@ export const backend = {
       ? mock.setRoute(kind, action, domains)
       : invoke<RouteChange>("set_route", { kind, action, domains }),
 
-  // 应用配置：能热的当场热（改运行时规则集 / 切节点），要重启的如实回 needs_restart。
-  // 想真重启就传 true —— 那会走 `apply --restart`（TUN 模式下可能因权限不足返回原因）。
-  applyConfig: (restart = false): Promise<ApplyResult> =>
-    USE_MOCK ? mock.applyConfig(restart) : invoke<ApplyResult>("apply_config", { restart }),
+  // 应用配置：只跑用户级 `apply --json`，能热的当场热，要重启的如实回 needs_restart。
+  // 需要真重启请用「重启内核」按钮（privileged restart，走特权助手）。
+  applyConfig: (): Promise<ApplyResult> =>
+    USE_MOCK ? mock.applyConfig() : invoke<ApplyResult>("apply_config"),
 
   explain: (domain: string): Promise<ExplainResult[]> =>
     USE_MOCK ? mock.explain(domain) : invoke<ExplainResult[]>("explain", { domain }),

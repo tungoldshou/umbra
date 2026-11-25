@@ -42,6 +42,22 @@ export interface SysProxyState {
   port: number;
 }
 
+/**
+ * 内核实际应用过的配置快照（`status --json` 的 `applied`）。
+ * 内核没在跑时整个字段是 null。
+ */
+export interface AppliedStatus {
+  at: string | null;
+  pid: number | null;
+  core_version: string;
+  /** 必须重启才能生效的段 */
+  cold: ColdChange[];
+  /** 运行中的规则集与期望内容不一致的项 */
+  drift: string[];
+  /** 还没有应用快照，需要重启一次建立基线 */
+  baseline: boolean;
+}
+
 export interface Snapshot {
   running: boolean;
   pid: number | null;
@@ -62,6 +78,8 @@ export interface Snapshot {
   version: string;
   core_version: string;
   helper: HelperState;
+  /** 内核实际应用过的配置；内核没在跑时为 null */
+  applied?: AppliedStatus | null;
   updated_at: number;
 }
 
@@ -130,10 +148,20 @@ export interface RouteChange {
   changed: string[];
   unchanged: string[];
   removed: string[];
-  /** 名单改动已经热生效（内核没重启）；老版本 CLI 不返回这个字段 */
-  hot?: boolean;
+  /** 名单改动已经热生效（内核没重启） */
+  hot: boolean;
   /** 同时还有别的改动必须重启才生效 */
-  needs_restart?: boolean;
+  needs_restart: boolean;
+  /** 已经热生效的 tag：pc-proxy-domains / pc-direct-domains / active */
+  hot_tags: string[];
+  /** 必须重启才生效的稳定 key：log / dns / outbounds … */
+  cold_keys: string[];
+  /** 这次操作里内核有没有真的重启过 */
+  restarted: boolean;
+  /** 失败原因或补充说明；成功时通常为空串 */
+  detail: string;
+  /** CLI 退出码：0/3 成功，1/4/5 失败 */
+  code: number;
 }
 
 export interface ExplainResult {
@@ -217,12 +245,20 @@ export interface ColdChange {
  */
 export interface ApplyResult {
   ok: boolean;
+  /** ok / needs_restart / dry_run / not_running / error / root / port / rolled_back / failed */
+  state: string;
+  /** CLI 退出码（0/1/3/4/5） */
+  code: number;
+  /** 这次有没有把配置写到磁盘 */
+  written: boolean;
   pid: number | null;
   /** 已热生效项："pc-proxy-domains" / "pc-direct-domains" / "active" */
   applied: string[];
   hot: boolean;
   needs_restart: boolean;
   cold: ColdChange[];
+  /** cold 的稳定 key 列表 */
+  cold_keys: string[];
   restarted: boolean;
   downtime_ms: number | null;
   active: string | null;
@@ -239,11 +275,11 @@ export interface AppError {
 export interface WakeOutcome {
   /** 这次睡了多久（秒）。 */
   slept: number;
-  /** 配置有没有真的热重载（false = 内核没跑 / 配置坏了 / 被节流）。 */
+  /** 内核有没有被预检重启（只可能来自 CLI `--restart-if-unhealthy`）。 */
   reloaded: boolean;
   /** 被丢掉的日志字节数。 */
   trimmed: number;
-  /** 跳过重载的原因；成功时为空串。 */
+  /** 没动内核的原因；有实际动作时为空串。 */
   skipped: string;
   /** 出错信息；正常时为空串。 */
   error: string;

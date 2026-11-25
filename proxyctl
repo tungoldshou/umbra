@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
 import hashlib
 import ipaddress
@@ -48,6 +49,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -92,7 +94,14 @@ if not sys.stdout.isatty():
     C_OK = C_WARN = C_ERR = C_DIM = C_R = ""
 
 
+# >0 时不往 stdout 打任何人类可读内容。apply --json --restart 会临时置位：
+# App 只解析 stdout 的 JSON，中间夹一行「✓ 系统代理已指向…」就会解析失败。
+_QUIET = 0
+
+
 def out(msg=""):
+    if _QUIET:
+        return
     print(msg, flush=True)
 
 
@@ -105,6 +114,10 @@ def warn(msg):
 
 
 def err(msg):
+    if _QUIET:
+        # 错误不能被静默吞掉，但也不能污染 stdout 的 JSON：改走 stderr。
+        print(msg, file=sys.stderr, flush=True)
+        return
     out(f"{C_ERR}✘{C_R} {msg}")
 
 
@@ -295,38 +308,97 @@ def invoking_user():
     return os.geteuid(), os.getegid()
 
 
+def _no_symlink(path, what="路径"):
+    """拒绝符号链接文件本身与它的**直接父目录**。
+
+    root 写盘时这是信任边界：把 runtime/config.json 换成指向 /etc/sudoers 的符号
+    链接，随后的 O_TRUNC 或 chown 就会改到 root 文件。只查直接父目录（不递归整条
+    链）：macOS 的 /var 本身就是符号链接，递归会误伤所有正常路径。
+    """
+    p = Path(path)
+    for cand in (p, p.parent):
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise PermissionError(f"{what}不可访问：{cand}（{e}）") from e
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"拒绝写入符号链接{what}：{cand}")
+    return p
+
+
 def handback(path):
     """root 写的文件交还给发起命令的用户。失败静默：属主不对顶多多一次告警，
-    不能让它打断启动。"""
+    不能让它打断启动。
+
+    只交接**普通文件/目录**、且普通文件的硬链接数为 1、并使用
+    follow_symlinks=False：否则一个指向 /etc/sudoers 的符号链接（或预埋的硬链接）
+    会让这次 chown 把 root 文件交给普通用户 —— 这就是本地提权。
+    """
     uid, gid = invoking_user()
     if uid == os.geteuid():
         return
+    p = Path(path)
     try:
-        os.chown(path, uid, gid)
+        st = os.lstat(p)
     except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if stat.S_ISREG(st.st_mode):
+        if st.st_nlink != 1:
+            return
+    elif not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        os.chown(p, uid, gid, follow_symlinks=False)
+    except (OSError, NotImplementedError):
         pass
 
 
 def secure_write(path, text, mode=0o600):
-    """写文件并强制收紧权限。
+    """原子写入并强制收紧权限（同目录临时文件 + fsync + os.replace）。
 
-    必须先 chmod 再写入（或用 0600 新建）：否则在 umask 022 下，
-    文件从创建到 chmod 之间有一个可被其他用户读到的窗口期。
+    为什么不再直接 open(O_TRUNC)：目标是符号链接时，O_TRUNC 会**穿过**链接截断
+    目标文件；root 身份下这等于任意文件覆写。临时文件用 O_CREAT|O_EXCL|O_NOFOLLOW
+    创建（名字里带随机串），原子替换只发生在同目录内。
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handback(path.parent)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    p = _no_symlink(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    handback(p.parent)
+    tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(str(tmp), flags, mode)
     try:
+        os.fchmod(fd, mode)
         os.write(fd, text.encode())
-    finally:
-        os.close(fd)
+        os.fsync(fd)
+    except BaseException:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    os.close(fd)
     try:
-        os.chmod(path, mode)   # 已存在的文件 open 不会改 mode，显式收一次
+        os.replace(str(tmp), str(p))
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(p, mode)   # 已存在的文件 open 不会改 mode，显式收一次
     except OSError:
         pass
-    handback(path)
-    return path
+    handback(p)
+    return p
 
 
 def api_secret(create=True):
@@ -659,29 +731,43 @@ def write_rule_files(cfg, force=False):
 
 
 def atomic_write(path, text, mode=0o600):
-    """原子替换写入（同目录临时文件 + os.replace）。
+    """原子替换写入（同目录临时文件 + fsync + os.replace）。
 
     sing-box 监听的是规则集文件的**父目录**，临时文件 + rename 一样能触发重载
     （实测），而且半截内容永远不会被读到 —— 直接 open(w) 截断再写会有一个
     内核读到空文件的窗口，空的 source 规则集会解析失败。
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handback(path.parent)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    p = _no_symlink(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    handback(p.parent)
+    tmp = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(str(tmp), flags, mode)
     try:
         os.write(fd, text.encode())
         os.fchmod(fd, mode)
-    finally:
-        os.close(fd)
-    try:
-        os.replace(str(tmp), str(path))
-    except OSError:
-        tmp.unlink(missing_ok=True)
+        os.fsync(fd)        # rename 之前落盘：崩溃后不会留下 0 字节的规则集
+    except BaseException:
+        try:
+            os.close(fd)
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
         raise
-    handback(path)
-    return path
+    os.close(fd)
+    try:
+        os.replace(str(tmp), str(p))
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    handback(p)
+    return p
 
 
 def render_dns(cfg, nodes):
@@ -900,11 +986,57 @@ def render_config(cfg):
     return conf
 
 
+TRUSTED_CORE_ENV = "PROXYCTL_TRUSTED_CORE"
+_CORE_PATH_WARNED = False
+
+
 def core_path(cfg=None):
+    """内核二进制路径。
+
+    以 root 运行时，nodes.json 的 core.path 是**用户可写**的 —— 信任它等于
+    「改一行 nodes.json 就让 root 执行任意程序」。特权助手会通过
+    PROXYCTL_TRUSTED_CORE 指一份 root 拥有、组/他人不可写、非符号链接的副本；
+    root 下必须用它，不满足就拒绝启动。没有这个变量（用户手工 sudo 调试、
+    单测）时保持原行为，仅在 root 且 core.path 是符号链接时提示一次。
+    """
+    global _CORE_PATH_WARNED
+    trusted = os.environ.get(TRUSTED_CORE_ENV)
+    if trusted and os.geteuid() == 0:
+        p = Path(trusted)
+        why = ""
+        try:
+            st = os.lstat(p)
+        except OSError as e:
+            die(f"受信内核不可用：{p}（{e}）\n"
+                f"  这是特权助手传入的路径；请重装助手：sudo proxyctl helper install")
+        if stat.S_ISLNK(st.st_mode):
+            why = "是符号链接"
+        elif not stat.S_ISREG(st.st_mode):
+            why = "不是普通文件"
+        elif st.st_uid != 0:
+            why = f"属主不是 root（uid={st.st_uid}）"
+        elif st.st_mode & 0o022:
+            why = f"权限 {st.st_mode & 0o777:03o} 允许组/他人写"
+        elif not os.access(p, os.X_OK):
+            why = "不可执行"
+        if why:
+            die(f"受信内核不可信：{p}（{why}）\n"
+                f"  拒绝以 root 执行用户可篡改的程序；请重装助手："
+                f"sudo proxyctl helper install")
+        return p
     cfg = cfg or load_cfg()
     p = Path(cfg["core"]["path"])
     if not p.is_absolute():
         p = ROOT / p
+    if os.geteuid() == 0 and not _CORE_PATH_WARNED:
+        try:
+            if stat.S_ISLNK(os.lstat(p).st_mode):
+                _CORE_PATH_WARNED = True
+                warn(f"core.path 是符号链接：{p} → {os.path.realpath(p)}\n"
+                     "  root 下这会信任 nodes.json 指向的任何程序；"
+                     "建议用 proxyctl helper install 走受信副本")
+        except OSError:
+            pass
     return p
 
 
@@ -1088,11 +1220,22 @@ def reload_effect_mismatch(cfg, api_port=None):
     """
     want = {n["name"] for n in enabled_nodes(cfg)}
     stale = {n["name"] for n in cfg["nodes"] if n.get("disabled")}
-    try:
-        proxies = set((api_get("/proxies", api_port=api_port, timeout=6) or {})
-                      .get("proxies") or {})
-    except Exception as e:  # noqa: BLE001
-        return f"读不到 /proxies：{e}"
+    # 刚启动/刚热重载的头几百毫秒，API 可能还没就绪或正忙。一次失败就判定
+    # "配置不一致"会导致本来健康的启动被回滚 —— 先短重试几次，把"暂时没起来"
+    # 和"确实不一致"分开。
+    err = None
+    for attempt in range(3):
+        try:
+            proxies = set((api_get("/proxies", api_port=api_port, timeout=6) or {})
+                          .get("proxies") or {})
+            err = None
+            break
+        except Exception as e:  # noqa: BLE001
+            err = e
+            if attempt < 2:
+                time.sleep(0.4)
+    if err is not None:
+        return f"读不到 /proxies：{err}"
     bits = []
     missing = sorted(want - proxies)
     if missing:
@@ -1214,11 +1357,43 @@ def _domains_for_tag(cfg, tag):
     return _domains_of(cfg, "proxy_domains" if tag == RS_PROXY else "direct_domains")
 
 
+def _conf_ports(conf):
+    """从一份真实的 sing-box 配置里解析 (mixed_port, api_port, listen, tun)。
+
+    回滚时不能拿**新** cfg 去记旧配置的端口/TUN：用户可能同时改了 --port 和 TUN，
+    那样 applied.json 会把「旧内核实际在听的端口」记错，下一次 diff 永远对不上。
+    """
+    mixed, api, listen, tun = None, None, None, False
+    for ib in conf.get("inbounds") or []:
+        if not isinstance(ib, dict):
+            continue
+        if ib.get("type") == "mixed":
+            listen = ib.get("listen") or listen
+            try:
+                mixed = int(ib.get("listen_port") or 0) or mixed
+            except (TypeError, ValueError):
+                pass
+        elif ib.get("type") == "tun":
+            tun = True
+    ext = str(((conf.get("experimental") or {}).get("clash_api") or {})
+              .get("external_controller") or "")
+    if ":" in ext:
+        try:
+            api = int(ext.rsplit(":", 1)[1])
+        except (TypeError, ValueError):
+            pass
+    return mixed, api, listen, tun
+
+
 def record_applied(cfg, config_path=None):
     """记下「内核此刻真正拿到的配置」。
 
     applied-config.json 是回滚源与 diff 基准；applied.json 是元信息（pid、端口、
-    规则集内容哈希）。没有它们，apply 既不能判断哪些改动已生效，也不能安全回滚。
+    规则集内容哈希）。端口/TUN/active 一律从 **config_path 实际内容**解析，而不是
+    抄 cfg —— 回滚启动用的是旧配置，抄新 cfg 会把状态记反。
+
+    写入顺序：先 applied-config.json，再 applied.json。config_sha 让读取方能发现
+    「元信息和配置快照不是一对」（例如上一次写到一半崩了），此时按没有基线处理。
     """
     path = Path(config_path or (RUNTIME / "config.json"))
     try:
@@ -1226,16 +1401,21 @@ def record_applied(cfg, config_path=None):
         conf = json.loads(text)
     except (OSError, ValueError):
         return None
+    mixed, api, listen, tun = _conf_ports(conf)
+    if mixed is None:
+        mixed = eff_port(cfg)
+    if api is None:
+        api = eff_api_port(cfg)
     data = {
         "version": 1,
         "at": datetime.datetime.now().isoformat(timespec="seconds"),
         "pid": running_pid(),
         "core": str(core_path(cfg)),
         "core_version": ".".join(str(x) for x in (core_version_tuple(cfg) or ())),
-        "mixed_port": eff_port(cfg),
-        "api_port": eff_api_port(cfg),
-        "listen": cfg["client"]["listen"],
-        "tun": tun_configured(cfg),
+        "mixed_port": mixed,
+        "api_port": api,
+        "listen": listen or cfg["client"]["listen"],
+        "tun": tun,
         "active": config_active(conf) or (active_node(cfg)["name"] if cfg.get("nodes") else ""),
         "config_sha": sha256_text(text),
         "rulesets": {},
@@ -1268,10 +1448,27 @@ def clear_applied():
 
 
 def load_applied():
+    """读 applied.json；与 applied-config.json 的 config_sha 对不上时返回 None。
+
+    两个文件是分别原子替换的，没有事务。写到一半崩掉（或有人手工改了其中一个）
+    时，元信息里的端口/规则集哈希描述的是另一份配置 —— 拿它当基线会算错 diff。
+    这种情况宁可退化成"没有基线"，重启一次重建。
+    """
     try:
-        return json.loads(APPLIED_PATH.read_text())
+        data = json.loads(APPLIED_PATH.read_text())
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict):
+        return None
+    sha = data.get("config_sha")
+    if sha:
+        try:
+            body = APPLIED_CONFIG_PATH.read_text()
+        except OSError:
+            return None
+        if sha256_text(body) != sha:
+            return None
+    return data
 
 
 def applied_config():
@@ -1291,11 +1488,14 @@ def pid_start_epoch(pid):
         return None
 
 
-def baseline_from_running(cfg):
+def baseline_from_running(cfg, persist=True):
     """没有 applied.json 时用证据建立基线，避免升级后仅仅为了建基线重启一次。
 
     三个证据都要成立：内核在跑、config.json 比内核进程旧（说明进程启动时读的就是
     这份）、/proxies 与启用节点一致。任何一条不成立就返回 None（老老实实要求重启）。
+
+    persist=False 时只判断可不可以建基线、**一个字节都不写** —— apply --dry-run
+    承诺零写入，不能因为"顺手建个基线"把 applied.json 落盘。
     """
     pid = running_pid()
     conf = RUNTIME / "config.json"
@@ -1310,6 +1510,15 @@ def baseline_from_running(cfg):
         return None
     if reload_effect_mismatch(cfg):
         return None
+    if not persist:
+        # 只读判断：dry-run 走的这条路不能调 record_applied（它会写两个文件）
+        try:
+            text = conf.read_text()
+            conf_obj = json.loads(text)
+        except (OSError, ValueError):
+            return None
+        return {"version": 1, "assumed": True,
+                "active": config_active(conf_obj) or "", "pid": pid}
     data = record_applied(cfg, conf)
     if data:
         data["assumed"] = True
@@ -1317,11 +1526,31 @@ def baseline_from_running(cfg):
     return data
 
 
+def _plan_section(conf, key):
+    """冷比较用的归一化分段。
+
+    outbounds 里 selector 的 default 是「当前活节点」的副本，切换节点后它必然
+    和新渲染结果不同 —— 但活节点是走热通道（live_active / wanted_active）比较的。
+    不把 default 归一化掉，每次 switch 之后 apply 都会误报「outbounds 改了，必须
+    重启」，明明只需要一次 PUT /proxies/proxy。
+    """
+    val = _section(conf, key)
+    if key == "outbounds" and isinstance(val, list):
+        clean = []
+        for ob in val:
+            if isinstance(ob, dict) and ob.get("type") == "selector":
+                clean.append({k: v for k, v in ob.items() if k != "default"})
+            else:
+                clean.append(ob)
+        val = clean
+    return canon(val)
+
+
 def diff_plan(cfg):
     """对比「运行中的配置」与「期望配置」。
 
     hot  = 规则集内容哈希 / 活节点与期望不一致（能零重启生效）；
-    cold = 骨架段有任何差异（必须重启）。
+    cold = 骨架段有任何差异（必须重启），外加 COLD_SECTIONS 没覆盖到的顶层差异。
     """
     applied = load_applied()
     old = applied_config()
@@ -1335,12 +1564,25 @@ def diff_plan(cfg):
     plan["old"] = old
     plan["cold"] = [{"key": k, "label": APPLY_LABELS.get(k, k)}
                     for k, _label in COLD_SECTIONS
-                    if canon(_section(old, k)) != canon(_section(new, k))]
+                    if _plan_section(old, k) != _plan_section(new, k)]
+    # 兜底：老版本升级后新增/改名的顶层段不在 COLD_SECTIONS 里，不比对就会
+    # 出现「配置明明变了、apply 却说已是最新」。宁可多报一次重启，不能漏。
+    known = {k for k, _label in COLD_SECTIONS}
+    extra_old = {k: v for k, v in old.items() if k not in known}
+    extra_new = {k: v for k, v in new.items() if k not in known}
+    if canon(extra_old) != canon(extra_new):
+        plan["cold"].append({"key": "other", "label": "其他配置"})
     shas = {tag: sha256_text(t) for tag, (_p, t) in render_rule_files(cfg).items()}
     prev = applied.get("rulesets") or {}
+    dynamic = dynamic_rule_sets(cfg)
     for tag, sha in shas.items():
-        if (prev.get(tag) or {}).get("sha") != sha:
-            plan["hot"].append(tag)
+        if (prev.get(tag) or {}).get("sha") == sha:
+            continue
+        if not dynamic and tag.startswith("pc-"):
+            # 老内核没有本地规则集 fswatch：名单是内联进配置的，改名单 = 冷改动
+            plan["cold"].append({"key": "rulesets", "label": "分流名单（内核太老，需重启）"})
+            continue
+        plan["hot"].append(tag)
     live = live_active(cfg)
     if plan["wanted_active"] and live is not None and live != plan["wanted_active"]:
         plan["hot"].append("active")
@@ -1387,12 +1629,33 @@ def wait_ruleset_reload(tags, offset, timeout=0.8):
         ERROR router: reload rule-set <tag>: <解析错误>
 
     返回 {tag: 错误}；空字典 = 没观察到失败（并且内核还活着）。
+
+    日志可能在观察窗口里被轮转/截断（trim_log、跨天归档）：只记 offset 会在新
+    文件上读到空洞或漏读。用 (inode, size) 判断"这是不是同一个文件"，发现换文件
+    或变短就从头重读当前这份。
     """
     pat = re.compile(r"reload rule-set (\S+?):\s*(.*)")
     tags = set(tags)
+    # 只有"开始时内核在跑、观察窗口里死了"才算换载失败；内核本来就没跑时
+    # 调用方（单测 / 离线校验）只是在扫日志，不能凭空判失败。
+    was_running = bool(running_pid())
     errs = {}
+    try:
+        st = LOG_PATH.stat()
+        inode, size = st.st_ino, st.st_size
+    except OSError:
+        inode, size = None, offset
+    if size < offset:
+        offset = 0
     end = time.time() + timeout
     while time.time() < end:
+        try:
+            st = LOG_PATH.stat()
+        except OSError:
+            break
+        if st.st_ino != inode or st.st_size < size:
+            offset, inode = 0, st.st_ino
+        size = st.st_size
         for line in _new_log_since(offset).splitlines():
             m = pat.search(line)
             if m and m.group(1) in tags:
@@ -1400,6 +1663,10 @@ def wait_ruleset_reload(tags, offset, timeout=0.8):
         if len(errs) >= len(tags):
             break
         time.sleep(0.1)
+    if was_running and not running_pid():
+        # 内核在观察窗口里死了：没有报错不等于换载成功。标成失败让调用方回滚文件。
+        for tag in tags:
+            errs.setdefault(tag, "内核在换载期间退出（看 proxyctl log）")
     return errs
 
 
@@ -1420,8 +1687,23 @@ def hot_apply(cfg, plan):
             # 预检失败：一个字节都不写，内核里的旧规则继续用
             return False, ok_done, f"规则集 {tag} 预检失败：{why}"
     offset = log_size()
-    for tag in tags:
-        atomic_write(files[tag][0], files[tag][1], 0o600)
+    written = []
+    try:
+        for tag in tags:
+            atomic_write(files[tag][0], files[tag][1], 0o600)
+            written.append(tag)
+    except OSError as e:
+        # 磁盘满 / 只读 / 权限：把已经换掉的写回旧内容，别留下半套新名单
+        for tag in written:
+            old = olds.get(tag)
+            try:
+                if old is None:
+                    files[tag][0].unlink(missing_ok=True)
+                else:
+                    atomic_write(files[tag][0], old, 0o600)
+            except OSError:
+                pass
+        return False, ok_done, f"写规则集失败（已回滚已写的文件）：{e}"
     if tags:
         errs = wait_ruleset_reload(tags, offset)
         if errs:
@@ -1442,9 +1724,15 @@ def hot_apply(cfg, plan):
         try:
             api_put("/proxies/proxy", {"name": wanted}, api_port=eff_api_port(cfg))
         except Exception as e:  # noqa: BLE001
+            if tags:
+                # 规则集确实已经换上了；不记下来，下一次 diff 会以为它们还没生效，
+                # 反复重写同一个文件（fswatch 反复编译），状态永远漂移。
+                patch_applied(cfg, tags)
             return False, ok_done, f"切换节点失败：{e}"
         now = live_active(cfg)
         if now != wanted:
+            if tags:
+                patch_applied(cfg, tags)
             return False, ok_done, f"切换未生效（当前 {now}，期望 {wanted}）"
         ok_done.append("active")
     return True, ok_done, ""
@@ -1504,16 +1792,31 @@ def wait_port_free(port, timeout=3.0):
 
 
 class _ApplyLock:
-    """串行化并发 apply（App 连点、CLI 与 App 同时触发）。"""
+    """串行化并发 apply（App 连点、CLI 与 App 同时触发）。
 
-    def __init__(self, timeout=2.0):
+    锁文件本身也是 root 写（App 经特权助手调用时）：如果 runtime 里被人放了
+    apply.lock -> /etc/sudoers 之类的符号链接，O_CREAT 会照着链接写到目标上。
+    所以父目录与锁文件都要 lstat 检查，并用 O_NOFOLLOW 打开。
+    """
+
+    def __init__(self, timeout=10.0):
         self.timeout = timeout
         self.fd = None
 
     def __enter__(self):
         import fcntl
-        RUNTIME.mkdir(parents=True, exist_ok=True)
-        self.fd = os.open(str(APPLY_LOCK_PATH), os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            RUNTIME.mkdir(parents=True, exist_ok=True)
+            _no_symlink(RUNTIME, "runtime 目录")
+            _no_symlink(APPLY_LOCK_PATH, "apply 锁")
+            flags = os.O_WRONLY | os.O_CREAT
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            self.fd = os.open(str(APPLY_LOCK_PATH), flags, 0o600)
+        except OSError as e:
+            # 权限/符号链接：按"拿不到锁"处理，_apply_core 会映射成 exit 1
+            self._close()
+            raise TimeoutError(f"无法打开 apply 锁：{e}") from e
         handback(APPLY_LOCK_PATH)
         end = time.time() + self.timeout
         while True:
@@ -1522,20 +1825,27 @@ class _ApplyLock:
                 return self
             except OSError:
                 if time.time() >= end:
+                    self._close()
                     raise TimeoutError("另一个 apply 正在执行")
                 time.sleep(0.1)
+
+    def _close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def __exit__(self, *_exc):
         try:
             import fcntl
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            if self.fd is not None:
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
         except (OSError, ImportError):
             pass
         finally:
-            try:
-                os.close(self.fd)
-            except OSError:
-                pass
+            self._close()
         return False
 
 
@@ -1555,89 +1865,191 @@ def _restore_rule_files(olds):
             pass
 
 
-def prepared_restart(cfg, quiet=False, do_test=True):
-    """预检 → 停旧 → 起新 → 健康检查 → 失败回滚。
+def _cfg_for_conf(cfg, conf):
+    """按一份**真实**配置派生 cfg 的书签字段（端口/listen/TUN/active）。
 
-    返回 dict：{ok, state, detail, downtime_ms, applied, cold}
-      state: "restarted" | "error"（什么都没停）| "rolled_back" | "failed"
+    回滚启动用的是旧配置，但 overrides.json 里可能已经是新端口；拿新 cfg 去
+    record_applied / _post_start 会把"内核实际在听什么"记错。
+    """
+    out = copy.deepcopy(cfg)
+    mixed, api, listen, tun = _conf_ports(conf)
+    if listen:
+        out["client"]["listen"] = listen
+    if mixed:
+        out["client"]["mixed_port"] = mixed
+    if api:
+        out["client"]["api_port"] = api
+    conf_tun = False
+    for ib in conf.get("inbounds") or []:
+        if isinstance(ib, dict) and ib.get("type") == "tun":
+            conf_tun = True
+    out["client"].setdefault("tun", {})["enabled"] = conf_tun
+    out["active"] = config_active(conf) or out.get("active")
+    return out
+
+
+def _sp_mode(sysproxy_mode, same_net):
+    """把 CLI 的 --sysproxy/--no-sysproxy/默认 映射成 _post_start 认识的值。"""
+    if sysproxy_mode == "on":
+        return True
+    if sysproxy_mode == "off":
+        return False
+    return "keep" if same_net else "auto"
+
+
+def _restart_rollback(cfg, res, olds, old_text, old_tun, sysproxy_mode, detail):
+    """新内核没起来：停干净 → 还原规则集与旧配置 → 用旧配置启动。
+
+    返回同一个 res。state:
+      rolled_back (4) = 旧配置已重新跑起来
+      failed (5)      = 内核当前处于停止状态（端口已释放/无旧配置/回滚也失败）
+    """
+    # 失败的新内核可能还占着端口：先停干净再回滚，否则旧配置也起不来。
+    # strict=False：这里已经在错误处理路径上，不能再 SystemExit 把 JSON 吞掉。
+    stop_core(quiet=True, clear_active=False, strict=False)
+    wait_port_free(eff_port(cfg), 2.0)
+    clear_applied()
+    _restore_rule_files(olds)
+    if not old_text:
+        sysproxy_off(quiet=True)
+        res.update(state="failed",
+                   detail=f"{detail}\n  没有旧配置可回滚，内核当前未运行（系统代理已关）")
+        return res
+    secure_write(ROLLBACK_CONFIG_PATH, old_text, 0o600)
+    ok_rb, detail_rb = start_core_try(cfg, ROLLBACK_CONFIG_PATH)
+    if not ok_rb:
+        sysproxy_off(quiet=True)
+        res.update(state="failed",
+                   detail=f"{detail}\n  回滚启动也失败：{detail_rb}\n  内核当前未运行（系统代理已关）")
+        return res
+    try:
+        old_conf = json.loads(old_text)
+    except ValueError:
+        old_conf = {}
+    old_cfg = _cfg_for_conf(cfg, old_conf)
+    record_applied(old_cfg, ROLLBACK_CONFIG_PATH)
+    old_mixed, old_api = _conf_ports(old_conf)[:2]
+    old_is_tun = bool(_conf_ports(old_conf)[3])
+    if old_is_tun:
+        # 旧配置是 TUN：DNS 必须指回 TUN，系统代理关掉（TUN 与系统代理互斥）
+        _post_start(old_cfg, sysproxy="keep" if sysproxy_mode == "keep" else "auto",
+                    do_test=False, tun_strict=False, announce=False,
+                    port=old_mixed, api_port=old_api)
+        if sysproxy_mode != "keep":
+            sysproxy_off(quiet=True)
+    else:
+        _post_start(old_cfg, sysproxy=("keep" if (old_tun and sysproxy_mode != "off") else "auto"),
+                    do_test=False, tun_strict=False, announce=False,
+                    port=old_mixed, api_port=old_api)
+    try:
+        secure_write(RUNTIME / "config.json", old_text, 0o600)
+    except OSError as e:
+        warn(f"旧配置写回 runtime/config.json 失败：{e}")
+    try:
+        ROLLBACK_CONFIG_PATH.unlink()
+    except OSError:
+        pass
+    res.update(state="rolled_back",
+               detail=f"{detail}\n  已回滚到旧配置并重新启动")
+    return res
+
+
+def prepared_restart(cfg, quiet=False, do_test=True, pre_olds=None, sysproxy_mode=None):
+    """预检 → 守卫 → 停旧 → 起新 → 健康检查 → 失败回滚。"""
+    global _QUIET
+    prev = _QUIET
+    _QUIET = prev + (1 if quiet else 0)
+    try:
+        return _prepared_restart(cfg, do_test=do_test, pre_olds=pre_olds,
+                                 sysproxy_mode=sysproxy_mode)
+    finally:
+        _QUIET = prev
+
+
+def _prepared_restart(cfg, do_test=True, pre_olds=None, sysproxy_mode=None):
+    """返回 dict：{ok, state, detail, downtime_ms}
+
+      state: "restarted" | "error"（什么都没停）| "root" | "rolled_back" | "failed"
+    端口没释放时 state="rolled_back"（旧配置起来了）或 "failed"（内核停着）。
     """
     res = {"ok": False, "state": "error", "detail": "", "downtime_ms": None}
     core = core_path(cfg)
     if not core.exists():
         res["detail"] = f"内核不存在：{core}（跑 proxyctl setup）"
         return res
-    olds = {}
-    for tag, (path, _text) in render_rule_files(cfg).items():
-        try:
-            olds[tag] = path.read_text(errors="ignore") if path.exists() else None
-        except OSError:
-            olds[tag] = None
-    # 1) 预检：失败就**什么都不停**
-    conf = write_config(cfg)
-    rc, o = sh([str(core), "check", "-c", str(conf)], timeout=20)
-    if rc != 0:
-        res["detail"] = f"配置校验失败（内核没动）：\n{(o or '').strip()[:800]}"
-        return res
     applied = load_applied() or {}
-    old_tun = bool(applied.get("tun", tun_configured(cfg)))
+    # 旧规则集必须由调用方在 hot_apply **之前**采集：这里再读磁盘，读到的可能
+    # 已经是本次热应用写进去的新名单，回滚就回不去了。
+    if pre_olds is None:
+        olds = {}
+        for tag, (path, _text) in render_rule_files(cfg).items():
+            try:
+                olds[tag] = path.read_text(errors="ignore") if path.exists() else None
+            except OSError:
+                olds[tag] = None
+    else:
+        olds = dict(pre_olds)
+    # 停机前的旧配置：优先 applied-config.json，缺失时用还没被覆写的 runtime/config.json
+    old_text = None
+    for p in (APPLIED_CONFIG_PATH, RUNTIME / "config.json"):
+        try:
+            old_text = p.read_text()
+            break
+        except OSError:
+            continue
+    # 1) 预检：失败就什么都不停、也不碰正式的 runtime/config.json
+    okc, why = check_rendered(cfg)
+    if not okc:
+        res["detail"] = f"配置校验失败（内核没动）：\n{(why or '').strip()[:800]}"
+        return res
+    old_tun = bool(applied["tun"]) if "tun" in applied else (tun_configured(cfg) or utun_ready())
     same_net = (applied.get("mixed_port") == eff_port(cfg)
                 and bool(applied.get("tun")) == tun_configured(cfg))
-    # 2) 权限：TUN 停机前必须先还原 DNS，这需要 root
+    # 2) 权限守卫：TUN 停机前必须先还原 DNS，这需要 root。放在落盘之前
     if (tun_configured(cfg) or old_tun) and os.geteuid() != 0:
-        res["detail"] = (f"TUN 模式重启需要 root：sudo {Path(__file__).name} apply --restart\n"
-                         "  （或 App 菜单栏 →「重启内核」，走特权助手）")
-        res["state"] = "root"
+        res.update(state="root",
+                   detail=(f"TUN 模式重启需要 root：sudo {Path(__file__).name} apply --restart\n"
+                           "  （或 App 菜单栏 →「重启内核」，走特权助手）"))
         return res
+    # 3) 两关都过了才覆写正式配置
+    conf = write_config(cfg)
     if old_tun:
         # 先还原系统 DNS 再停内核：否则 utun 一消失，整机解析就打在没有出口的地址上
         dns_override_off(quiet=True)
-    old_text = None
-    try:
-        old_text = APPLIED_CONFIG_PATH.read_text()
-    except OSError:
-        pass
-    # 3) 停旧 + 等端口 + 起新
+    # 4) 停旧 + 等端口 + 起新
     t0 = time.time()
-    stop_core(quiet=True, clear_active=False)
-    if not wait_port_free(eff_port(cfg), 3.0):
-        res["detail"] = f"端口 {eff_port(cfg)} 没有释放，为了不制造黑洞，未启动新内核"
-        res["state"] = "port"
+    stopped = stop_core(quiet=True, clear_active=False, strict=False)
+    if stopped is not True:
+        res["downtime_ms"] = int((time.time() - t0) * 1000)
+        res.update(state="error",
+                   detail=f"无法停止旧内核（未改动任何状态）：{stopped[1]}")
         return res
+    if not wait_port_free(eff_port(cfg), 3.0):
+        res["downtime_ms"] = int((time.time() - t0) * 1000)
+        return _restart_rollback(cfg, res, olds, old_text, old_tun, sysproxy_mode,
+                                 f"端口 {eff_port(cfg)} 没有释放（旧内核可能卡死），未启动新内核")
     started, detail = start_core_try(cfg, conf)
     post = None
     if started:
         record_applied(cfg, conf)
         mismatch = reload_effect_mismatch(cfg)
         if mismatch:
+            # C2：健康检查失败的新内核必须先停干净再回滚，否则它占着端口/TUN，
+            # 回滚启动旧配置只会撞端口失败，最后变成"内核停着"。
             started, detail = False, f"启动后 /proxies 与配置不一致：{mismatch}"
+            stop_core(quiet=True, clear_active=False, strict=False)
+            wait_port_free(eff_port(cfg), 3.0)
         else:
-            post = _post_start(cfg, sysproxy=("keep" if same_net else "auto"),
-                               do_test=do_test, tun_strict=False, announce=not quiet)
+            post = _post_start(cfg, sysproxy=_sp_mode(sysproxy_mode, same_net),
+                               do_test=do_test, tun_strict=False, announce=not _QUIET)
             if post.get("error") == "tun":
                 dns_override_off(quiet=True)
-                stop_core(quiet=True, clear_active=False)
                 started, detail = False, f"TUN 接口未建立（{tun_iface()} 不可用）"
     res["downtime_ms"] = int((time.time() - t0) * 1000)
     if started:
         res.update(ok=True, state="restarted", detail="")
         return res
-    # 4) 回滚：把规则集与配置都恢复成停机前的样子，再用旧配置启动
-    clear_applied()
-    _restore_rule_files(olds)
-    if not old_text:
-        res.update(state="failed", detail=f"启动失败且没有旧配置可回滚：{detail}")
-        return res
-    secure_write(ROLLBACK_CONFIG_PATH, old_text, 0o600)
-    ok_rb, detail_rb = start_core_try(cfg, ROLLBACK_CONFIG_PATH)
-    if ok_rb:
-        record_applied(cfg, ROLLBACK_CONFIG_PATH)
-        _post_start(cfg, sysproxy="auto", do_test=False, tun_strict=False, announce=False)
-        res.update(state="rolled_back",
-                   detail=f"新配置启动失败：{detail}\n  已回滚到旧配置并重新启动")
-        return res
-    res.update(state="failed",
-               detail=f"新配置启动失败：{detail}\n  回滚也失败：{detail_rb}")
-    return res
+    return _restart_rollback(cfg, res, olds, old_text, old_tun, sysproxy_mode, detail)
 
 
 def log_archives():
@@ -1881,6 +2293,11 @@ def start_core_try(cfg, config_path=None, quiet=False):
     core = core_path(cfg)
     if not core.exists():
         return False, f"内核不存在：{core}（跑 proxyctl setup）"
+    pid0 = running_pid()
+    if pid0:
+        # 已经有一个内核在跑：再起一个必撞端口。更要命的是调用方（prepared_restart）
+        # 会以为自己刚起了新内核，回滚时停掉的其实是旧内核 —— 状态全乱。
+        return False, f"内核已在运行（pid {pid0}），拒绝启动第二个实例"
     cfgfile = write_config(cfg) if config_path is None else Path(config_path)
     rc, o = sh([str(core), "check", "-c", str(cfgfile)], timeout=20)
     if rc != 0:
@@ -1892,21 +2309,48 @@ def start_core_try(cfg, config_path=None, quiet=False):
     trim_log(cfg=cfg)
     # 0600：日志里有 "exchange failed for <域名>" 这类行，等于访问记录。
     # 同机其他用户能读 0644 的日志 = 能看你访问了哪些站点。
-    logf = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    os.write(logf, f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
-    os.fchmod(logf, 0o600)   # 老日志是 0644，open 不改 mode，显式收一次
-    handback(LOG_PATH)
-    logf = os.fdopen(logf, "ab")
-    proc = subprocess.Popen([str(core), "run", "-c", str(cfgfile)], cwd=str(RUNTIME),
-                            stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
-                            start_new_session=True)
-    PID_PATH.write_text(str(proc.pid))
-    handback(PID_PATH)
+    _no_symlink(LOG_PATH, "日志")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        logfd = os.open(str(LOG_PATH), flags, 0o600)
+    except OSError as e:
+        return False, f"无法打开日志 {LOG_PATH}（符号链接或权限问题）：{e}"
+    proc = None
+    try:
+        os.write(logfd, f"\n--- proxyctl up {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n".encode())
+        os.fchmod(logfd, 0o600)   # 老日志是 0644，open 不改 mode，显式收一次
+        handback(LOG_PATH)
+        with os.fdopen(logfd, "ab") as logf:
+            logfd = -1            # 交给文件对象，别在 finally 里重复 close
+            proc = subprocess.Popen([str(core), "run", "-c", str(cfgfile)], cwd=str(RUNTIME),
+                                    stdout=logf, stderr=logf, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+    except OSError as e:
+        return False, f"无法启动内核：{e}"
+    finally:
+        if logfd >= 0:
+            try:
+                os.close(logfd)
+            except OSError:
+                pass
+
+    def _drop_own_pid():
+        # 只删"自己写的"pid：并发 up / 用户手工修过 pid 文件时，删掉别人的会
+        # 让真正在跑的 kernel 失去登记（下次 up 撞端口）。
+        try:
+            if PID_PATH.read_text().strip() == str(proc.pid):
+                PID_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    secure_write(PID_PATH, str(proc.pid))
     tv = time.time()
     while time.time() - tv < 12:
         if proc.poll() is not None:
             tail = "\n".join(LOG_PATH.read_text(errors="ignore").splitlines()[-15:])
-            PID_PATH.unlink(missing_ok=True)
+            _drop_own_pid()
             return False, f"内核启动即退出（rc={proc.returncode}），日志尾部：\n{tail}"
         try:
             api_get("/version", timeout=1)
@@ -1918,7 +2362,7 @@ def start_core_try(cfg, config_path=None, quiet=False):
         proc.wait(timeout=3)
     except (OSError, subprocess.SubprocessError):
         pass
-    PID_PATH.unlink(missing_ok=True)
+    _drop_own_pid()
     return False, "内核 12 秒内没有就绪，检查 runtime/sing-box.log"
 
 
@@ -1933,7 +2377,17 @@ def start_core(cfg, quiet=False):
     return running_pid()
 
 
-def stop_core(quiet=False, clear_active=True):
+def stop_core(quiet=False, clear_active=True, strict=True):
+    """停内核。strict=False 时权限不足/杀不死返回 (False, 说明)，不 SystemExit。
+
+    apply --json 必须保证 stdout 永远有 JSON：在错误处理路径上 die() 会把已经
+    做了一半的恢复流程打断，用户只看到"没输出、退出码 1"。
+    """
+    def _fail(msg):
+        if strict:
+            die(msg)
+        return False, msg
+
     pid = running_pid()
     if not pid:
         # 兜底：有端口监听但不是我们的 pid
@@ -1949,8 +2403,8 @@ def stop_core(quiet=False, clear_active=True):
             # 先试免密 sudo（一般没有），不行就明确报告"未改动任何状态"再退出
             rc, _ = sh(["sudo", "-n", "kill", "-TERM", str(pid)], timeout=10)
             if rc != 0:
-                die(f"内核 pid {pid} 以 root 运行（TUN 模式），当前用户无权停止\n"
-                    f"  未改动任何状态；请用：sudo {Path(__file__).name} down")
+                return _fail(f"内核 pid {pid} 以 root 运行（TUN 模式），当前用户无权停止\n"
+                             f"  未改动任何状态；请用：sudo {Path(__file__).name} down")
         for _ in range(24):
             if not pid_alive(pid):
                 break
@@ -1968,8 +2422,8 @@ def stop_core(quiet=False, clear_active=True):
                     break
                 time.sleep(0.1)
             if pid_alive(pid):
-                die(f"无法停止内核 pid {pid}（权限不足或进程卡在不可中断状态）\n"
-                    f"  未删除 pid 文件；请用：sudo {Path(__file__).name} down")
+                return _fail(f"无法停止内核 pid {pid}（权限不足或进程卡在不可中断状态）\n"
+                             f"  未删除 pid 文件；请用：sudo {Path(__file__).name} down")
         if not quiet:
             ok(f"内核已停止（pid {pid}）")
     PID_PATH.unlink(missing_ok=True)
@@ -1979,8 +2433,6 @@ def stop_core(quiet=False, clear_active=True):
         secure_write(OVERRIDE_PATH, json.dumps(ov), 0o600)
     return True
 
-
-# --------------------------------------------------------------------------- 系统代理
 
 def network_services():
     """返回「网络服务」列表。
@@ -2127,9 +2579,10 @@ def _linux_restore_one(s, want, kind):
     return True
 
 
-def _linux_sysproxy_on(cfg):
+def _linux_sysproxy_on(cfg, port=None):
     c = cfg["client"]
-    port = str(eff_port(cfg))
+    # 回滚时 overrides.json 里可能还是**新**端口，必须允许调用方指定旧端口
+    port = str(port or eff_port(cfg))
     impl = linux_desktop_proxy()
     if impl == "gsettings":
         _gsettings_set("org.gnome.system.proxy.http", "host", c["listen"])
@@ -2182,16 +2635,16 @@ def _linux_sysproxy_off(state, quiet):
         ok("系统代理已还原到接管前的状态" if impl == "gsettings" else "系统代理环境变量已清除")
 
 
-def sysproxy_on(cfg):
+def sysproxy_on(cfg, port=None):
     c = cfg["client"]
     if platform_os() == "linux":
         if not SYSPROXY_STATE.exists():
             SYSPROXY_STATE.parent.mkdir(parents=True, exist_ok=True)
             secure_write(SYSPROXY_STATE, json.dumps(linux_proxy_state(),
                                                     ensure_ascii=False, indent=2) + "\n", 0o600)
-        _linux_sysproxy_on(cfg)
+        _linux_sysproxy_on(cfg, port)
         return
-    port = str(eff_port(cfg))
+    port = str(port or eff_port(cfg))
     if not SYSPROXY_STATE.exists():
         # 只在第一次接管前采集：后续 on 不能覆盖成"已经指向我们"的假原始状态
         state = sysproxy_state()
@@ -2681,9 +3134,9 @@ def cmd_status(args):
         cold = st_ap.get("cold") or []
         if cold:
             warn(f"有改动还没生效：{'、'.join(c['label'] for c in cold)}（apply --restart）")
-        elif st_ap.get("drift"):
+        if st_ap.get("drift"):
             warn(f"运行时规则集与内核已载入的不一致：{'、'.join(st_ap['drift'])}（proxyctl apply）")
-        elif st_ap.get("at"):
+        if not cold and not st_ap.get("drift") and st_ap.get("at"):
             info(f"配置已同步（{st_ap['at']}）")
     if cfg["client"].get("ad_block", True):
         ad_rs = "geosite-category-ads-all" in {d["tag"] for d in rule_set_defs(cfg)}
@@ -2977,16 +3430,17 @@ def cmd_doctor(args):
     if running_pid():      # 注意：这里的 pid 变量在后面才赋值（端口检查那段），别提前用
         st_ap = applied_status(cfg)
         if st_ap["baseline"]:
-            rec("info", "还没有应用快照：下一次 apply --restart 会重启一次建立基线")
-        elif st_ap["cold"]:
+            rec("info", "还没有应用快照：跑一次 apply 会先用运行证据自动建立基线；推断不出来才需要 apply --restart")
+            fixes.append(("apply", "跑一次 apply 建立应用基线（能自动推断就不重启）"))
+        if st_ap["cold"]:
             rec("warn", f"有改动还没生效：{'、'.join(x['label'] for x in st_ap['cold'])}"
                         "（proxyctl apply --restart）")
             fixes.append(("apply", "重启内核让待生效的改动生效"))
-        elif st_ap["drift"]:
+        if st_ap["drift"]:
             rec("warn", f"运行时规则集与内核已载入的不一致：{'、'.join(st_ap['drift'])}"
                         "（proxyctl apply 可热修，不用重启）")
             fixes.append(("apply", "热应用规则集改动"))
-        else:
+        if not st_ap["baseline"] and not st_ap["cold"] and not st_ap["drift"]:
             rec("ok", f"配置已同步（{st_ap['at']}）")
     if c.get("ad_block", True):
         if "geosite-category-ads-all" in rs:
@@ -3137,10 +3591,15 @@ def cmd_doctor(args):
     if getattr(args, "json", False):
         # --json 必须只吐 JSON：上面的检查过程已经往 stdout 打了一堆人类可读的行，
         # 脚本解析会炸。所以 json 模式改成把明细也塞进结构里，不混输出。
+        # --fix 在 JSON 模式下也要真的执行修复，结果放进 "fixed"。
+        fixed = []
+        if getattr(args, "fix", False) and fixes:
+            fixed = _doctor_fix(fixes, cfg, quiet=True)
         out(json.dumps({
             "ok": problems == 0,
             "problems": problems,
             "fixable": [{"kind": k, "desc": d} for k, d in fixes],
+            "fixed": fixed,
             "checks": checks,
         }, ensure_ascii=False, indent=2))
         return problems
@@ -3160,59 +3619,92 @@ def cmd_doctor(args):
     return problems
 
 
-def _doctor_fix(fixes, cfg):
-    """执行 doctor 登记的可修项。每项独立 try，一个失败不影响其余。"""
-    out(f"\n{C_DIM}--- 自动修复 ---{C_R}")
+def _doctor_fix(fixes, cfg, quiet=False):
+    """执行 doctor 登记的可修项。每项独立 try，一个失败不影响其余。
+
+    quiet=True 供 `doctor --json --fix` 使用：不打印任何人类可读内容，
+    返回真正修好的项目描述（JSON 的 "fixed" 字段）。
+    """
+    global _QUIET
+    fixed = []
+    prev_quiet = _QUIET
+    if quiet:
+        _QUIET = prev_quiet + 1
+    if not quiet:
+        out(f"\n{C_DIM}--- 自动修复 ---{C_R}")
     kinds = [k for k, _d in fixes]
     need_restart = False
-    for kind, desc in fixes:
-        try:
-            if kind == "chmod":
-                for path in (RUNTIME / "config.json", LOG_PATH):
-                    if path.exists() and (path.stat().st_mode & 0o077):
-                        os.chmod(path, 0o600)
-                        ok(f"已收紧 {path.name} → 600")
-            elif kind == "sysproxy":
-                sysproxy_off()
-            elif kind == "dns":
-                dns_override_on(cfg)
-                bad = dns_misconfigured(cfg)
-                if bad:
-                    warn(f"仍有网卡没指到 TUN：{', '.join(bad)}")
-                else:
-                    ok("系统 DNS 已指回 TUN")
-            elif kind == "quarantine":
-                target = core_path(cfg)
-                rc, o = sh(["xattr", "-d", "com.apple.quarantine", str(target)], timeout=10)
-                if rc == 0:
-                    ok(f"已去掉 {target.name} 的 quarantine 属性")
-                else:
-                    warn(f"去隔离失败：{o or 'xattr 返回非零'}（手工执行："
-                         f'xattr -d com.apple.quarantine "{target}"）')
-            elif kind == "rules":
-                cmd_rules(argparse.Namespace(action="update"))
-            elif kind == "apply":
-                _a = argparse.Namespace(restart=True, dry_run=False, json=False, no_test=True)
-                try:
-                    cmd_apply(_a)
-                except SystemExit as e:
-                    if e.code:
-                        warn(f"应用改动失败（退出码 {e.code}）")
-            elif kind == "api":
-                # 配置里已经有 secret 才会 401；这里能做的只是重新生成配置并提示重启
-                write_config(cfg)
-                ok("配置已重新生成（含 clash api secret）")
-                need_restart = True
-        except SystemExit:
-            warn(f"修复失败：{desc}")
-        except Exception as e:  # noqa: BLE001
-            warn(f"修复失败（{desc}）：{e}")
-    if need_restart and running_pid():
-        out()
-        warn("clash api secret 需要重启内核才生效：sudo proxyctl restart")
-    elif "rules" in kinds:
-        out()
-        info("规则集已更新；名单型改动可用 proxyctl apply 热生效，静态 geo 规则集需重启")
+    try:
+        for kind, desc in fixes:
+            try:
+                if kind == "chmod":
+                    for path in (RUNTIME / "config.json", LOG_PATH):
+                        if path.exists() and (path.stat().st_mode & 0o077):
+                            os.chmod(path, 0o600)
+                            ok(f"已收紧 {path.name} → 600")
+                            fixed.append(desc)
+                elif kind == "sysproxy":
+                    sysproxy_off()
+                    fixed.append(desc)
+                elif kind == "dns":
+                    dns_override_on(cfg)
+                    bad = dns_misconfigured(cfg)
+                    if bad:
+                        warn(f"仍有网卡没指到 TUN：{', '.join(bad)}")
+                    else:
+                        ok("系统 DNS 已指回 TUN")
+                        fixed.append(desc)
+                elif kind == "quarantine":
+                    target = core_path(cfg)
+                    rc, o = sh(["xattr", "-d", "com.apple.quarantine", str(target)], timeout=10)
+                    if rc == 0:
+                        ok(f"已去掉 {target.name} 的 quarantine 属性")
+                        fixed.append(desc)
+                    else:
+                        warn(f"去隔离失败：{o or 'xattr 返回非零'}（手工执行："
+                             f'xattr -d com.apple.quarantine "{target}"）')
+                elif kind == "rules":
+                    cmd_rules(argparse.Namespace(action="update"))
+                    fixed.append(desc)
+                elif kind == "apply":
+                    # TUN 下 apply --restart 必须 root（要先还原 DNS 再停内核）。
+                    # 非 root 直接跑只会白白失败一次，这里提前把 sudo 命令说清楚。
+                    if tun_configured(cfg) and os.geteuid() != 0:
+                        warn("TUN 模式重启内核需要 root，未执行 apply。请手动运行：")
+                        out(f"  sudo {Path(__file__).name} apply --restart")
+                        continue
+                    _a = argparse.Namespace(restart=True, dry_run=False, json=False, no_test=True)
+                    try:
+                        cmd_apply(_a)
+                    except SystemExit as e:
+                        code = e.code or 0
+                        if code == 3:
+                            info("热的部分已生效，仍有改动待重启："
+                                 f"sudo {Path(__file__).name} apply --restart")
+                        elif code:
+                            warn(f"应用改动失败（退出码 {code}）")
+                            continue
+                    fixed.append(desc)
+                elif kind == "api":
+                    # 配置里已经有 secret 才会 401；这里能做的只是重新生成配置并提示重启
+                    write_config(cfg)
+                    ok("配置已重新生成（含 clash api secret）")
+                    fixed.append(desc)
+                    need_restart = True
+            except SystemExit:
+                warn(f"修复失败：{desc}")
+            except Exception as e:  # noqa: BLE001
+                warn(f"修复失败（{desc}）：{e}")
+    finally:
+        _QUIET = prev_quiet
+    if not quiet:
+        if need_restart and running_pid():
+            out()
+            warn("clash api secret 需要重启内核才生效：sudo proxyctl restart")
+        elif "rules" in kinds:
+            out()
+            info("规则集已更新；名单型改动可用 proxyctl apply 热生效，静态 geo 规则集需重启")
+    return fixed
 
 
 def _srs_ok(p):
@@ -3281,7 +3773,9 @@ def cmd_rules(args):
     d = ASSETS / "srss"
     d.mkdir(parents=True, exist_ok=True)
     swapped = []          # 真正被换掉的文件：内核若在跑，它们会被 fswatch 自动换载
-    log_from = log_size() if running_pid() else 0
+    # 下载要几十秒，期间的日志与本轮换载无关；只在「真正要替换文件」前取一次
+    # 日志偏移，避免把下载期间的无关报错算到规则集头上。
+    log_from = None
     failed = []
     for tag, url in base.items():
         tmp = d / f"{tag}.srs.new"
@@ -3291,6 +3785,8 @@ def cmd_rules(args):
         rc, o = sh(cmd, timeout=70)
         if rc == 0 and _srs_ok(tmp):
             size = tmp.stat().st_size
+            if log_from is None and running_pid():
+                log_from = log_size()
             tmp.replace(d / f"{tag}.srs")     # rename 原子替换，fswatch 能捕获
             swapped.append(tag)
             ok(f"{tag}.srs 已更新（{size} B）")
@@ -3302,7 +3798,12 @@ def cmd_rules(args):
             warn(f"直链下载失败（{', '.join(failed)}），且内核缺失，无法用 geo db 导出；先 proxyctl setup")
         else:
             info(f"直链已失效（上游只发 .db），回退到 geo db 导出：{', '.join(failed)}")
+            if log_from is None and running_pid():
+                log_from = log_size()
             done = _rules_from_db(core, d, failed, proxy)
+            # geo db 回退路径同样换了文件，必须并入 swapped，否则下面会误报
+            # 「没有规则集被更新」并跳过换载检测。
+            swapped.extend(done)
             missing = [t for t in failed if t not in done]
             if missing:
                 warn(f"这些规则集仍缺：{', '.join(missing)}")
@@ -3315,9 +3816,14 @@ def cmd_rules(args):
     if not running_pid():
         info("规则集更新完成；内核没在跑，proxyctl up 后用新的规则集")
         return
+    if not dynamic_rule_sets(cfg):
+        # 老内核没有本地规则集 fswatch：文件已更新，但要重启才会被读进配置。
+        info("内核版本较老，不支持本地规则集热换载；跑 proxyctl apply --restart 让新规则集生效")
+        return
     # 本地规则集（含 binary .srs）走同一条 fswatch 换载路径：内核自己读文件。
     # 成功是静默的，失败才有 `reload rule-set <tag>` 报错，所以等一小会儿再查。
-    errs = wait_ruleset_reload(swapped, log_from, timeout=1.2)
+    errs = wait_ruleset_reload(swapped, log_from if log_from is not None else log_size(),
+                               timeout=1.2)
     bad = {t: e for t, e in errs.items() if e}
     if bad:
         for tag, e in bad.items():
@@ -3466,14 +3972,31 @@ def cmd_stats(args):
 # --------------------------------------------------------------------------- 分流名单
 
 def _norm_domain(d):
-    """统一成裸域名：去掉 scheme、路径、端口、前导点，小写。"""
+    """统一成裸域名：去掉 scheme、路径、端口、前导点，小写；非法域名返回空串。
+
+    返回空串让 cmd_allow/cmd_deny 在 save_cfg 之前就 die("没有有效域名")，
+    而不是把 `*`、带空格的整行、控制字符写进规则集再让内核解析失败。
+    """
     d = (d or "").strip().lower()
+    if not d or "*" in d:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in d):
+        return ""
     d = re.sub(r"^[a-z][a-z0-9+.-]*://", "", d)
     d = d.split("/")[0].split("?")[0]
     d = d.rsplit("@", 1)[-1]
     if ":" in d:
-        d = d.rsplit(":", 1)[0]
-    return d.strip(".")
+        # 只接受 `域名:纯数字端口`；`a.com:bad` 这种不是"带端口"，是非法输入。
+        m = re.fullmatch(r"(.+):(\d{1,5})", d)
+        if not m:
+            return ""
+        d = m.group(1)
+    d = d.strip(".")
+    if not d or len(d) > 253:
+        return ""
+    if ".." in d or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", d):
+        return ""
+    return d
 
 
 def _apply_domain_change(cfg, domains, to_proxy):
@@ -3513,12 +4036,20 @@ def _domain_change_reply(args, changed, to_proxy, already, extra=None):
     key = "proxy_domains" if to_proxy else "direct_domains"
     label = "走代理" if to_proxy else "直连"
     if getattr(args, "json", False):
-        data = {"ok": True, "action": key, "changed": changed, "unchanged": already}
-        if extra:
-            data.update(hot=extra.get("hot") or [],
-                        needs_restart=extra.get("needs_restart") or [],
-                        restarted=bool(extra.get("restarted")),
-                        detail=extra.get("detail") or "")
+        extra = extra or {}
+        data = {
+            "ok": bool(extra.get("ok", True)),
+            "action": key,
+            "changed": changed,
+            "unchanged": already,
+            "hot": bool(extra.get("hot")),
+            "needs_restart": bool(extra.get("needs_restart")),
+            "hot_tags": list(extra.get("hot_tags") or []),
+            "cold_keys": list(extra.get("cold_keys") or []),
+            "restarted": bool(extra.get("restarted")),
+            "detail": str(extra.get("detail") or ""),
+            "code": int(extra.get("code") or 0),
+        }
         out(json.dumps(data, ensure_ascii=False))
         return
     if not changed:
@@ -3540,6 +4071,8 @@ def cmd_allow(args):
         save_cfg(cfg)
     extra = _after_domain_change(args, cfg) if changed else None
     _domain_change_reply(args, changed, True, already, extra)
+    if extra and extra.get("code") in (1, 4, 5):
+        sys.exit(extra["code"])
 
 
 def cmd_deny(args):
@@ -3554,6 +4087,8 @@ def cmd_deny(args):
         save_cfg(cfg)
     extra = _after_domain_change(args, cfg) if changed else None
     _domain_change_reply(args, changed, False, already, extra)
+    if extra and extra.get("code") in (1, 4, 5):
+        sys.exit(extra["code"])
 
 
 def cmd_route(args):
@@ -3562,14 +4097,38 @@ def cmd_route(args):
     c = cfg["client"]
     as_json = getattr(args, "json", False)
     if args.action == "clear":
+        # 先收集再判断：名单本来就空时没有任何东西可改，不该 save_cfg，
+        # 更不该因为带 --restart 白重启一次内核。
+        removed = list(c.get("proxy_domains") or []) + list(c.get("direct_domains") or [])
+        if not removed:
+            if as_json:
+                out(json.dumps({
+                    "ok": True, "action": "clear", "removed": [],
+                    "hot": False, "needs_restart": False, "hot_tags": [],
+                    "cold_keys": [], "restarted": False, "detail": "", "code": 0,
+                }, ensure_ascii=False))
+            else:
+                info("显式分流名单已经是空的，无需改动")
+            return
         c["proxy_domains"] = []
         c["direct_domains"] = []
         save_cfg(cfg)
         extra = _after_domain_change(args, cfg)
         if as_json:
-            out(json.dumps({"ok": True, "action": "clear", **extra}, ensure_ascii=False))
+            out(json.dumps({
+                "ok": bool(extra.get("ok", True)), "action": "clear", "removed": removed,
+                "hot": bool(extra.get("hot")),
+                "needs_restart": bool(extra.get("needs_restart")),
+                "hot_tags": list(extra.get("hot_tags") or []),
+                "cold_keys": list(extra.get("cold_keys") or []),
+                "restarted": bool(extra.get("restarted")),
+                "detail": str(extra.get("detail") or ""),
+                "code": int(extra.get("code") or 0),
+            }, ensure_ascii=False))
         else:
-            ok("已清空显式分流名单")
+            ok(f"已清空显式分流名单（{len(removed)} 条）")
+        if extra.get("code") in (1, 4, 5):
+            sys.exit(extra["code"])
         return
     if args.action == "rm":
         domains = [d for d in (_norm_domain(x) for x in (args.domain or [])) if d]
@@ -3581,18 +4140,32 @@ def cmd_route(args):
             c[key] = keep
         if not removed:
             if as_json:
-                out(json.dumps({"ok": True, "action": "rm", "removed": []}, ensure_ascii=False))
+                out(json.dumps({
+                    "ok": True, "action": "rm", "removed": [],
+                    "hot": False, "needs_restart": False, "hot_tags": [],
+                    "cold_keys": [], "restarted": False, "detail": "", "code": 0,
+                }, ensure_ascii=False))
             else:
                 info("名单里没有这些域名")
             return
         save_cfg(cfg)
         extra = _after_domain_change(args, cfg)
         if as_json:
-            out(json.dumps({"ok": True, "action": "rm", "removed": removed,
-                            **extra}, ensure_ascii=False))
+            out(json.dumps({
+                "ok": bool(extra.get("ok", True)), "action": "rm", "removed": removed,
+                "hot": bool(extra.get("hot")),
+                "needs_restart": bool(extra.get("needs_restart")),
+                "hot_tags": list(extra.get("hot_tags") or []),
+                "cold_keys": list(extra.get("cold_keys") or []),
+                "restarted": bool(extra.get("restarted")),
+                "detail": str(extra.get("detail") or ""),
+                "code": int(extra.get("code") or 0),
+            }, ensure_ascii=False))
         else:
             for d in removed:
                 ok(f"已移除：{d}")
+        if extra.get("code") in (1, 4, 5):
+            sys.exit(extra["code"])
         return
     proxy = c.get("proxy_domains") or []
     direct = c.get("direct_domains") or []
@@ -3621,16 +4194,20 @@ def _after_domain_change(args, cfg):
 
     返回摘要，供 --json 的调用方带出去（allow/deny/route 的 JSON 契约只加字段）。
     """
-    summary = {"hot": [], "needs_restart": [], "restarted": False,
-               "detail": "", "code": 0}
+    summary = {"ok": True, "hot": False, "needs_restart": False, "hot_tags": [],
+               "cold_keys": [], "restarted": False, "detail": "", "code": 0}
     if getattr(args, "no_gen", False):
         return summary
     result = _new_apply_result(cfg)
-    code = _apply_core(cfg, result, want_restart=bool(getattr(args, "restart", False)))
-    summary.update(hot=result.get("applied") or [],
-                   needs_restart=result.get("cold_keys") or [],
+    code = _apply_core(cfg, result, want_restart=bool(getattr(args, "restart", False)),
+                       quiet=bool(getattr(args, "json", False)))
+    summary.update(ok=bool(code in (0, 3)),
+                   hot=bool(result.get("applied")),
+                   needs_restart=bool(result.get("cold_keys")),
+                   hot_tags=list(result.get("applied") or []),
+                   cold_keys=list(result.get("cold_keys") or []),
                    restarted=bool(result.get("restarted")),
-                   detail=result.get("detail") or "", code=code)
+                   detail=result.get("detail") or "", code=int(code))
     if not getattr(args, "json", False):
         # JSON 模式下人话会污染 stdout（App 要解析最后一行），所以只在不带 --json 时说
         _apply_report(result, False)
@@ -3863,7 +4440,12 @@ def cmd_wake(args):
 
     pid = running_pid()
     reloaded, why, downtime = False, "", None
-    if not pid:
+    # 上次「预检重启失败、内核停在停住状态」会记 needs_recovery；下次带
+    # --restart-if-unhealthy 时直接尝试恢复启动，而不是永远只说"内核没在跑"。
+    recovering = bool(state.get("needs_recovery")) and not pid
+    ok_flag = True
+    if not pid and not (recovering and getattr(args, "restart_if_unhealthy", False)
+                        and not getattr(args, "no_reload", False) and cfg is not None):
         why = "内核没在跑"
     elif getattr(args, "no_reload", False):
         why = "带 --no-reload"
@@ -3872,15 +4454,46 @@ def cmd_wake(args):
     elif not getattr(args, "restart_if_unhealthy", False):
         why = ("默认不动内核：醒来自愈只压日志；"
                "确实连不上时用 --restart-if-unhealthy，或 proxyctl apply --restart")
-    elif now - float(state.get("last_restart") or state.get("last_reload") or 0) < WAKE_RELOAD_MIN_GAP:
+    elif not recovering and now - float(state.get("last_restart") or state.get("last_reload") or 0) < WAKE_RELOAD_MIN_GAP:
         why = f"距上次唤醒重启不足 {WAKE_RELOAD_MIN_GAP}s"
+    elif recovering:
+        res = {}
+        try:
+            with _ApplyLock(timeout=5.0):
+                res = prepared_restart(cfg, quiet=True, do_test=False)
+        except TimeoutError as e:
+            res = {"ok": False, "detail": str(e)}
+        if res.get("ok"):
+            reloaded = True
+            downtime = res.get("downtime_ms")
+            state.pop("needs_recovery", None)
+        else:
+            ok_flag = False
+            why = f"恢复启动没做成：{(res.get('detail') or res.get('state') or '').strip()[:120]}"
+            if res.get("state") == "failed":
+                state["needs_recovery"] = True
+            else:
+                # 已回滚 / 零停机失败：内核仍在跑（或没被停），标记不该留到下次
+                state.pop("needs_recovery", None)
     else:
-        # 先探一次：延迟正常就别为一次闪断制造空窗
+        # 先探一次：延迟正常就别为一次闪断制造空窗。第一次不通再等 2s 复测 —
+        # 刚唤醒时网络栈常要一两秒才恢复，单次探测（含探测本身抛异常）容易误判成
+        # "需要重启"；两次都失败才真的走预检重启。
+        delay, why = None, ""
         try:
             name = active_node(cfg)["name"]
-            delay = delay_test(name, api=eff_api_port(cfg), timeout=5)
         except Exception as e:              # 后台动作：探测失败不等于节点坏
-            delay, why = None, f"探测失败：{e}"
+            why = f"探测失败：{e}"
+        else:
+            for attempt in (0, 1):
+                if attempt:
+                    time.sleep(2)
+                try:
+                    delay = delay_test(name, api=eff_api_port(cfg), timeout=5)
+                except Exception:           # 单次探测异常按"不通"处理，继续复测
+                    delay = None
+                if delay:
+                    break
         if delay:
             why = f"延迟 {delay} ms，内核健康，不动它"
         elif not why:
@@ -3893,8 +4506,14 @@ def cmd_wake(args):
             if res.get("ok"):
                 reloaded = True
                 downtime = res.get("downtime_ms")
+                state.pop("needs_recovery", None)
             else:
+                ok_flag = False
                 why = f"重启没做成：{(res.get('detail') or res.get('state') or '').strip()[:120]}"
+                if res.get("state") == "failed":
+                    state["needs_recovery"] = True
+                else:
+                    state.pop("needs_recovery", None)
     if reloaded:
         state["last_reload"] = now
         state["last_restart"] = now
@@ -3917,7 +4536,7 @@ def cmd_wake(args):
             f"已预检重启内核（停机 {downtime} ms）"
             + (f"，日志丢弃 {trimmed // 1024} KB" if trimmed else ""))
     if as_json:
-        out(json.dumps({"ok": True, "core": bool(pid), "reloaded": reloaded,
+        out(json.dumps({"ok": ok_flag, "core": bool(running_pid()), "reloaded": reloaded,
                         "trimmed": trimmed, "skipped": why, "slept": round(gap),
                         "downtime_ms": downtime},
                        ensure_ascii=False))
@@ -4065,7 +4684,9 @@ def cmd_setup(args):
     out(f"\n下一步：\n  proxyctl import          # 从 v2rayN 导入节点\n  proxyctl up              # 启动并开启系统代理\n  proxyctl doctor          # 体检")
 
 
-def _post_start(cfg, sysproxy="auto", do_test=True, tun_strict=True, announce=True):
+def _post_start(cfg, sysproxy="auto", do_test=True, tun_strict=True, announce=True,
+                port=None, api_port=None):
+    """port/api_port: 回滚启动旧配置时显式指定内核实际在听的端口（默认取 cfg）。"""
     """启动成功后的收尾：TUN 健康检查 / 系统代理 / DNS / 连通性自测。
 
     cmd_up 与 apply --restart 共用，避免两条路径的侧效应各写一份、慢慢分叉。
@@ -4077,7 +4698,8 @@ def _post_start(cfg, sysproxy="auto", do_test=True, tun_strict=True, announce=Tr
     """
     res = {"tun_ok": None, "sysproxy": "kept", "delay": None, "error": None}
     if announce:
-        ok(f"内核已启动：pid {running_pid()}  代理 {cfg['client']['listen']}:{eff_port(cfg)}  API {eff_api_port(cfg)}")
+        ok(f"内核已启动：pid {running_pid()}  代理 {cfg['client']['listen']}:"
+           f"{port or eff_port(cfg)}  API {api_port or eff_api_port(cfg)}")
     cur = active_node(cfg)
     if announce:
         out(f"  出口节点：{C_OK}{cur['name']}{C_R}  ({cur['type']} {cur['server']}:{cur['port']})")
@@ -4109,7 +4731,7 @@ def _post_start(cfg, sysproxy="auto", do_test=True, tun_strict=True, announce=Tr
         if sysproxy == "keep":
             pass
         elif sysproxy is True or (sysproxy == "auto" and want):
-            sysproxy_on(cfg)
+            sysproxy_on(cfg, port)
             res["sysproxy"] = "on"
         else:
             sysproxy_off(quiet=True)
@@ -4208,48 +4830,97 @@ def cmd_down(args):
 def cmd_restart(args):
     """重启内核：预检 → 停旧 → 起新 → 健康检查 → 失败自动回滚。
 
-    --port / --api-port / --node 是 up 的参数（覆盖文件那套），带这些时仍走
-    「停 + up」的老路；普通 restart 走 prepared_restart，比老路多做三件事：
-    先校验配置（失败就什么都不停）、停机前先还原系统 DNS、起不来时自动回滚。
+    --port / --api-port / --node / --tun / --no-tun / --sysproxy 都先合入
+    本次使用的 cfg（和覆盖文件），再统一走 prepared_restart —— 不再有
+    「带端口就绕过预检、直接 stop + up」的分叉：那条路失败时不会回滚。
     """
     cfg = load_cfg()
+    old_tun_cfg = tun_configured(cfg)
+    old_tun = old_tun_cfg or utun_ready()
+    sysproxy_mode = None
+    if getattr(args, "no_sysproxy", False):
+        sysproxy_mode = "off"
+    elif getattr(args, "sysproxy", False):
+        sysproxy_mode = "on"
+    tun_arg = None
+    if getattr(args, "tun", False):
+        tun_arg = True
+    elif getattr(args, "no_tun", False):
+        tun_arg = False
+    if tun_arg is not None:
+        cfg["client"].setdefault("tun", {})["enabled"] = tun_arg
+    if getattr(args, "port", None):
+        cfg["client"]["mixed_port"] = int(args.port)
+    if getattr(args, "api_port", None):
+        cfg["client"]["api_port"] = int(args.api_port)
+    node = None
+    if getattr(args, "node", None):
+        node = node_by_name(cfg, args.node)
+        if not node:
+            die(f"没有节点 {args.node}（proxyctl list）")
+        cfg["active"] = node["name"]
+    # overrides 的优先级高于 cfg（eff_port/active_node 都先读它）：带参数重启时
+    # 必须同步更新，否则新参数会被旧 overrides 盖掉。失败时还原，别留下
+    # 「配置回滚了、端口还指着新值」的半套状态。
+    ov = overrides()
+    ov_prev = json.loads(json.dumps(ov))
+    if getattr(args, "port", None):
+        ov["mixed_port"] = int(args.port)
+    if getattr(args, "api_port", None):
+        ov["api_port"] = int(args.api_port)
+    if node is not None:
+        ov["active"] = node["name"]
+    ov_changed = ov != ov_prev
+
+    def _restore_ov():
+        if not ov_changed:
+            return
+        try:
+            if ov_prev:
+                secure_write(OVERRIDE_PATH, json.dumps(ov_prev), 0o600)
+            else:
+                OVERRIDE_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if ov_changed:
+        secure_write(OVERRIDE_PATH, json.dumps(ov), 0o600)
     # 和 cmd_down 一样的 root 守卫：stop_core 在非 root 下会先试 `sudo -n kill`，
     # sudo 时间戳还有效时它真能杀掉 root 内核；而提前的 dns_override_off 被
     # euid==0 挡着不会执行 → utun9 没了、DNS 还指 172.19.0.2，整机断解析。
     # 与其"部分成功"，不如在动手前就拒绝。
-    if tun_configured(cfg) and os.geteuid() != 0:
+    if (tun_configured(cfg) or old_tun_cfg or utun_ready()) and os.geteuid() != 0:
+        _restore_ov()
         die(f"重启 TUN 内核需要 root：要先还原系统 DNS 再停内核\n"
             f"  sudo {Path(__file__).name} restart")
-    if getattr(args, "port", None) or getattr(args, "api_port", None) or getattr(args, "node", None):
-        stop_core(quiet=True)
-        sysproxy_off(quiet=True)
-        time.sleep(0.5)
-        cmd_up(args)
-        return
-    exit_tun = bool(getattr(args, "no_tun", False)) and tun_configured(cfg)
-    if exit_tun:
-        cfg["client"].setdefault("tun", {})["enabled"] = False
     try:
         with _ApplyLock():
             res = prepared_restart(cfg, quiet=False,
-                                  do_test=not getattr(args, "no_test", False))
+                                   do_test=not getattr(args, "no_test", False),
+                                   sysproxy_mode=sysproxy_mode)
     except TimeoutError as e:
+        _restore_ov()
         die(str(e))
     if res["ok"]:
-        if exit_tun:
+        if tun_arg is not None and bool(tun_configured(cfg)) != old_tun_cfg:
             save_cfg(cfg)
-            out("  已退出 TUN 模式（下次 up 只开系统代理；要 TUN 再 sudo up --tun）")
+            if tun_arg is False:
+                out("  已退出 TUN 模式（下次 up 只开系统代理；要 TUN 再 sudo up --tun）")
         ok(f"内核已重启（停机 {res['downtime_ms']} ms）")
         return
+    _restore_ov()
     _fail_restart(res)
 
 
 def _fail_restart(res):
-    """重启失败的统一出口：状态 → 退出码（4 = 已回滚，1 = 什么都没动/都没起来）。"""
+    """重启失败的统一出口：4 = 已回滚，5 = 内核已停，1 = 什么都没动。"""
     state = res.get("state")
     if state == "rolled_back":
         err(res["detail"])
         sys.exit(4)
+    if state == "failed":
+        err(res["detail"])
+        sys.exit(5)
     die(res["detail"])
 
 
@@ -4261,11 +4932,12 @@ def _new_apply_result(cfg, dry=False):
         "downtime_ms": None, "active": None,
         "config": str(RUNTIME / "config.json"),
         "tun": tun_configured(cfg), "detail": "", "dry_run": dry,
+        "code": 0, "state": "ok", "written": False,
     }
 
 
-def _apply_core(cfg, result, dry=False, want_restart=False, do_test=True):
-    """跑一遍 reconcile：改 result，返回退出码（0/1/3/4）。不打印、不退出。
+def _apply_core(cfg, result, dry=False, want_restart=False, do_test=True, quiet=False):
+    """跑一遍 reconcile：改 result，返回退出码（0/1/3/4/5）。不打印、不退出。
 
     cmd_apply 与 allow/deny/route 共用这一条路径 —— 名单改动必须走同一套
     diff/热应用/重启/回滚逻辑，否则又会出现"某条命令假装热生效"的分叉。
@@ -4273,28 +4945,40 @@ def _apply_core(cfg, result, dry=False, want_restart=False, do_test=True):
     pid = running_pid()
     result["pid"] = pid
     if not pid:
-        # 没在跑：只把磁盘上的配置准备好，下次 up 自然生效
-        if not dry:
-            write_config(cfg)
-        result["detail"] = "内核没在跑，配置已写好（proxyctl up 后生效）"
+        # 没在跑：同样先校验期望配置，校验不过就绝不写盘（避免把坏配置留给下次 up）
+        okc, why = check_rendered(cfg)
+        if not okc:
+            result.update(ok=False, state="error", code=1, written=False,
+                          detail=f"配置校验失败（内核没动）：\n{(why or '').strip()[:800]}")
+            return 1
+        if dry:
+            result.update(written=False, state="dry_run", code=0,
+                          detail="内核没在跑（dry-run：未写入任何文件）")
+            return 0
+        write_config(cfg)
+        result.update(written=True, state="not_running", code=0,
+                      detail="内核没在跑，配置已校验并写好（proxyctl up 后生效）")
         return 0
     try:
         lock = _ApplyLock()
         lock.__enter__()
-    except TimeoutError as e:
-        result.update(ok=False, detail=str(e))
+    except (TimeoutError, OSError) as e:
+        result.update(ok=False, state="error", code=1, written=False, detail=str(e))
         return 1
     try:
-        return _apply_plan(cfg, result, dry, want_restart, do_test)
+        code = _apply_plan(cfg, result, dry, want_restart, do_test, quiet=quiet)
+        result["code"] = code
+        return code
     finally:
         lock.__exit__(None, None, None)
 
 
-def _apply_plan(cfg, result, dry, want_restart, do_test):
+def _apply_plan(cfg, result, dry, want_restart, do_test, quiet=False):
     plan = diff_plan(cfg)
     if plan["baseline"]:
-        # 老版本（或刚装好）没有快照：先用证据试着认定运行中的配置，避免无谓重启
-        if baseline_from_running(cfg) is not None:
+        # 老版本（或刚装好）没有快照：先用证据试着认定运行中的配置，避免无谓重启。
+        # dry-run 只读：persist=False 保证一个字节都不写（不建 applied.json）。
+        if baseline_from_running(cfg, persist=not dry) is not None:
             plan = diff_plan(cfg)
     result["cold"] = plan["cold"]
     result["cold_keys"] = [c["key"] for c in plan["cold"]]
@@ -4307,22 +4991,40 @@ def _apply_plan(cfg, result, dry, want_restart, do_test):
         result["hot"] = bool(plan["hot"])
     if dry:
         result["detail"] = _dry_detail(plan)
-        return 3 if result["needs_restart"] else 0
+        code = 3 if result["needs_restart"] else 0
+        result.update(state="dry_run", code=code)
+        return code
     # 磁盘侧：规则集文件补齐（缺文件时 check 会失败）+ 校验期望配置
     ensure_rule_files(cfg)
     okc, why = check_rendered(cfg)
     if not okc:
-        result.update(ok=False, detail=f"配置校验失败（内核没动）：\n{(why or '').strip()[:800]}")
+        result.update(ok=False, state="error", code=1, written=False,
+                      detail=f"配置校验失败（内核没动）：\n{(why or '').strip()[:800]}")
         return 1
+    # 冷重启失败时要同步回滚规则集：必须在 hot_apply 改文件之前快照磁盘内容，
+    # 之后 prepared_restart 再读就已经是新的了（回滚会"回滚到新文件"）。
+    pre_olds = {}
+    for tag, (path, _text) in render_rule_files(cfg).items():
+        try:
+            pre_olds[tag] = path.read_text(errors="ignore") if path.exists() else None
+        except OSError:
+            pre_olds[tag] = None
     if plan["baseline"]:
         # 没有基线就不知道内核在跑什么，只能整段重启，不能假装"热的部分已生效"
         if not want_restart:
-            result["detail"] = "缺少应用快照（升级后第一次）：需要重启一次建立基线"
+            write_config(cfg)
+            result.update(written=True, state="needs_restart", code=3,
+                          detail="缺少应用快照（升级后第一次）：apply 会先自动推断，推断不出来才需要重启一次建立基线")
             return 3
     elif plan["hot"]:
         okh, done, why = hot_apply(cfg, plan)
         if not okh:
-            result.update(ok=False, applied=done, detail=why)
+            # 规则集可能已换了一部分、切节点失败：把真正生效的部分记进快照，
+            # 别让 applied.json 与内核实际状态继续分叉。
+            if done:
+                patch_applied(cfg, [t for t in done if t != "active"])
+            result.update(ok=False, state="error", code=1, written=False,
+                          applied=done, detail=why)
             return 1
         result["applied"] = done
         patch_applied(cfg, [t for t in done if t != "active"],
@@ -4331,21 +5033,34 @@ def _apply_plan(cfg, result, dry, want_restart, do_test):
         if not want_restart:
             # 热的部分已经生效了，剩下的如实告诉用户：exit 3 != 失败
             write_config(cfg)
-            result["detail"] = "以下改动必须重启内核才生效"
+            result.update(written=True, state="needs_restart", code=3,
+                          detail="以下改动必须重启内核才生效")
             return 3
-        res = prepared_restart(cfg, quiet=False, do_test=do_test)
-        result["restarted"] = bool(res["ok"])
+        res = prepared_restart(cfg, quiet=quiet, do_test=do_test, pre_olds=pre_olds)
+        res_state = res.get("state")
+        result["restarted"] = bool(res.get("ok"))
         result["downtime_ms"] = res.get("downtime_ms")
         if res["ok"]:
-            result["cold"] = []
-            result["cold_keys"] = []
-            result["needs_restart"] = False
+            result.update(cold=[], cold_keys=[], needs_restart=False, restarted=True,
+                          written=True, active=live_active(cfg), state="ok", code=0)
             return 0
-        result.update(ok=False, detail=res["detail"])
-        return 4 if res.get("state") == "rolled_back" else 1
+        # 映射退出码：4 已回滚、5 内核已停、1 零停机失败（校验/root 拒绝等）
+        if res_state == "rolled_back":
+            rc = 4
+        elif res_state == "failed":
+            rc = 5
+        else:
+            rc = 1
+        if res_state in ("rolled_back", "failed"):
+            # 回滚/停机后热改动也不在内核里了，别在 JSON 里报"已热生效"
+            result["applied"] = []
+        result.update(ok=False, state=res_state or "error", code=rc, written=False,
+                      detail=res.get("detail") or "")
+        return rc
     # 骨架没变：把磁盘上的 config.json 也刷新到期望态
     write_config(cfg)
     result["active"] = live_active(cfg)
+    result.update(written=True, state="ok", code=0)
     if not result["applied"]:
         result["detail"] = "配置已是最新"
     return 0
@@ -4355,7 +5070,7 @@ def cmd_apply(args):
     """把 nodes.json 的改动应用到运行中的内核。能热则热，不能热就说清楚要重启。
 
     退出码：0 全部生效；3 热的部分已生效、还有改动必须重启；1 什么都没动；
-            4 重启失败但已回滚到旧配置。
+            4 重启失败但已回滚到旧配置；5 重启失败且内核当前已停。
     """
     as_json = getattr(args, "json", False)
     dry = getattr(args, "dry_run", False)
@@ -4363,7 +5078,8 @@ def cmd_apply(args):
     result = _new_apply_result(cfg, dry=dry)
     code = _apply_core(cfg, result, dry=dry,
                        want_restart=getattr(args, "restart", False),
-                       do_test=not getattr(args, "no_test", False))
+                       do_test=not getattr(args, "no_test", False),
+                       quiet=as_json)
     _apply_report(result, as_json)
     if code:
         sys.exit(code)
@@ -4372,7 +5088,7 @@ def cmd_apply(args):
 def _dry_detail(plan):
     parts = []
     if plan["baseline"]:
-        return "缺少应用快照：下一次 apply --restart 会重启一次建立基线"
+        return "缺少应用快照：apply 会先自动推断，推断不出来才需要 apply --restart 重启一次建立基线"
     if plan["hot"]:
         parts.append("可热生效：" + "、".join(plan["hot"]))
     if plan["cold"]:
@@ -4387,7 +5103,12 @@ def _apply_report(result, as_json):
         return
     applied = result.get("applied") or []
     if not result.get("ok"):
-        # 硬失败（校验没过 / 内核拒收 / 重启失败）：只报原因，别再提"跑 apply --restart"
+        # 硬失败（校验没过 / 内核拒收 / 重启失败）：先如实说已经热生效的部分，
+        # 再报原因 —— 热改动是真的进了内核，不能因为后面冷重启被 root 拒绝就隐瞒。
+        if applied:
+            names = {"active": "当前节点"}
+            shown = "、".join(names.get(t, t) for t in applied)
+            ok(f"已热生效（内核没重启）：{shown}")
         err(result.get("detail") or "应用失败")
         return
     if result.get("restarted"):
@@ -4413,11 +5134,25 @@ def cmd_reload(args):
 
     老语义是「能热就热，不能就非零退出并让你重启」；现在能热的会真的热，
     剩下必须重启的用退出码 3 如实报告，而不是一句"配置已热重载"糊过去。
+    --json 仍保留向后兼容字段 reloaded / reason（老客户端只读这两个）。
     """
-    if not getattr(args, "json", False):
+    as_json = getattr(args, "json", False)
+    if not as_json:
         # --json 时 stdout 只留机器可读内容
         info("reload 已并入 apply：能热则热，必须重启的会列出来")
-    cmd_apply(args)
+    dry = getattr(args, "dry_run", False)
+    cfg = load_cfg()
+    result = _new_apply_result(cfg, dry=dry)
+    code = _apply_core(cfg, result, dry=dry,
+                       want_restart=getattr(args, "restart", False),
+                       do_test=not getattr(args, "no_test", False),
+                       quiet=as_json)
+    if as_json:
+        result["reloaded"] = bool(result.get("applied") or result.get("restarted"))
+        result["reason"] = result.get("state")
+    _apply_report(result, as_json)
+    if code:
+        sys.exit(code)
 
 
 def cmd_switch(args):
@@ -4439,6 +5174,9 @@ def cmd_switch(args):
     OVERRIDE_PATH.write_text(json.dumps(ov))
     cfg["active"] = n["name"]
     save_cfg(cfg)
+    # 切换是真的改了内核的出站（PUT /proxies/proxy 成功）：同步 applied.json 的
+    # active，否则下一次 apply 会把"节点被换过"误判成 drift 再热切一遍。
+    patch_applied(cfg, active=n["name"])
     if getattr(args, "json", False):
         d = None if getattr(args, "no_test", False) else delay_test(n["name"])
         out(json.dumps({"ok": True, "node": n["name"], "server": n["server"],
