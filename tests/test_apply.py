@@ -28,7 +28,8 @@ HOME = pathlib.Path(tempfile.mkdtemp(prefix="pc-apply-test-"))
 atexit.register(shutil.rmtree, HOME, ignore_errors=True)
 os.environ["PROXYCTL_HOME"] = str(HOME)
 
-sys.dont_write_bytecode = True        # 不给无扩展名的 proxyctl 留 __pycache__
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"        # 不给无扩展名的 proxyctl 留 __pycache__
 
 _loader = importlib.machinery.SourceFileLoader("pc", str(REPO / "proxyctl"))
 _spec = importlib.util.spec_from_loader("pc", _loader)
@@ -100,12 +101,11 @@ def patches(obj, **vals):
 
 
 # ---------------------------------------------------------------- 打桩：不碰真机
-calls = []
 REAL_SH = pc.sh
-pc.sysproxy_on = lambda cfg=None, *a, **k: calls.append("sysproxy_on")
-pc.sysproxy_off = lambda quiet=False, *a, **k: calls.append("sysproxy_off")
-pc.dns_override_on = lambda cfg, *a, **k: calls.append("dns_on")
-pc.dns_override_off = lambda quiet=False, *a, **k: calls.append("dns_off")
+pc.sysproxy_on = lambda cfg=None, *a, **k: None
+pc.sysproxy_off = lambda quiet=False, *a, **k: None
+pc.dns_override_on = lambda cfg, *a, **k: None
+pc.dns_override_off = lambda quiet=False, *a, **k: None
 pc.dns_misconfigured = lambda cfg=None: []
 pc.utun_ready = lambda iface=None: False      # 默认不是 TUN；否则 restart 会先撞 root 守卫
 pc.delay_test = lambda name, api=None, timeout=6: 12
@@ -260,7 +260,7 @@ else:
 
 
 def fake_validate(cfg, tag, text):
-    if "domainn" in text:
+    if "domainn" in text or " 坏文本 " in text:
         return False, "schema: unknown field domainn"
     return True, ""
 
@@ -364,7 +364,7 @@ posted = []
 
 
 def fake_post(cfg, **kw):
-    posted.append((cfg["client"]["log_level"], kw.get("port")))
+    posted.append((cfg["client"]["tun"]["enabled"], kw.get("port")))
     return {"tun_ok": True, "sysproxy": "kept", "delay": None, "error": None}
 
 
@@ -380,7 +380,7 @@ check(len(started) == 2 and started[1] == str(pc.ROLLBACK_CONFIG_PATH), "第二�
 check("已回滚到旧配置" in res["detail"], "detail 说清发生了什么")
 check((pc.RUNTIME / "config.json").read_text() == old_text, "runtime/config.json 恢复成旧文本")
 check(not pc.ROLLBACK_CONFIG_PATH.exists(), "rollback-config.json 用完即删")
-check(posted and posted[-1][0] == "warn", "_post_start 用的是旧配置（log_level=warn），不是失败的新配置")
+check(posted and posted[-1][:2] == (False, 10808), "_post_start 用的是旧配置（TUN=false / 10808），不是失败的新配置")
 
 fresh("预检重启：/proxies 不一致时先 stop 再回滚（C2）")
 pc.write_config(pc.load_cfg())
@@ -466,9 +466,7 @@ with patches(pc, core_path=lambda cfg=None: CORE_STUB,
              (config_path is not None, "pid 999"),
              stop_core=lambda quiet=False, clear_active=True, strict=True: True,
              record_applied=old_record,
-             _post_start=old_post,
-             os=pc.os):
-    pc.os.geteuid = lambda: 0
+             _post_start=old_post), patches(pc.os, geteuid=lambda: 0):
     res = pc.prepared_restart(new, quiet=True, do_test=False)
 check(res["state"] == "rolled_back", "回滚成功")
 check(recorded and recorded[-1] == (True, 10808), "record_applied 记的是旧配置（TUN=true / 10808）")
@@ -483,9 +481,7 @@ c = pc.load_cfg()
 c["client"]["tun"]["enabled"] = True
 pc.save_cfg(c)
 with patches(pc, core_path=lambda cfg=None: CORE_STUB,
-             check_rendered=lambda cfg: (True, ""),
-             os=pc.os):
-    pc.os.geteuid = lambda: 501
+             check_rendered=lambda cfg: (True, "")), patches(pc.os, geteuid=lambda: 501):
     res = pc.prepared_restart(c, quiet=True, do_test=False)
 check(res["state"] == "root" and res["ok"] is False, "非 root + TUN → state=root")
 check((pc.RUNTIME / "config.json").read_text() == sentinel, "拒绝时绝不覆盖已有 config.json")
@@ -699,6 +695,8 @@ os.utime(conf, (1500, 1500))
 def baseline_with(pid=4242, start=2000, mtime=1500, mismatch="", has_conf=True, persist=True):
     if has_conf:
         os.utime(conf, (mtime, mtime))
+    else:
+        conf.unlink(missing_ok=True)
     with patches(pc, running_pid=lambda: pid,
                  pid_start_epoch=lambda p: start,
                  reload_effect_mismatch=lambda cfg, api_port=None: mismatch,
@@ -707,10 +705,12 @@ def baseline_with(pid=4242, start=2000, mtime=1500, mismatch="", has_conf=True, 
 
 
 pc.clear_applied()
-check(baseline_with(mtime=2000) is None, "配置比进程新 → 不能推断（返回 None）")
+check(baseline_with(start=1000, mtime=2000) is None, "配置比进程新 → 不能推断（返回 None）")
 check(baseline_with(mismatch="节点不一致") is None, "/proxies 与配置不一致 → 不能推断")
 check(baseline_with(pid=None) is None, "没有 pid → 不能推断")
 check(baseline_with(has_conf=False) is None, "没有 runtime/config.json → 不能推断")
+conf.write_text(json.dumps(pc.render_config(pc.load_cfg()), ensure_ascii=False, indent=2))
+os.utime(conf, (1500, 1500))
 pc.clear_applied()
 before_mtime = conf.stat().st_mtime
 got = baseline_with(persist=False)
@@ -833,7 +833,25 @@ def mutate(c, key):
         c["client"]["api_port"] = int(c["client"]["api_port"]) + 1
 
 
+def fake_rs_defs(cfg):
+    # 只改 rule_set 定义里的 path，不动 tag 列表，避免连带改变 route.rules。
+    path = pc.ASSETS / "srss" / ("new.srs" if cfg["client"].get("cn_direct") else "old.srs")
+    return [{"tag": "geosite-private", "type": "local", "format": "binary", "path": str(path)}]
+
+
 for key, _label in pc.COLD_SECTIONS:
+    if key == "route.rule_set":
+        with patches(pc, rule_set_defs=fake_rs_defs):
+            reset()
+            pc.write_config(pc.load_cfg())
+            pc.record_applied(pc.load_cfg())
+            c = pc.load_cfg()
+            mutate(c, key)
+            pc.save_cfg(c)
+            with patches(pc, live_active=lambda cfg=None: None):
+                keys = [x["key"] for x in pc.diff_plan(c)["cold"]]
+        check(keys == [key], f"{key} 改动 → cold 只有 {key}（实际 {keys}）")
+        continue
     reset()
     pc.write_config(pc.load_cfg())
     pc.record_applied(pc.load_cfg())
@@ -866,8 +884,7 @@ with patches(pc, prepared_restart=capture_prepared):
     pc.cmd_restart(types.SimpleNamespace(**{**base_args, "no_sysproxy": True}))
 check(seen[-1]["sysproxy_mode"] == "off", "--no-sysproxy 映射成 sysproxy_mode=off")
 
-with patches(pc, prepared_restart=capture_prepared, os=pc.os):
-    pc.os.geteuid = lambda: 0
+with patches(pc, prepared_restart=capture_prepared), patches(pc.os, geteuid=lambda: 0):
     pc.cmd_restart(types.SimpleNamespace(**{**base_args, "tun": True}))
 check(seen[-1]["tun"] is True, "--tun 写进 cfg 并保留到 prepared_restart")
 check(json.loads(pc.CFG_PATH.read_text())["client"]["tun"]["enabled"] is True, "--tun 成功后持久化")
@@ -923,10 +940,9 @@ for code, want in ((0, True), (3, True), (4, False), (5, False)):
 
 cfg = pc.load_cfg()
 cfg["client"]["tun"]["enabled"] = True
-with patches(pc, tun_configured=lambda cfg: True, os=pc.os):
-    pc.os.geteuid = lambda: 501
+with patches(pc, tun_configured=lambda cfg: True), patches(pc.os, geteuid=lambda: 501):
     with captured() as buf:
-        got = pc._doctor_fix([("apply", "应用改动")], cfg, quiet=True)
+        got = pc._doctor_fix([("apply", "应用改动")], cfg, quiet=False)
 check(got == [] and "sudo" in buf.getvalue(), "TUN + 非 root → 不跑 apply，提示 sudo")
 
 fresh("doctor --json --fix：quiet 传给 _doctor_fix，JSON 只输出一份")
