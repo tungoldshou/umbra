@@ -7,7 +7,7 @@
 
 - TUN 内核必须以 **root** 运行（建虚拟网卡要权限），所以 `up`/`down` 要 `sudo`。
 - TUN 模式下**系统代理是关闭的**（两套一起开会绕开 TUN 的 DNS 劫持）。
-- 封掉全部 IPv6 出站（本机原生 IPv6 本来就不通，不封只会让 CN 站的 AAAA 卡 5 秒）。
+- TUN 接口**只配 IPv4**（`172.19.0.1/30`），不再给 utun9 装 IPv6 地址/路由；DNS 层仍然屏蔽 AAAA。
 
 ## 日常命令
 
@@ -65,6 +65,18 @@ TUN 模式下节点（VPS）**没有 IPv6 出口**。浏览器拿到 AAAA 记录
 用 `NOERROR` 空应答而不是 `NXDOMAIN`——后者会让部分应用把整个域名判成不存在。
 
 只影响 TUN + `block_ipv6` 的组合；非 TUN 模式照常返回 AAAA。
+
+## TUN 只装 IPv4（2026-12-01）
+
+以前为了让 IPv6 也走 TUN 再拒绝，utun9 会同时配 `fdfe:dcba:9876::1/126`。问题是 macOS
+一旦看到 v6 路由，微信这类**自带 HTTPDNS** 的应用会先拿到 CDN 的 AAAA 记录并尝试 IPv6；
+TUN 里的 `ip_version: 6 → reject` 会把它打回，微信图片就加载失败。系统 DNS 的 AAAA 屏蔽
+管不到微信自己的 DNS 缓存，所以文字（已建立的 IPv4 长连接）正常，图片（新连接）打不开。
+
+现在 utun9 只配 v4，sing-box 不会安装 v6 路由；应用在系统层就拿不到可用的 IPv6 路径，
+会自然回落到 IPv4。`block_ipv6` 现在只控制 DNS 层是否屏蔽 AAAA（以及兜底的 reject 规则），
+不再决定 utun9 是否配 v6 地址。代价：本机有原生 IPv6 时，v6 流量会绕过 TUN 直连，
+不再有防泄漏。`ip_version: 6` 的 reject 规则保留作兜底，正常不会命中。
 
 ## DNS 分流：国内走国内 DNS，被墙走远程 DNS（2026-10-22 19:42 加）
 
@@ -151,8 +163,9 @@ sudo ./proxyctl up --tun    # TUN 模式重启内核后才生效（会短暂断�
 {"ip_version": 6, "action": "reject"}     # 必须在 geoip-cn / geosite-cn 之前
 ```
 
-放后面的话，CN 站的 AAAA 会先命中 `geoip-cn → direct`，再挂在 IPv6 拨号超时上（实测 5s 卡顿，
-日志刷 `dial tcp [2404:...]: i/o timeout`）。移到前面后 CN 站 0.1–0.3s，v6 直连 5ms 内被拒。
+TUN 现在只配 v4，正常情况下 v6 包进不了 utun9；这条规则留作兜底。万一某个版本/平台仍装了
+v6 路由，放后面的话，CN 站的 AAAA 会先命中 `geoip-cn → direct`，再挂在 IPv6 拨号超时上
+（实测 5s 卡顿，日志刷 `dial tcp [2404:...]: i/o timeout`）。
 
 ## 回归测试
 
@@ -165,7 +178,8 @@ python3 tests/test_tun.py
 TUN 下禁止开系统代理、pid 复用误判、规则顺序、DNS 分流（gfw 远程 DNS 在 cn 之前、
 proxy_domains 走远程）、广告拦截（规则集加载、NXDOMAIN/reject 均排在 gfw 之前、
 显式名单放行、`ad_block=false` 全关、DNS `strategy=prefer_ipv4`）、
-路由优先级（gfw proxy 在 geoip-cn/geosite-cn 之前）、`repair` 两条分支。
+路由优先级（gfw proxy 在 geoip-cn/geosite-cn 之前）、TUN 只配 v4 且 `utun_ready` 认 v4 地址、
+`repair` 两条分支。
 
 ## hijack-dns 只收 53 端口（2026-10-23 修）
 
@@ -320,5 +334,6 @@ DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to int
 ## 已知边界
 
 - 多播规则（`224.0.0.0/4`、`ff00::/8`）实际不命中——sing-box 不装多播路由，AirDrop/mDNS 走 en0 本来就正常。
+- TUN 只配 IPv4：本机有原生 IPv6 时，v6 流量会绕过 TUN 直连，不再有防泄漏。
 - 新插网卡 / 新 Wi-Fi 的 DNS 会回落到 DHCP，看门狗会在 2 小时内复查并重新强制。
 - 卸载要按顺序：`sudo proxyctl down`（还原 DNS）→ 再删 launchd 项。先删守护进程会让 DNS 停在死 TUN 上。

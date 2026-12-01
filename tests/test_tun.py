@@ -81,6 +81,7 @@ REAL_SYSPROXY_STATE = pc.sysproxy_state
 REAL_SYSPROXY_OFF = pc.sysproxy_off
 REAL_RUNNING_PID = pc.running_pid
 REAL_START_CORE = pc.start_core
+REAL_UTUN_READY = pc.utun_ready
 _ORIG_GLOBALS = (pc.sh, pc.ROOT, pc.ASSETS, pc.CFG_PATH, pc.RUNTIME, pc.PID_PATH,
                  pc.OVERRIDE_PATH, pc.DNS_STATE, pc.LOG_PATH, pc.SYSPROXY_STATE,
                  pc.API_SECRET_PATH, pc.APPLIED_PATH, pc.APPLIED_CONFIG_PATH,
@@ -374,6 +375,23 @@ i_geo = idx(lambda r: "geoip-cn" in (r.get("rule_set") or []))
 i_gsite = idx(lambda r: "geosite-cn" in (r.get("rule_set") or []))
 check(i_v6 is not None and i_v6 < i_geo, f"v6 reject({i_v6}) 在 geoip-cn({i_geo}) 之前")
 check(i_v6 is not None and i_v6 < i_gsite, f"v6 reject({i_v6}) 在 geosite-cn({i_gsite}) 之前")
+
+# ---------------------------------------------------------------- TUN 只装 IPv4
+print("\n[TUN] utun9 只配 IPv4，不装 IPv6（微信自带 HTTPDNS 会先拨 v6）")
+cfg_v4tun = pc.load_cfg()
+cfg_v4tun["client"].setdefault("tun", {})["enabled"] = True
+tun_in = next(i for i in pc.render_config(cfg_v4tun)["inbounds"] if i.get("type") == "tun")
+addrs = tun_in.get("address") or []
+check(addrs == ["172.19.0.1/30"], f"TUN address 只有 v4：{addrs}")
+check(not any(":" in a for a in addrs), "TUN 不再配置 IPv6 地址")
+
+_old_sh, _old_running = pc.sh, pc.running_pid
+pc.running_pid = lambda: 123
+pc.sh = lambda cmd, **kw: (0, "utun9: flags=8051\n\tinet 172.19.0.1 --> 172.19.0.1 netmask 0xfffffffc\n")
+check(REAL_UTUN_READY("utun9") is True, "utun_ready 认 v4 地址")
+pc.sh = lambda cmd, **kw: (0, "utun9: flags=8051\n")
+check(REAL_UTUN_READY("utun9") is False, "没有 v4 地址时 utun_ready=False")
+pc.sh, pc.running_pid = _old_sh, _old_running
 
 # ---------------------------------------------------------------- AAAA 屏蔽
 print("\n[AAAA] TUN 模式下 DNS 必须屏蔽 AAAA（浏览器否则会先连 IPv6 而整站打不开）")

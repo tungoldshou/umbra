@@ -782,9 +782,8 @@ def render_dns(cfg, nodes):
     rules = []
     tun = c.get("tun", {})
     if tun.get("enabled") and tun.get("block_ipv6", True):
-        # TUN 模式下本机没有可用的 IPv6 出口（native v6 不可用 + TUN 内 v6 一律拒绝），
-        # 但浏览器拿到 AAAA 记录后会优先连 IPv6，握手被拒后表现为「网页打不开」。
-        # 直接在 DNS 层回答「无 AAAA」，让所有应用从一开始就只走 IPv4。
+        # TUN 只配 v4，系统层没有可用的 IPv6 路径；但应用拿到 AAAA 后仍可能先拨 v6，
+        # 失败一次再回退。直接在 DNS 层回答「无 AAAA」，让系统解析从一开始就只给 IPv4。
         rules.append({"action": "predefined", "rcode": "NOERROR",
                       "query_type": [28]})
     node_domains = sorted({n["server"] for n in nodes if not is_ip(n["server"])})
@@ -906,7 +905,8 @@ def build_rules(cfg, tun_on, rs):
         # 也不会把 mDNS 塞进代理。命中与否都不影响现状。
         rules.append({"ip_cidr": ["224.0.0.0/4", "ff00::/8"], "outbound": "direct"})
     if tun_on and c.get("tun", {}).get("block_ipv6", True):
-        # 必须先于 geoip-cn/geosite-cn：否则 CN 站的 AAAA 先命中 direct，再挂在 v6 超时上（实测 5s）
+        # TUN 只配 v4，正常不会有 v6 包进来；这条留作兜底：万一某个版本/平台仍装了
+        # v6 路由，也不能让 CN 站的 AAAA 先命中 direct，再挂在 v6 超时上（实测 5s）。
         rules.append({"ip_version": 6, "action": "reject"})
     rules.append({"outbound": "direct", "ip_cidr": [
         "223.5.5.5", "223.6.6.6", "119.29.29.29", "1.12.12.12", "120.53.53.53",
@@ -949,9 +949,12 @@ def render_config(cfg):
                  "listen_port": eff_port(cfg)}]
     tun_on = bool(c.get("tun", {}).get("enabled"))
     if tun_on:
-        # v6 地址必须一起给：只配 v4 时 sing-box 不会加 v6 默认路由，本机有公网 v6 就会裸奔
+        # 只给 v4：不给 utun 配 v6 地址，sing-box 就不会装 v6 路由。macOS 一旦看到
+        # v6 路由，微信这类自带 HTTPDNS 的应用会先拨 IPv6，被 route 里的 v6 reject
+        # 打回后图片加载失败（2026-12-01 实测）。代价：本机有原生 IPv6 时，v6 流量
+        # 会绕过 TUN 直连，不再有防泄漏。
         inbounds.append({"type": "tun", "tag": "tun", "interface_name": tun_iface(),
-                         "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                         "address": ["172.19.0.1/30"],
                          "auto_route": True, "strict_route": True,
                          "stack": "mixed", "mtu": 9000})
 
@@ -2936,13 +2939,13 @@ def tun_configured(cfg):
 
 
 def utun_ready(iface=None):
-    """TUN 是否真的在跑：内核起了 + 接口存在 + 有 v6 地址（v6 是防泄漏的关键）。"""
+    """TUN 是否真的在跑：内核起了 + 接口存在 + 有 v4 地址。"""
     if iface is None:
         iface = tun_iface()
     if not running_pid():
         return False
     rc, o = sh(["ifconfig", iface], timeout=5)
-    return rc == 0 and "fdfe:dcba:9876::1" in (o or "")
+    return rc == 0 and "inet 172.19.0.1" in (o or "")
 
 
 # --------------------------------------------------------------------------- 导入 / 显示
@@ -3493,7 +3496,7 @@ def cmd_doctor(args):
     # --- 以下四项以前只有 status 查、doctor 不查，用户跑 doctor 会误以为体检完整 ---
     if tun_configured(cfg):
         if utun_ready():
-            rec("ok", f"TUN 已接管（{tun_iface()} 有 v6 地址）")
+            rec("ok", f"TUN 已接管（{tun_iface()} 有 v4 地址）")
         elif pid:
             rec("err", f"配置要求 TUN 但 {tun_iface()} 没起来 —— 流量可能绕过内核泄漏")
             problems += 1
