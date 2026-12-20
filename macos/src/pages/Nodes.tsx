@@ -2,7 +2,10 @@
 // 结构：状态点 / 名称+备注 / 类型 / 服务器 / 带宽 / 延迟 / 启用 / 详情；
 // 排序筛选搜索沿用 ui store，测速与切换沿用 data store，无重复动作按钮。
 import { useEffect, useMemo, useState } from "react";
-import { Check, Gauge, Power, PowerOff, RefreshCw, RotateCw, Search, Waypoints } from "lucide-react";
+import { Check, Gauge, Power, PowerOff, RefreshCw, RotateCw, Search, Sparkles, Waypoints, Zap } from "lucide-react";
+import { backend } from "@/lib/backend";
+import { toastError, toastOk } from "@/lib/errors";
+import type { AiNodeCheck } from "@/lib/types";
 import { NodeRow } from "@/components/NodeRow";
 import {
   Card,
@@ -39,6 +42,7 @@ export function NodesPage() {
   const {
     nodes,
     nodesStatus,
+    snapshot,
     delays,
     testing,
     busy,
@@ -55,6 +59,39 @@ export function NodesPage() {
   const setSort = useUiStore((s) => s.setNodesSort);
   const setFilter = useUiStore((s) => s.setNodesFilter);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [checkingAi, setCheckingAi] = useState(false);
+  const [aiChecks, setAiChecks] = useState<Record<string, AiNodeCheck>>({});
+
+  // 启动时静默读一次缓存的 AI 检测结果
+  useEffect(() => {
+    void backend
+      .checkAi({ cached: true })
+      .then((res) => {
+        const map: Record<string, AiNodeCheck> = {};
+        for (const r of res.results) map[r.node] = r;
+        setAiChecks(map);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  async function runCheckAi() {
+    if (checkingAi) return;
+    setCheckingAi(true);
+    try {
+      const res = await backend.checkAi({ cached: false });
+      const map: Record<string, AiNodeCheck> = {};
+      for (const r of res.results) map[r.node] = r;
+      setAiChecks(map);
+      toastOk(
+        "AI 可用性体检完成",
+        res.recommended ? `推荐节点：${res.recommended}` : `${res.results.length} 个节点已检测`,
+      );
+    } catch (error) {
+      toastError(error, "AI 可用性体检失败");
+    } finally {
+      setCheckingAi(false);
+    }
+  }
 
   const total = nodes?.nodes.length ?? 0;
   const activeNode = nodes?.active ?? null;
@@ -123,6 +160,28 @@ export function NodesPage() {
             onClick={() => void loadNodes(true)}
             disabled={nodesStatus === "loading"}
           />
+          {stats.enabled >= 2 && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void switchNode("auto")}
+              disabled={busy != null || snapshot?.active === "auto"}
+              title="切换到 urltest 自动择优分组，按延迟自动选优并在节点故障时秒级切换"
+            >
+              <Zap aria-hidden="true" />
+              {snapshot?.active === "auto" ? "自动择优中" : "自动择优"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void runCheckAi()}
+            disabled={checkingAi || busy != null}
+            title="实测各节点对 OpenAI / Claude / Gemini / Cursor / Copilot 的可用性与出口地区"
+          >
+            <Sparkles aria-hidden="true" />
+            {checkingAi ? "体检中…" : "AI 可用性体检"}
+          </button>
           <button
             type="button"
             className="btn btn-primary"
@@ -299,6 +358,19 @@ export function NodesPage() {
                               }
                             />
                             <Kv k="备注" v={node.remark || "—"} />
+                            {aiChecks[node.name] && (
+                              <Kv
+                                k="AI 解锁"
+                                v={
+                                  <span className="mono" style={{ fontSize: 11 }}>
+                                    [{aiChecks[node.name].country}] {aiChecks[node.name].score}/{aiChecks[node.name].total} ·{" "}
+                                    {Object.values(aiChecks[node.name].services)
+                                      .map((s) => `${s.label}${s.ok ? "✓" : "✗"}`)
+                                      .join(" ")}
+                                  </span>
+                                }
+                              />
+                            )}
                           </div>
                           <div className="nd-detail-actions">
                             {isActive ? (
@@ -317,6 +389,16 @@ export function NodesPage() {
                                 切换到该节点
                               </button>
                             )}
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => void switchNode(node.name, "ai")}
+                              disabled={node.disabled || busy != null || snapshot?.ai_node === node.name}
+                              title="让 AI 专用分组（OpenAI / Claude / Gemini 等）固定走这个节点"
+                            >
+                              <Sparkles aria-hidden="true" />
+                              {snapshot?.ai_node === node.name ? "当前 AI 节点" : "设为 AI 节点"}
+                            </button>
                             <button
                               type="button"
                               className="btn btn-sm"

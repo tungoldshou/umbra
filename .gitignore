@@ -24,7 +24,11 @@ backups/
 dist/
 MANIFEST.json
 
-# Python / 系统杂项
+# Rust 构建产物与仓库根编译出的原生二进制
+/target/
+/proxyctl
+
+# 系统杂项
 __pycache__/
 *.py[cod]
 .DS_Store

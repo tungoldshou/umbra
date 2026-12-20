@@ -129,3 +129,26 @@
 .conn-page .conn-cell-dur {
   color: var(--text-3);
 }
+
+.conn-page .conn-table .conn-col-act {
+  width: 118px;
+}
+
+.conn-page .conn-acts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  opacity: 0.7;
+}
+
+.conn-page .conn-row:hover .conn-acts,
+.conn-page .conn-row:focus-within .conn-acts {
+  opacity: 1;
+}
+
+.conn-page .conn-acts .btn-sm {
+  height: 22px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}

@@ -2,7 +2,9 @@
 // 列：主机（host + ip:port · 进程）/ 规则 / 链路 / 网络 / 上行 / 下行 / 持续；
 // 保留 2 秒轮询、connections 事件、暂停刷新开关与筛选，去掉彩色标签与指标卡。
 import { useEffect, useMemo, useState } from "react";
-import { RefreshCw, Search, Waypoints } from "lucide-react";
+import { RefreshCw, Search, Waypoints, X } from "lucide-react";
+import { backend } from "@/lib/backend";
+import { toastError, toastOk } from "@/lib/errors";
 import {
   Card,
   EmptyState,
@@ -58,7 +60,39 @@ export function ConnectionsPage() {
   const setNetwork = useUiStore((s) => s.setConnNetwork);
   const setRoute = useUiStore((s) => s.setConnRoute);
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [actingId, setActingId] = useState<string | null>(null);
   const now = useNow(1000);
+
+  async function quickRoute(host: string, kind: "direct" | "proxy" | "ai") {
+    const clean = host.trim();
+    if (!clean || /^(\d{1,3}\.){3}\d{1,3}$/.test(clean) || clean.includes(":")) {
+      toastError({ code: "invalid_host", message: "纯 IP 连接无法按域名加规则", hint: null });
+      return;
+    }
+    setActingId(`${kind}:${clean}`);
+    try {
+      await backend.setRoute(kind, "add", [clean]);
+      const label = kind === "direct" ? "直连" : kind === "ai" ? "AI 组" : "代理";
+      toastOk(`已将 ${clean} 加入${label}`, "热生效（新连接立即走新规则）");
+    } catch (error) {
+      toastError(error, "修改分流失败");
+    } finally {
+      setActingId(null);
+    }
+  }
+
+  async function disconnect(id: string) {
+    setActingId(`close:${id}`);
+    try {
+      await backend.closeConnection(id);
+      toastOk("已断开连接");
+      void loadConnections();
+    } catch (error) {
+      toastError(error, "断开连接失败");
+    } finally {
+      setActingId(null);
+    }
+  }
 
   // usePolling 第一次要等一个间隔才触发，首屏会停在 Skeleton；进页面先主动拉一次。
   useEffect(() => {
@@ -211,6 +245,7 @@ export function ConnectionsPage() {
                 <col className="conn-col-num" />
                 <col className="conn-col-num" />
                 <col className="conn-col-dur" />
+                <col className="conn-col-act" />
               </colgroup>
               <thead>
                 <tr>
@@ -228,6 +263,9 @@ export function ConnectionsPage() {
                   </th>
                   <th scope="col" className="right">
                     持续
+                  </th>
+                  <th scope="col" className="right">
+                    操作
                   </th>
                 </tr>
               </thead>
@@ -275,6 +313,42 @@ export function ConnectionsPage() {
                         title={seconds == null ? "—" : `已持续 ${formatDuration(seconds)}`}
                       >
                         {seconds == null ? "—" : formatAge(seconds)}
+                      </td>
+                      <td className="conn-cell-act right">
+                        <span className="conn-acts">
+                          {row.host && row.host !== row.destination_ip && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={actingId != null}
+                                onClick={() => void quickRoute(row.host, direct ? "proxy" : "direct")}
+                                title={direct ? `将 ${row.host} 改走代理` : `将 ${row.host} 改走直连`}
+                              >
+                                {direct ? "代理" : "直连"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={actingId != null}
+                                onClick={() => void quickRoute(row.host, "ai")}
+                                title={`将 ${row.host} 加入 AI 专用组`}
+                              >
+                                AI
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-icon btn-ghost"
+                            disabled={actingId != null}
+                            aria-label="断开连接"
+                            title="断开该连接"
+                            onClick={() => void disconnect(row.id)}
+                          >
+                            <X aria-hidden="true" />
+                          </button>
+                        </span>
                       </td>
                     </tr>
                   );

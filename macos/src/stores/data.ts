@@ -84,7 +84,8 @@ interface DataState {
   loadNodes: (refresh?: boolean) => Promise<void>;
   testNodes: () => Promise<void>;
   testOne: (name: string) => Promise<void>;
-  switchNode: (name: string) => Promise<boolean>;
+  switchNode: (name: string, group?: "proxy" | "ai") => Promise<boolean>;
+  setMode: (mode: "Rule" | "Global" | "Direct") => Promise<boolean>;
   toggleNode: (name: string, enabled: boolean) => Promise<boolean>;
 
   loadTraffic: (hours: number) => Promise<void>;
@@ -258,24 +259,49 @@ export const useDataStore = create<DataState>()((set, get) => ({
     }
   },
 
-  switchNode: async (name) => {
+  switchNode: async (name, group = "proxy") => {
     if (get().busy) return false;
-    set({ busy: `switch:${name}` });
+    set({ busy: `switch:${group}:${name}` });
     try {
-      const result = await backend.switchNode(name);
+      const result = await backend.switchNode(name, group);
       if (!result.ok) {
         toastError({ code: "switch_failed", message: `切换到 ${name} 失败`, hint: "请确认内核已启动" });
         return false;
       }
-      toastOk(`已切换到 ${name}`, result.delay != null ? `延迟 ${result.delay} ms` : undefined);
-      set((state) => ({
-        nodes: state.nodes ? { ...state.nodes, active: name } : state.nodes,
-        delays: result.delay != null ? { ...state.delays, [name]: result.delay } : state.delays,
-      }));
+      toastOk(
+        group === "ai" ? `AI 分组已切到 ${name}` : `已切换到 ${name}`,
+        result.delay != null ? `延迟 ${result.delay} ms` : undefined,
+      );
+      if (group === "proxy") {
+        set((state) => ({
+          nodes: state.nodes ? { ...state.nodes, active: name } : state.nodes,
+          delays: result.delay != null ? { ...state.delays, [name]: result.delay } : state.delays,
+        }));
+      }
       await Promise.all([get().loadNodes(false), get().loadSnapshot()]);
       return true;
     } catch (error) {
       toastError(error, `切换到 ${name} 失败`);
+      return false;
+    } finally {
+      set({ busy: null });
+    }
+  },
+
+  setMode: async (mode) => {
+    if (get().busy) return false;
+    set({ busy: `mode:${mode}` });
+    try {
+      const next = await backend.setMode(mode);
+      const label = next === "Global" ? "全局代理" : next === "Direct" ? "全部直连" : "智能分流";
+      toastOk(`分流模式：${label}`);
+      set((state) => ({
+        snapshot: state.snapshot ? { ...state.snapshot, clash_mode: next } : state.snapshot,
+      }));
+      await get().loadSnapshot();
+      return true;
+    } catch (error) {
+      toastError(error, "切换分流模式失败");
       return false;
     } finally {
       set({ busy: null });

@@ -6,7 +6,7 @@
 #   bash systemd/install.sh status     # 查看启用状态与路径是否匹配当前安装目录
 #   bash systemd/install.sh uninstall  # 全部停用并删除生成的 unit 文件
 #
-# 说明：systemd/ 下的 *.service / *.timer 是模板，__ROOT__ 与 __PYTHON__ 是占位符；
+# 说明：systemd/ 下的 *.service / *.timer 是模板，__ROOT__ 是唯一的占位符；
 # 本脚本按实际安装目录渲染到 ~/.config/systemd/user 再启用。目录搬家后重跑一次即可，
 # 不要手改 ~/.config/systemd/user 里的副本。
 #
@@ -25,26 +25,6 @@ templates() {
   done
 }
 
-# 探测 python3：模板里用 __PYTHON__ 占位，避免硬编码 /opt/homebrew 或 /usr/bin。
-# 顺序：$PYTHON → PATH 里的 python3 → 常见安装位置。和 launchd/install.sh 保持一致。
-detect_python() {
-  if [ -n "${PYTHON:-}" ] && [ -x "$PYTHON" ]; then
-    echo "$PYTHON"
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    command -v python3
-    return 0
-  fi
-  for p in /usr/local/bin/python3 /usr/bin/python3 /opt/homebrew/bin/python3; do
-    if [ -x "$p" ]; then
-      echo "$p"
-      return 0
-    fi
-  done
-  return 1
-}
-
 # systemd 不存在 / 用户实例没起来时要明确报错，别让用户对着一堆 "command not found" 猜。
 require_systemd() {
   if ! command -v systemctl >/dev/null 2>&1; then
@@ -60,10 +40,7 @@ require_systemd() {
   fi
 }
 
-PYTHON_BIN="$(detect_python || true)"
-[ -n "$PYTHON_BIN" ] || { echo "✘ 找不到 python3（设 PYTHON=/path/to/python3 再试）"; exit 1; }
-
-render() { sed -e "s|__ROOT__|$ROOT|g" -e "s|__PYTHON__|$PYTHON_BIN|g" "$1"; }
+render() { sed -e "s|__ROOT__|$ROOT|g" "$1"; }
 
 # 带 .timer 的服务由 timer 触发，不要单独 enable 服务本体。
 has_timer() {
@@ -129,7 +106,6 @@ case "$CMD" in
     ;;
   status)
     echo "安装目录：$ROOT"
-    echo "python3：  $PYTHON_BIN"
     echo "unit 目录：$UNIT_DIR"
     if command -v systemctl >/dev/null 2>&1; then
       systemctl --user list-timers --all --no-pager 2>/dev/null | grep -i "proxyctl" \
@@ -142,7 +118,7 @@ case "$CMD" in
       dst="$UNIT_DIR/$name"
       if [ ! -f "$dst" ]; then
         echo "  $name: 未安装"
-      elif grep -q "__ROOT__\|__PYTHON__" "$dst"; then
+      elif grep -q "__ROOT__" "$dst"; then
         echo "  $name: 已安装，但占位符没替换干净（重跑 install）"
       elif grep -q "$ROOT" "$dst"; then
         echo "  $name: 已安装，路径匹配当前目录"

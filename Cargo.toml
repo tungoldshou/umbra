@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proxyctl-core",
+    "crates/proxyctl-sys",
+    "crates/proxyctl-sub",
+    "crates/proxyctl-ai",
+    "crates/proxyctl-ops",
+    "crates/proxyctl-cli",
+]
+
+[workspace.package]
+version = "0.3.6"
+edition = "2021"
+authors = ["zc"]
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+flate2 = "1"
+hex = "0.4"
+libc = "0.2"
+once_cell = "1"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+url = "2"
+urlencoding = "2"
+
+proxyctl-core = { path = "crates/proxyctl-core" }
+proxyctl-sys = { path = "crates/proxyctl-sys" }
+proxyctl-sub = { path = "crates/proxyctl-sub" }
+proxyctl-ai = { path = "crates/proxyctl-ai" }
+proxyctl-ops = { path = "crates/proxyctl-ops" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

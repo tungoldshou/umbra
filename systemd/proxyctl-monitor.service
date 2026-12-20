@@ -1,5 +1,5 @@
 # proxyctl VPS 监控：写运行状态 + 必要时发通知（对应 com.zc.proxyctl.monitor.plist）
-# 模板占位符：__ROOT__ / __PYTHON__
+# 模板占位符：__ROOT__
 [Unit]
 Description=proxyctl VPS 监控
 Documentation=file://__ROOT__/README.md
@@ -9,7 +9,7 @@ Type=oneshot
 WorkingDirectory=__ROOT__
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
 ExecStartPre=/bin/mkdir -p __ROOT__/runtime
-ExecStart=__PYTHON__ __ROOT__/monitor-vps.py --quiet
+ExecStart=__ROOT__/proxyctl monitor-vps --quiet
 SyslogIdentifier=proxyctl-monitor
 TimeoutStartSec=10min
 Nice=10

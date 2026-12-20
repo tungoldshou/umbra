@@ -1,14 +1,14 @@
 //! 全局状态（Tauri managed state）。
 //!
 //! 里面存的东西分两类：
-//! - **配置类**（settings / paths / python）：进程生命周期内基本不变，改设置后重建；
+//! - **配置类**（settings / paths）：进程生命周期内基本不变，改设置后重建；
 //! - **缓存类**（snapshot / traffic / helper / log_offset）：给事件循环和窗口首帧用，
 //!   避免「打开面板时白屏等 2 秒」。
 //!
 //! 锁用 std::sync::RwLock（不是 tokio 的）：临界区都是内存读写，没有 await，
 //! 用异步锁反而要小心 Send。**绝不跨 await 持锁**。
 
-use crate::cli::{detect_python, Cli, PythonInfo};
+use crate::cli::Cli;
 use crate::config::{detect_root, Paths};
 use crate::dto::{HelperState, Snapshot, TrafficSample};
 use crate::error::AppResult;
@@ -23,7 +23,6 @@ pub const TRAFFIC_CAP: usize = 720;
 struct Core {
     settings: Settings,
     paths: Paths,
-    python: Option<PythonInfo>,
     /// 上次 bootstrap/status 的解析结果，事件循环直接复用。
     snapshot: Option<Snapshot>,
     traffic: VecDeque<TrafficSample>,
@@ -39,7 +38,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 启动时探测一次：根目录 + 解释器。探测失败不 panic —— 应用要能起来，
+    /// 启动时探测一次仓库根目录。探测失败不 panic —— 应用要能起来，
     /// 让用户在设置页里手动指路径。
     pub fn new() -> Self {
         let settings = Settings::load();
@@ -49,12 +48,10 @@ impl AppState {
                 .map(Paths::new)
                 .unwrap_or_else(|_| Paths::new("."))
         });
-        let python = detect_python(settings.python.as_deref()).ok();
         Self {
             core: RwLock::new(Core {
                 settings,
                 paths,
-                python,
                 snapshot: None,
                 traffic: VecDeque::new(),
                 helper: HelperState::default(),
@@ -85,45 +82,18 @@ impl AppState {
         self.read().paths.clone()
     }
 
-    pub fn python(&self) -> Option<PythonInfo> {
-        self.read().python.clone()
-    }
-
-    /// 解释器路径（探测失败时给个占位，让 spawn 报出可读的错误而不是 panic）。
-    pub fn python_path(&self) -> std::path::PathBuf {
-        self.read()
-            .python
-            .as_ref()
-            .map(|p| p.path.clone())
-            .unwrap_or_else(|| std::path::PathBuf::from("/usr/bin/python3"))
-    }
-
     pub fn cli(&self) -> Cli {
-        let core = self.read();
-        let python = core
-            .python
-            .as_ref()
-            .map(|p| p.path.clone())
-            .unwrap_or_else(|| std::path::PathBuf::from("/usr/bin/python3"));
-        Cli::new(core.paths.root.clone(), python)
+        Cli::new(self.read().paths.root.clone())
     }
 
-    /// 改完设置后重新探测根目录/解释器；返回生效后的设置。
-    ///
-    /// 根目录探测失败 → 报错（用户指错了目录，必须让他知道）；
-    /// 解释器探测失败 → **不报错**，沿用旧解释器：用户可能只是想先存下根目录，
-    /// 装完 python 再回来；这里把错误留在 `python_error` 里给设置页提示。
+    /// 改完设置后重新探测根目录；返回生效后的设置。
     pub fn reinit(&self, settings: Settings) -> AppResult<Settings> {
         let paths = detect_root(settings.root.as_deref())?;
-        let python = detect_python(settings.python.as_deref()).ok();
         let log_len = std::fs::metadata(paths.singbox_log())
             .map(|m| m.len())
             .unwrap_or(0);
         let mut core = self.write();
         core.paths = paths;
-        if python.is_some() {
-            core.python = python;
-        }
         core.settings = settings;
         // 换了仓库根，旧快照失效；日志偏移要按新文件的实际长度重置。
         // 以前固定写 0，等于把整份历史日志（最大 8MB、几万行）当增量重推一次。
@@ -212,7 +182,7 @@ mod tests {
     #[test]
     fn state_boots_even_without_proxyctl_root() {
         let st = AppState::new();
-        // 不 panic 就算过：根目录/解释器都可能探测不到。
+        // 不 panic 就算过：根目录可能探测不到。
         assert!(!st.paths().root.display().to_string().is_empty());
         assert_eq!(st.settings().poll.snapshot, 3);
     }

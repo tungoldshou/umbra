@@ -250,6 +250,7 @@ PKG_DIR="$(printf '%s' "$TOPS" | head -1)"
 PKG_DIR="${PKG_DIR%/}"
 ok "解压到 $(basename "$PKG_DIR")"
 [ -f "$PKG_DIR/install.sh" ] || die "包里没有 install.sh" "不是有效的 proxyctl 发布包"
+[ -f "$PKG_DIR/proxyctl" ] || die "包里没有原生二进制 proxyctl" "不是有效的 proxyctl 发布包"
 
 step "运行安装器"
 info "bash $PKG_DIR/install.sh $PASSTHRU"

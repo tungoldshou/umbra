@@ -1,9 +1,10 @@
 // 设置：通用 / 连接 / 内核 / 特权助手 / 数据与更新 / 关于。
 // 两列纵向堆叠，所有设置项统一 34px 发丝线行；交互强调只有 --accent 单蓝。
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   ArrowUpCircle,
+  Copy,
   Download,
   FolderOpen,
   Info,
@@ -11,14 +12,16 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Wrench,
 } from "lucide-react";
 import { backend } from "@/lib/backend";
 import { toastError, toastInfo, toastOk } from "@/lib/errors";
 import { formatDuration } from "@/lib/format";
+import { copyText } from "@/lib/hooks";
 import { quitApp } from "@/lib/window";
-import type { ThemeMode, UpdateInfo } from "@/lib/types";
+import type { AiConfigSafe, ThemeMode, UpdateInfo } from "@/lib/types";
 import { useDataStore } from "@/stores/data";
 import { useUiStore } from "@/stores/ui";
 import { Card, ErrorState, PageHeader, Segmented, Skeleton, Switch } from "@/components/primitives";
@@ -34,6 +37,9 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string }> = [
 const TAG_LABEL: Record<string, string> = {
   "pc-proxy-domains": "走代理名单",
   "pc-direct-domains": "直连名单",
+  "pc-ai-domains": "AI 专用名单",
+  "pc-proxy-processes": "代理进程名单",
+  "pc-direct-processes": "直连进程名单",
   active: "当前节点",
 };
 
@@ -58,6 +64,56 @@ export function SettingsPage() {
 
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [checking, setChecking] = useState(false);
+
+  const [aiCfg, setAiCfg] = useState<AiConfigSafe | null>(null);
+  const [aiProvider, setAiProvider] = useState("openai");
+  const [aiEndpoint, setAiEndpoint] = useState("");
+  const [aiModel, setAiModel] = useState("");
+  const [aiKeyDraft, setAiKeyDraft] = useState("");
+  const [savingAi, setSavingAi] = useState(false);
+
+  useEffect(() => {
+    void backend
+      .aiConfigGet()
+      .then((cfg) => {
+        setAiCfg(cfg);
+        setAiProvider(cfg.provider);
+        setAiEndpoint(cfg.endpoint);
+        setAiModel(cfg.model);
+      })
+      .catch(() => undefined);
+  }, []);
+
+  async function saveAiConfig() {
+    if (savingAi) return;
+    setSavingAi(true);
+    try {
+      const next = await backend.aiConfigSave({
+        provider: aiProvider,
+        endpoint: aiEndpoint,
+        model: aiModel,
+        ...(aiKeyDraft.trim() ? { apiKey: aiKeyDraft.trim() } : {}),
+      });
+      setAiCfg(next);
+      setAiKeyDraft("");
+      toastOk("AI 接口配置已保存", `${next.provider} · ${next.model}`);
+    } catch (error) {
+      toastError(error, "保存 AI 配置失败");
+    } finally {
+      setSavingAi(false);
+    }
+  }
+
+  async function copyMcpSnippet() {
+    const cliPath = `${boot?.root ?? "/Users/zc/Projects/proxyctl"}/proxyctl`;
+    const snippet = JSON.stringify(
+      { mcpServers: { proxyctl: { command: cliPath, args: ["mcp"] } } },
+      null,
+      2,
+    );
+    const ok = await copyText(snippet);
+    if (ok) toastOk("已复制 MCP 配置", "可粘贴到 Claude Code / Cursor / T3 Code MCP 配置中");
+  }
 
   const settings = boot?.settings ?? null;
   const helper = boot?.helper ?? null;
@@ -342,14 +398,6 @@ export function SettingsPage() {
                 </span>
               </div>
             </div>
-            <div className="field">
-              <span className="field-label">Python 运行时</span>
-              <div className="field-trail mono field-trail-long">
-                <span className="field-item" title={boot.python}>
-                  {boot.python}
-                </span>
-              </div>
-            </div>
             {snapshot?.applied &&
             (snapshot.applied.baseline || snapshot.applied.cold.length > 0 || snapshot.applied.drift.length > 0) ? (
               <div className="applied-badges">
@@ -453,6 +501,87 @@ export function SettingsPage() {
               >
                 <Trash2 aria-hidden="true" />
                 卸载助手
+              </button>
+            </div>
+          </Card>
+
+          <Card
+            title="AI 助手与 MCP"
+            subtitle="不配置也可使用本地分流引擎；配置后开启 LLM 深度分析"
+          >
+            <div className="field">
+              <span className="field-label">协议</span>
+              <div className="field-trail">
+                <Segmented
+                  size="sm"
+                  ariaLabel="AI 接口协议"
+                  value={aiProvider as "openai" | "anthropic" | "ollama"}
+                  options={[
+                    { value: "openai", label: "OpenAI 兼容" },
+                    { value: "anthropic", label: "Anthropic" },
+                    { value: "ollama", label: "Ollama" },
+                  ]}
+                  onChange={(p) => setAiProvider(p)}
+                />
+              </div>
+            </div>
+            <div className="field">
+              <span className="field-label">接口地址</span>
+              <div className="field-trail" style={{ flex: 1, maxWidth: 260 }}>
+                <input
+                  className="input"
+                  type="text"
+                  style={{ width: "100%", height: 26, fontSize: 11.5 }}
+                  placeholder="https://api.openai.com/v1"
+                  value={aiEndpoint}
+                  onChange={(e) => setAiEndpoint(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="field">
+              <span className="field-label">模型</span>
+              <div className="field-trail" style={{ flex: 1, maxWidth: 260 }}>
+                <input
+                  className="input"
+                  type="text"
+                  style={{ width: "100%", height: 26, fontSize: 11.5 }}
+                  placeholder="gpt-4o-mini / qwen2.5:7b"
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="field">
+              <div>
+                <div className="field-label">API Key</div>
+                <div className="field-hint">
+                  {aiCfg?.has_api_key ? `已保存（${aiCfg.api_key_masked}），留空不修改` : "仅存本地 nodes.json (0600)"}
+                </div>
+              </div>
+              <div className="field-trail" style={{ flex: 1, maxWidth: 220 }}>
+                <input
+                  className="input"
+                  type="password"
+                  style={{ width: "100%", height: 26, fontSize: 11.5 }}
+                  placeholder={aiCfg?.has_api_key ? "输入新密钥以覆盖" : "sk-...（Ollama 可留空）"}
+                  value={aiKeyDraft}
+                  onChange={(e) => setAiKeyDraft(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="settings-actions">
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={savingAi}
+                onClick={() => void saveAiConfig()}
+              >
+                <Sparkles aria-hidden="true" />
+                {savingAi ? "保存中…" : "保存 AI 配置"}
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => void copyMcpSnippet()}>
+                <Copy aria-hidden="true" />
+                复制 MCP 配置
               </button>
             </div>
           </Card>

@@ -133,7 +133,7 @@ impl Clash {
             .to_string())
     }
 
-    /// 热切换：PUT /proxies/proxy。比 `proxyctl switch`（起 python）快得多，
+    /// 热切换：PUT /proxies/proxy。比 `proxyctl switch`（起 CLI 进程）快得多，
     /// 但**不改** nodes.json —— 持久化由调用方决定要不要补 CLI。
     pub async fn switch(&self, name: &str) -> AppResult<()> {
         let resp = self
@@ -176,6 +176,48 @@ impl Clash {
     pub async fn connections(&self) -> AppResult<ConnectionsPayload> {
         let v = self.get_json("/connections").await?;
         Ok(parse_connections(&v))
+    }
+
+    /// 断开单条活动连接（DELETE /connections/{id}）。
+    pub async fn close_connection(&self, id: &str) -> AppResult<()> {
+        let path = format!("/connections/{}", urlencoding::encode(id));
+        let resp = self
+            .req(reqwest::Method::DELETE, &path)
+            .send()
+            .await
+            .map_err(AppError::clash_unreachable)?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT || resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(AppError::new(
+            "close_conn_failed",
+            format!("断开连接失败（HTTP {}）：{}", status.as_u16(), body.trim()),
+        ))
+    }
+
+    /// 热切换分流模式（PATCH /configs {"mode": "Rule"|"Global"|"Direct"}）。
+    pub async fn set_mode(&self, mode: &str) -> AppResult<String> {
+        let resp = self
+            .req(reqwest::Method::PATCH, "/configs")
+            .json(&serde_json::json!({ "mode": mode }))
+            .send()
+            .await
+            .map_err(AppError::clash_unreachable)?;
+        if resp.status() == reqwest::StatusCode::NO_CONTENT || resp.status().is_success() {
+            return Ok(mode.to_string());
+        }
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(AppError::new(
+            "mode_failed",
+            format!(
+                "切换分流模式失败（HTTP {}）：{}",
+                status.as_u16(),
+                body.trim()
+            ),
+        ))
     }
 
     /// 建立 /traffic 长连接。返回按行切好的字节流，由事件循环自己解析。

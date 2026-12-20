@@ -70,7 +70,8 @@ impl Settings {
     /// 把前端传来的部分补丁合并进来。返回是否有改动（用于决定要不要落盘/生效）。
     ///
     /// 未知字段直接忽略：前端未来加字段时老后端不该报错。
-    /// null 语义：root/python 传 null = 清除（回到自动探测）。
+    /// 历史遗留的 `python` 字段同样被忽略（原生 Rust 二进制不再需要解释器）。
+    /// null 语义：root 传 null = 清除（回到自动探测）。
     pub fn apply_patch(&mut self, patch: &Value) -> bool {
         let Some(obj) = patch.as_object() else {
             return false;
@@ -84,16 +85,6 @@ impl Settings {
                 .filter(|s| !s.is_empty());
             if next != self.root {
                 self.root = next;
-                changed = true;
-            }
-        }
-        if let Some(v) = obj.get("python") {
-            let next = v
-                .as_str()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if next != self.python {
-                self.python = next;
                 changed = true;
             }
         }
@@ -201,6 +192,32 @@ mod tests {
         assert_eq!(back.theme, "system");
         assert_eq!(back.poll.logs, 800);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_python_field_is_ignored() {
+        // 老版本 settings.json 里有 "python" 字段：必须能正常加载、其余字段不丢。
+        let dir = std::env::temp_dir().join(format!("pc-settings-legacy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"root":"/r","python":"/opt/homebrew/bin/python3","theme":"light",
+                "tray_title":false,"launch_at_login":true,"reduce_motion":false,
+                "poll":{"snapshot":5,"connections":3,"logs":700}}"#,
+        )
+        .unwrap();
+        let s = Settings::load_from(&path);
+        assert_eq!(s.root.as_deref(), Some("/r"));
+        assert_eq!(s.theme, "light");
+        assert!(!s.tray_title);
+        assert_eq!(s.poll.snapshot, 5);
+        assert!(!serde_json::to_string(&s).unwrap().contains("python"));
+        std::fs::remove_dir_all(&dir).ok();
+
+        // 前端旧补丁里带 python 字段也不能报错或标记为改动。
+        let mut s = Settings::default();
+        assert!(!s.apply_patch(&serde_json::json!({ "python": "/usr/bin/python3" })));
     }
 
     #[test]

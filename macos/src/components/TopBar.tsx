@@ -1,7 +1,7 @@
 // 顶栏 v0.4：品牌 + 一行状态摘要 + 主题 / 菜单。
 // 设计：没有胶囊、没有渐变；状态只用圆点 + 文本，点击回概览。
 import { useEffect, useRef, useState } from "react";
-import { FolderOpen, Info, MoreHorizontal, Moon, Network, Power, RefreshCw, Sun } from "lucide-react";
+import { FolderOpen, Info, MoreHorizontal, Moon, Network, Power, RefreshCw, Sparkles, Sun } from "lucide-react";
 import { backend } from "@/lib/backend";
 import { toastError, toastInfo, toastOk } from "@/lib/errors";
 import { quitApp } from "@/lib/window";
@@ -9,7 +9,7 @@ import { useDataStore } from "@/stores/data";
 import { useUiStore } from "@/stores/ui";
 import { DelayPill, IconButton, StatusDot } from "@/components/primitives";
 
-export function TopBar() {
+export function TopBar({ onOpenAi }: { onOpenAi?: () => void }) {
   const snapshot = useDataStore((state) => state.snapshot);
   const boot = useDataStore((state) => state.boot);
   const nodes = useDataStore((state) => state.nodes);
@@ -165,6 +165,17 @@ export function TopBar() {
       <span className="topbar-spacer" />
 
       <div className="topbar-actions no-drag">
+        {onOpenAi && (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={onOpenAi}
+            title="AI 分流与排障助手（⌘K）"
+          >
+            <Sparkles aria-hidden="true" />
+            <span>AI 助手</span>
+          </button>
+        )}
         <IconButton icon={resolvedTheme === "dark" ? Sun : Moon} label={themeLabel} onClick={toggleTheme} />
         <div className="topbar-menu" ref={menuRef}>
           <button

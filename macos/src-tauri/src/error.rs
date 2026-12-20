@@ -46,11 +46,6 @@ impl AppError {
         .hint("在「设置 → 通用 → 仓库根目录」里指向 proxyctl 所在目录")
     }
 
-    pub fn python_missing() -> Self {
-        Self::new("python_missing", "找不到可用的 python3（需要 3.9+）")
-            .hint("装 Homebrew python3，或在「设置 → 通用」里指定解释器路径")
-    }
-
     pub fn timeout(what: &str, secs: u64) -> Self {
         Self::new(
             "timeout",

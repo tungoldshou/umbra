@@ -4,7 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import * as mock from "./mock";
 import type {
+  AdviseReport,
+  AiCheckReport,
+  AiConfigSafe,
   ApplyResult,
+  AskResult,
   BackendEvent,
   Bootstrap,
   ConnectionsPayload,
@@ -19,6 +23,7 @@ import type {
   PrivResult,
   RouteChange,
   RouteLists,
+  RulesUpdateResult,
   Settings,
   Snapshot,
   SwitchResult,
@@ -48,8 +53,16 @@ export const backend = {
           .then(() => mock.listNodes())
       : invoke<NodeList>("set_node_enabled", { name, enabled }),
 
-  switchNode: (name: string): Promise<SwitchResult> =>
-    USE_MOCK ? mock.switchNode(name) : invoke<SwitchResult>("switch_node", { name }),
+  switchNode: (name: string, group?: "proxy" | "ai"): Promise<SwitchResult> =>
+    USE_MOCK
+      ? mock.switchNode(name, group)
+      : invoke<SwitchResult>("switch_node", { name, group: group ?? null }),
+
+  setMode: (mode: "Rule" | "Global" | "Direct"): Promise<string> =>
+    USE_MOCK ? mock.setMode(mode) : invoke<string>("set_mode", { mode }),
+
+  closeConnection: (id: string): Promise<void> =>
+    USE_MOCK ? mock.closeConnection(id) : invoke<void>("close_connection", { id }),
 
   testNodes: (names?: string[]): Promise<DelayMap> =>
     USE_MOCK ? mock.testNodes(names) : invoke<DelayMap>("test_nodes", { names: names ?? null }),
@@ -64,13 +77,58 @@ export const backend = {
     USE_MOCK ? mock.getRoute() : invoke<RouteLists>("route"),
 
   setRoute: (
-    kind: "proxy" | "direct",
+    kind: "proxy" | "direct" | "ai",
     action: "add" | "remove" | "clear",
     domains: string[],
   ): Promise<RouteChange> =>
     USE_MOCK
       ? mock.setRoute(kind, action, domains)
       : invoke<RouteChange>("set_route", { kind, action, domains }),
+
+  setProcessRoute: (
+    kind: "proxy" | "direct",
+    action: "add" | "remove" | "clear",
+    names: string[],
+  ): Promise<RouteChange> =>
+    USE_MOCK
+      ? mock.setProcessRoute(kind, action, names)
+      : invoke<RouteChange>("set_process_route", { kind, action, names }),
+
+  rulesUpdate: (): Promise<RulesUpdateResult> =>
+    USE_MOCK ? mock.rulesUpdate() : invoke<RulesUpdateResult>("rules_update"),
+
+  checkAi: (opts?: { nodes?: string[]; cached?: boolean; autoBind?: boolean }): Promise<AiCheckReport> =>
+    USE_MOCK
+      ? mock.checkAi(opts)
+      : invoke<AiCheckReport>("check_ai", {
+          nodes: opts?.nodes ?? null,
+          cached: opts?.cached ?? false,
+          autoBind: opts?.autoBind ?? false,
+        }),
+
+  advise: (useLlm = false): Promise<AdviseReport> =>
+    USE_MOCK ? mock.advise(useLlm) : invoke<AdviseReport>("advise", { useLlm }),
+
+  askAi: (question: string, noLlm = false): Promise<AskResult> =>
+    USE_MOCK ? mock.askAi(question) : invoke<AskResult>("ask_ai", { question, noLlm }),
+
+  aiConfigGet: (): Promise<AiConfigSafe> =>
+    USE_MOCK ? mock.aiConfigGet() : invoke<AiConfigSafe>("ai_config_get"),
+
+  aiConfigSave: (patch: {
+    provider?: string;
+    endpoint?: string;
+    model?: string;
+    apiKey?: string;
+  }): Promise<AiConfigSafe> =>
+    USE_MOCK
+      ? mock.aiConfigSave(patch)
+      : invoke<AiConfigSafe>("ai_config_save", {
+          provider: patch.provider ?? null,
+          endpoint: patch.endpoint ?? null,
+          model: patch.model ?? null,
+          apiKey: patch.apiKey ?? null,
+        }),
 
   // 应用配置：只跑用户级 `apply --json`，能热的当场热，要重启的如实回 needs_restart。
   // 需要真重启请用「重启内核」按钮（privileged restart，走特权助手）。

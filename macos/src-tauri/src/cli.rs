@@ -1,113 +1,25 @@
 //! proxyctl CLI 调用与输出解析。
 //!
 //! 三层职责分开，方便测试：
-//! 1. `detect_python` —— 解释器探测（settings.python → PROXYCTL_PYTHON → 常见路径 → PATH），
-//!    校验 `--version` ≥ 3.9 后由 AppState 缓存，避免每次命令都 spawn 两次进程。
-//! 2. `Cli::run` —— 只用 **argv 数组**（绝不过 shell），带超时、`kill_on_drop`，
-//!    子进程退出码非 0 时把 stderr 包成 AppError。
-//! 3. `parse_*` —— 纯函数，输入 CLI 的 JSON（或文本），输出 dto 类型。全部有单测，
+//! 1. `Cli::run` —— 直接执行原生二进制 `<root>/proxyctl`，只用 **argv 数组**
+//!    （绝不过 shell），带超时、`kill_on_drop`，子进程退出码非 0 时把 stderr 包成 AppError。
+//! 2. `parse_*` —— 纯函数，输入 CLI 的 JSON（或文本），输出 dto 类型。全部有单测，
 //!    因为 CLI 的字段类型会漂（比如 sysproxy.port 是字符串、doctor.problems 是数字），
 //!    这些坑必须在解析层一次性吃掉，不能漏到前端。
 
 use crate::dto::{
-    AppliedStatus, ApplyResult, ColdChange, DelayMap, DoctorCheck, DoctorReport, ExplainResult,
-    Fixable, LogEntry, LogErrors, LogGroup, Node, NodeList, RouteChange, RouteLists, SwitchResult,
-    SysProxyState, TrafficSample, UpdateInfo,
+    AdviseReport, AdviseSuggestion, AiCheckReport, AiConfigSafe, AiNodeCheck, AiServiceStatus,
+    AppliedStatus, ApplyResult, AskAction, AskResult, ColdChange, DelayMap, DoctorCheck,
+    DoctorReport, ExplainResult, Fixable, LogEntry, LogErrors, LogGroup, Node, NodeList,
+    RouteChange, RouteLists, RulesUpdateResult, SwitchResult, SysProxyState, TrafficSample,
+    UpdateInfo,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-
-// ---------------------------------------------------------------- 解释器探测
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PythonInfo {
-    pub path: PathBuf,
-    /// (major, minor)
-    pub version: (u32, u32),
-}
-
-/// 解析 `python3 --version` 的输出（3.4 起打到 stdout，更早是 stderr，两边都看）。
-pub fn parse_python_version(text: &str) -> Option<(u32, u32)> {
-    let lower = text.to_ascii_lowercase();
-    let idx = lower.find("python")?;
-    let rest = &text[idx + "python".len()..];
-    // 取 "python" 之后的所有数字段：`Python 3.14.7` → [3, 14, 7]。
-    // 注意不能 trim_start_matches('3')——那会把主版本号本身吃掉。
-    let nums: Vec<u32> = rest
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<u32>().ok())
-        .collect();
-    match nums.len() {
-        0 => None,
-        1 => Some((nums[0], 0)),
-        _ => Some((nums[0], nums[1])),
-    }
-}
-
-/// 探测可用的 python3。优先用户设置，其次环境变量，最后常见路径/PATH。
-pub fn detect_python(preferred: Option<&str>) -> AppResult<PythonInfo> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Ok(env) = std::env::var("PROXYCTL_PYTHON") {
-        if !env.trim().is_empty() {
-            candidates.push(PathBuf::from(env));
-        }
-    }
-    for p in [
-        "/opt/homebrew/bin/python3",
-        "/usr/local/bin/python3",
-        "/usr/bin/python3",
-    ] {
-        candidates.push(PathBuf::from(p));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("python3"));
-        }
-    }
-
-    let mut tried = Vec::new();
-    for cand in candidates {
-        if !cand.is_file() {
-            continue;
-        }
-        tried.push(cand.display().to_string());
-        if let Some(info) = probe_python(&cand) {
-            return Ok(info);
-        }
-    }
-    Err(AppError::python_missing().hint(if tried.is_empty() {
-        "系统里没有 python3，先装：brew install python".to_string()
-    } else {
-        format!("这些解释器都不可用或版本低于 3.9：{}", tried.join("、"))
-    }))
-}
-
-fn probe_python(path: &Path) -> Option<PythonInfo> {
-    let out = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    let version = parse_python_version(&text)?;
-    // proxyctl 用了 3.9+ 的语法（dict | None、str.removeprefix 之类），低于 3.9 直接拒。
-    if version.0 < 3 || (version.0 == 3 && version.1 < 9) {
-        return None;
-    }
-    Some(PythonInfo {
-        path: path.to_path_buf(),
-        version,
-    })
-}
 
 // ---------------------------------------------------------------- 子进程
 
@@ -120,32 +32,27 @@ pub struct CmdOutput {
 
 #[derive(Debug, Clone)]
 pub struct Cli {
-    pub python: PathBuf,
+    /// 原生可执行文件：`<root>/proxyctl`。
     pub script: PathBuf,
     pub root: PathBuf,
 }
 
 impl Cli {
-    pub fn new(root: impl Into<PathBuf>, python: impl Into<PathBuf>) -> Self {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
         let root: PathBuf = root.into();
         let script = root.join("proxyctl");
-        Self {
-            python: python.into(),
-            script,
-            root,
-        }
+        Self { script, root }
     }
 
     /// 跑一条 proxyctl 子命令。`args` 是 argv（不要带引号，绝不拼 shell）。
     pub async fn run(&self, args: &[String], timeout: Duration) -> AppResult<CmdOutput> {
-        let mut cmd = tokio::process::Command::new(&self.python);
-        cmd.arg(&self.script)
-            .args(args)
+        let mut cmd = tokio::process::Command::new(&self.script);
+        cmd.args(args)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // 超时后 drop 掉 child 会 kill 掉进程，避免留下僵尸 python。
+            // 超时后 drop 掉 child 会 kill 掉进程，避免留下僵尸进程。
             .kill_on_drop(true);
 
         let fut = cmd.output();
@@ -231,7 +138,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// 宽松解析：整段 → 从第一个 `{`/`[` 开始 → 逐行倒着找。
 ///
-/// 为什么要宽松：python 侧的 `out()` 偶尔会先打一行提示（stderr 混进 stdout、
+/// 为什么要宽松：CLI 侧的 `out()` 偶尔会先打一行提示（stderr 混进 stdout、
 /// 或者 future 的进度条），一刀切 from_str 会整个命令失败。
 pub fn parse_json_loose(text: &str) -> Option<Value> {
     let trimmed = text.trim();
@@ -346,6 +253,8 @@ pub struct StatusJson {
     pub api_port: u16,
     pub active: Option<String>,
     pub active_server: Option<String>,
+    pub clash_mode: String,
+    pub ai_node: Option<String>,
     pub tun_configured: bool,
     pub tun_ready: bool,
     pub dns_misconfigured: Vec<String>,
@@ -388,6 +297,8 @@ pub fn parse_status(v: &Value) -> StatusJson {
         api_port: as_u16_loose(v.get("api_port")).unwrap_or(0),
         active: as_opt_str(v.get("active")),
         active_server: as_opt_str(v.get("active_server")),
+        clash_mode: as_opt_str(v.get("clash_mode")).unwrap_or_else(|| "Rule".into()),
+        ai_node: as_opt_str(v.get("ai_node")),
         tun_configured: as_bool(v.get("tun_configured")),
         tun_ready: as_bool(v.get("tun_ready")),
         dns_misconfigured: str_list(v.get("dns_misconfigured")),
@@ -607,6 +518,10 @@ pub fn parse_explain(v: &Value) -> Vec<ExplainResult> {
             outbound: as_opt_str(r.get("outbound")).unwrap_or_default(),
             exit: as_opt_str(r.get("exit")).unwrap_or_default(),
             verdict: as_opt_str(r.get("verdict")).unwrap_or_default(),
+            dns_server: as_opt_str(r.get("dns_server")).unwrap_or_default(),
+            dns_reason: as_opt_str(r.get("dns_reason")).unwrap_or_default(),
+            resolved_ips: str_list(r.get("resolved_ips")),
+            geoip_hit: as_opt_str(r.get("geoip_hit")).unwrap_or_default(),
         })
         .collect()
 }
@@ -692,6 +607,141 @@ pub fn parse_route(v: &Value) -> RouteLists {
     RouteLists {
         proxy_domains: str_list(v.get("proxy_domains")),
         direct_domains: str_list(v.get("direct_domains")),
+        ai_domains: str_list(v.get("ai_domains")),
+        direct_processes: str_list(v.get("direct_processes")),
+        proxy_processes: str_list(v.get("proxy_processes")),
+        apple_cn_direct: v
+            .get("apple_cn_direct")
+            .map(|x| as_bool(Some(x)))
+            .unwrap_or(true),
+        ai_group: v.get("ai_group").map(|x| as_bool(Some(x))).unwrap_or(true),
+        ai_node: as_opt_str(v.get("ai_node")),
+        auto_group: v
+            .get("auto_group")
+            .map(|x| as_bool(Some(x)))
+            .unwrap_or(true),
+    }
+}
+
+pub fn parse_rules_update(v: &Value) -> RulesUpdateResult {
+    RulesUpdateResult {
+        ok: as_bool(v.get("ok")),
+        updated: str_list(v.get("updated")),
+        failed: str_list(v.get("failed")),
+        reloaded: as_bool(v.get("reloaded")),
+    }
+}
+
+pub fn parse_ai_check(v: &Value) -> AiCheckReport {
+    let results = v
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|r| {
+                    let mut services = BTreeMap::new();
+                    if let Some(map) = r.get("services").and_then(Value::as_object) {
+                        for (k, sv) in map {
+                            services.insert(
+                                k.clone(),
+                                AiServiceStatus {
+                                    label: as_opt_str(sv.get("label")).unwrap_or_else(|| k.clone()),
+                                    ok: as_bool(sv.get("ok")),
+                                    http_code: as_i64_loose(sv.get("http_code")).unwrap_or(0),
+                                    latency_ms: as_i64_loose(sv.get("latency_ms")).unwrap_or(0),
+                                    detail: as_opt_str(sv.get("detail")).unwrap_or_default(),
+                                },
+                            );
+                        }
+                    }
+                    AiNodeCheck {
+                        node: as_str(&r["node"]),
+                        country: as_opt_str(r.get("country")).unwrap_or_else(|| "?".into()),
+                        exit_ip: as_opt_str(r.get("exit_ip")).unwrap_or_default(),
+                        trace_ms: as_i64_loose(r.get("trace_ms")).filter(|x| *x >= 0),
+                        score: as_u32_loose(r.get("score")).unwrap_or(0),
+                        total: as_u32_loose(r.get("total")).unwrap_or(5),
+                        services,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AiCheckReport {
+        ok: as_bool(v.get("ok")),
+        checked_at: as_opt_str(v.get("checked_at")),
+        recommended: as_opt_str(v.get("recommended")),
+        bound: as_opt_str(v.get("bound")),
+        results,
+    }
+}
+
+pub fn parse_advise(v: &Value) -> AdviseReport {
+    let suggestions = v
+        .get("suggestions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|s| AdviseSuggestion {
+                    id: as_opt_str(s.get("id")).unwrap_or_default(),
+                    domain: as_opt_str(s.get("domain")).unwrap_or_default(),
+                    recommended_action: as_opt_str(s.get("recommended_action"))
+                        .unwrap_or_else(|| "direct".into()),
+                    reason: as_opt_str(s.get("reason")).unwrap_or_default(),
+                    confidence: as_opt_str(s.get("confidence")).unwrap_or_else(|| "medium".into()),
+                    current_rule: as_opt_str(s.get("current_rule")).unwrap_or_default(),
+                    current_chain: as_opt_str(s.get("current_chain")).unwrap_or_default(),
+                    count: as_u64_loose(s.get("count")).unwrap_or(0),
+                    bytes: as_u64_loose(s.get("bytes")).unwrap_or(0),
+                    source: as_opt_str(s.get("source")).unwrap_or_else(|| "heuristic".into()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AdviseReport {
+        ok: as_bool(v.get("ok")),
+        used_llm: as_bool(v.get("used_llm")),
+        total_connections: as_u64_loose(v.get("total_connections")).unwrap_or(0),
+        final_connections: as_u64_loose(v.get("final_connections")).unwrap_or(0),
+        diagnostics: str_list(v.get("diagnostics")),
+        suggestions,
+        llm_error: as_opt_str(v.get("llm_error")),
+    }
+}
+
+pub fn parse_ask(v: &Value) -> AskResult {
+    let actions = v
+        .get("actions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|a| AskAction {
+                    kind: as_opt_str(a.get("type")).unwrap_or_default(),
+                    target: as_opt_str(a.get("target")).unwrap_or_default(),
+                    label: as_opt_str(a.get("label")).unwrap_or_default(),
+                    reason: as_opt_str(a.get("reason")).unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    AskResult {
+        ok: as_bool(v.get("ok")),
+        answer: as_opt_str(v.get("answer")).unwrap_or_default(),
+        actions,
+        used_llm: as_bool(v.get("used_llm")),
+        llm_error: as_opt_str(v.get("llm_error")),
+    }
+}
+
+pub fn parse_ai_config(v: &Value) -> AiConfigSafe {
+    AiConfigSafe {
+        ok: as_bool(v.get("ok")),
+        provider: as_opt_str(v.get("provider")).unwrap_or_else(|| "openai".into()),
+        endpoint: as_opt_str(v.get("endpoint")).unwrap_or_default(),
+        model: as_opt_str(v.get("model")).unwrap_or_default(),
+        has_api_key: as_bool(v.get("has_api_key")),
+        api_key_masked: as_opt_str(v.get("api_key_masked")).unwrap_or_default(),
+        configured: as_bool(v.get("configured")),
     }
 }
 
@@ -944,11 +994,50 @@ pub fn parse_log_line(raw: &str) -> LogEntry {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn python_version_parses_stdout_and_stderr() {
-        assert_eq!(parse_python_version("Python 3.14.7\n"), Some((3, 14)));
-        assert_eq!(parse_python_version("Python 3.9.6"), Some((3, 9)));
-        assert_eq!(parse_python_version("nonsense"), None);
+    fn cli_runs_native_binary_directly_with_argv() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pc-cli-native-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("proxyctl");
+        // 假原生 CLI：把收到的 argv 原样打回来，证明没过 shell、没经过解释器。
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt
+            .block_on(
+                Cli::new(dir.clone())
+                    .run(&["status".into(), "--json".into()], Duration::from_secs(5)),
+            )
+            .unwrap();
+        assert_eq!(out.code, 0);
+        assert_eq!(
+            out.stdout.lines().collect::<Vec<_>>(),
+            vec!["status", "--json"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_missing_binary_reports_io_error() {
+        let dir = std::env::temp_dir().join(format!("pc-cli-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt
+            .block_on(Cli::new(dir.clone()).run(&["status".into()], Duration::from_secs(5)))
+            .unwrap_err();
+        assert_eq!(err.code, "io");
+        assert!(err.message.contains("proxyctl"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

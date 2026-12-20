@@ -19,7 +19,7 @@ proxyctl 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台�
 │      ├── proxyctl CLI（用户级：list / test / stats / explain / route …）    │
 │      └── Unix socket /var/run/proxyctl-helper.sock                        │
 │              │ NDJSON 单请求                                                │
-│  helperd.py（root LaunchDaemon，安装一次后免密）                            │
+│  proxyctl helper serve --root（Rust root LaunchDaemon，安装一次后免密）     │
 │      └── proxyctl up --tun / down / dns / repair …（注入 SUDO_UID/GID）     │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
@@ -43,8 +43,7 @@ macos/
 - macOS 13+（本机 macOS 26.5 arm64）
 - Node 20+、pnpm 10
 - Rust 1.77+、Xcode Command Line Tools
-- 本仓库的 `proxyctl` 与 `bin/sing-box`（客户端不内嵌内核，只编排现有 CLI）
-- Python 3.9+（proxyctl 自身；助手优先用 Homebrew Python，找不到回退系统 Python）
+- 本仓库的原生 Rust `proxyctl` 二进制与 `bin/sing-box`（客户端直接调用 `./proxyctl`，零 Python 依赖）
 
 ## 开发
 
@@ -123,7 +122,6 @@ sudo ./proxyctl helper uninstall
 ```json
 {
   "root": null,
-  "python": null,
   "theme": "system",
   "tray_title": false,
   "launch_at_login": false,
@@ -131,12 +129,12 @@ sudo ./proxyctl helper uninstall
   "poll": { "snapshot": 3, "connections": 2, "logs": 500 }
 }
 ```
+（旧配置中若残留 `"python"` 字段会自动忽略，不影响加载。）
 
 ## 测试
 
 ```bash
-python3 tests/test_tun.py
-python3 tests/test_helper.py
+cargo test --workspace
 cd macos && pnpm typecheck && pnpm lint && pnpm test && pnpm build
 cd macos/src-tauri && cargo test
 ```
@@ -146,7 +144,7 @@ cd macos/src-tauri && cargo test
 - **概览显示未连接**：内核没跑。用户级启动 `./proxyctl up`；TUN 模式用 App 里的「启动 TUN」或 `sudo ./proxyctl up --tun`。
 - **助手未安装 / forbidden**：设置里安装助手；`./proxyctl helper status` 查看状态。
 - **Clash API 401**：`runtime/api_secret` 属主不是当前用户（历史上被 root 写过）。用助手重启一次内核会自动 chown；或 `sudo ./proxyctl down && ./proxyctl up`。
-- **Python 探测失败**：设置里手动指定解释器，或设 `PROXYCTL_PYTHON`。
+- **找不到 proxyctl 二进制**：先在仓库根执行 `cargo build --release --bin proxyctl` 并将 `target/release/proxyctl` 放到仓库根 `./proxyctl`，或在设置里手动指定仓库目录。
 - **端口冲突**：mixed 10808、Clash API 10813 被占用时先看 `./proxyctl status`。
 - **刚睡醒弹「已从睡眠恢复」**：正常现象 —— 睡眠会掐断所有连接。`power.rs` 发现墙钟跳变后会以普通用户身份跑一次 `proxyctl wake --gap 5 --json`，**默认只压缩日志、刷新快照，不重启内核**（TUN 下普通用户也没有权限重启）。所以它不会替你修复睡死的内核；需要异常自动重启请用 CLI `proxyctl wake --restart-if-unhealthy`，或在 App 里手动点「重启内核」。失败只在控制台打日志、绝不弹错误框。
 - **日志**：内核 `runtime/sing-box.log`（默认上限 8MB，原地截断）；助手 `/var/log/proxyctl-helper.log`。

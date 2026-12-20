@@ -6,8 +6,9 @@
 	  proxyctl 特权助手（root LaunchDaemon 模板）。
 
 	  这不是给 launchd 直接加载的文件：`sudo proxyctl helper install` 会把
-	  __PYTHON__ / __HELPERD__ / __ROOT__ 三个占位符替换成真实路径，再以
-	  0644 root:wheel 写到 /Library/LaunchDaemons/com.zc.proxyctl.helper.plist。
+	  原生二进制复制到 /opt/proxyctl-helper/proxyctl，并把下面唯一的 __ROOT__
+	  占位符替换成真实数据目录，再以 0644 root:wheel 写到
+	  /Library/LaunchDaemons/com.zc.proxyctl.helper.plist。
 	  所以仓库里的这份永远保持未渲染状态（构建时也会检查占位符还在）。
 
 	  注意：launchd/install.sh 的用户级 glob 必须跳过本文件 —— 它属于系统域，
@@ -17,8 +18,8 @@
 	<string>com.zc.proxyctl.helper</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>__PYTHON__</string>
-		<string>__HELPERD__</string>
+		<string>/opt/proxyctl-helper/proxyctl</string>
+		<string>helper</string>
 		<string>serve</string>
 		<string>--root</string>
 	</array>

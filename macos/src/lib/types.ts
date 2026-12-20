@@ -19,7 +19,6 @@ export interface PollSettings {
 
 export interface Settings {
   root: string | null;
-  python: string | null;
   theme: ThemeMode;
   tray_title: boolean;
   launch_at_login: boolean;
@@ -29,7 +28,6 @@ export interface Settings {
 
 export interface Bootstrap {
   root: string;
-  python: string;
   version: string;
   core_version: string;
   helper: HelperState;
@@ -66,6 +64,8 @@ export interface Snapshot {
   active: string | null;
   active_server: string | null;
   active_type: string | null;
+  clash_mode?: string;
+  ai_node?: string | null;
   tun_enabled: boolean;
   tun_ready: boolean;
   tun_iface: string | null;
@@ -140,6 +140,13 @@ export type DelayMap = Record<string, number | null>;
 export interface RouteLists {
   proxy_domains: string[];
   direct_domains: string[];
+  ai_domains?: string[];
+  direct_processes?: string[];
+  proxy_processes?: string[];
+  apple_cn_direct?: boolean;
+  ai_group?: boolean;
+  ai_node?: string | null;
+  auto_group?: boolean;
 }
 
 export interface RouteChange {
@@ -173,6 +180,91 @@ export interface ExplainResult {
   outbound: string;
   exit: string;
   verdict: string;
+  dns_server?: string;
+  dns_reason?: string;
+  resolved_ips?: string[];
+  geoip_hit?: string;
+}
+
+export interface RulesUpdateResult {
+  ok: boolean;
+  updated: string[];
+  failed: string[];
+  reloaded: boolean;
+}
+
+export interface AiServiceStatus {
+  label: string;
+  ok: boolean;
+  http_code: number;
+  latency_ms: number;
+  detail: string;
+}
+
+export interface AiNodeCheck {
+  node: string;
+  country: string;
+  exit_ip: string;
+  trace_ms: number | null;
+  score: number;
+  total: number;
+  services: Record<string, AiServiceStatus>;
+}
+
+export interface AiCheckReport {
+  ok: boolean;
+  checked_at: string | null;
+  recommended: string | null;
+  bound: string | null;
+  results: AiNodeCheck[];
+}
+
+export interface AdviseSuggestion {
+  id: string;
+  domain: string;
+  recommended_action: "direct" | "proxy" | "ai" | string;
+  reason: string;
+  confidence: string;
+  current_rule: string;
+  current_chain: string;
+  count: number;
+  bytes: number;
+  source: string;
+}
+
+export interface AdviseReport {
+  ok: boolean;
+  used_llm: boolean;
+  total_connections: number;
+  final_connections: number;
+  diagnostics: string[];
+  suggestions: AdviseSuggestion[];
+  llm_error: string | null;
+}
+
+export interface AskAction {
+  type: string;
+  target: string;
+  label: string;
+  reason: string;
+}
+
+export interface AskResult {
+  ok: boolean;
+  answer: string;
+  actions: AskAction[];
+  used_llm: boolean;
+  llm_error: string | null;
+}
+
+export interface AiConfigSafe {
+  ok: boolean;
+  provider: string;
+  endpoint: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  configured: boolean;
 }
 
 export interface DoctorCheck {

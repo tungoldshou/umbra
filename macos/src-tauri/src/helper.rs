@@ -1,4 +1,4 @@
-//! 特权助手客户端（helperd.py）。
+//! 特权助手客户端（原生 Rust `proxyctl helper` 守护进程）。
 //!
 //! 为什么需要助手：TUN、系统代理、系统 DNS、重启内核都要 root，但客户端**不能**常驻 root
 //! （GUI 以 root 跑会把 runtime/ 里的文件全变成 root 属主，反而读不到 api_secret）。
@@ -25,7 +25,7 @@ pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.zc.proxyctl.helper.plis
 #[allow(dead_code)] // 审计日志路径：客户端不读，但要在代码里留档（排障时用）
 pub const AUDIT_LOG: &str = "/var/log/proxyctl-helper.log";
 
-/// 助手只接受这些命令（与 helperd.py 的白名单一致）。客户端先自己挡一遍，
+/// 助手只接受这些命令（与 Rust helperd 的白名单一致）。客户端先自己挡一遍，
 /// 免得发出必然被拒的请求。
 pub const ALLOWED: &[&str] = &["ping", "up", "down", "restart", "dns", "repair", "doctor"];
 
@@ -239,12 +239,11 @@ pub fn admin_script(command_line: &str) -> String {
     )
 }
 
-/// 安装/卸载命令：`<python> <root>/proxyctl helper install|uninstall`。
-pub fn install_command_line(python: &Path, root: &Path, uninstall: bool) -> String {
+/// 安装/卸载命令：`<root>/proxyctl helper install|uninstall`（原生二进制直接执行）。
+pub fn install_command_line(root: &Path, uninstall: bool) -> String {
     let action = if uninstall { "uninstall" } else { "install" };
     format!(
-        "{} {} helper {}",
-        shell_quote(&python.display().to_string()),
+        "{} helper {}",
         shell_quote(&root.join("proxyctl").display().to_string()),
         action
     )
@@ -364,19 +363,15 @@ mod tests {
 
     #[test]
     fn install_command_line_quotes_paths() {
-        let line = install_command_line(
-            Path::new("/opt/homebrew/bin/python3"),
-            Path::new("/Users/zc/My Projects/proxyctl"),
-            false,
-        );
+        let line = install_command_line(Path::new("/Users/zc/My Projects/proxyctl"), false);
         assert_eq!(
             line,
-            "'/opt/homebrew/bin/python3' '/Users/zc/My Projects/proxyctl/proxyctl' helper install"
+            "'/Users/zc/My Projects/proxyctl/proxyctl' helper install"
         );
-        assert!(
-            install_command_line(Path::new("/usr/bin/python3"), Path::new("/r"), true)
-                .ends_with("helper uninstall")
-        );
+        assert!(install_command_line(Path::new("/r"), true).ends_with("helper uninstall"));
+        // 路径里带单引号也要正确转义，不能截断成 shell 注入。
+        let quoted = install_command_line(Path::new("/tmp/it's root"), false);
+        assert_eq!(quoted, "'/tmp/it'\\''s root/proxyctl' helper install");
     }
 
     #[test]

@@ -8,14 +8,16 @@
 
 use crate::clash::Clash;
 use crate::cli::{
-    parse_apply, parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route,
-    parse_route_change, parse_stats, parse_status, parse_switch, parse_test, parse_update,
+    parse_advise, parse_ai_check, parse_ai_config, parse_apply, parse_ask, parse_doctor,
+    parse_explain, parse_list, parse_log_errors, parse_route, parse_route_change,
+    parse_rules_update, parse_stats, parse_status, parse_switch, parse_test, parse_update,
     samples_to_traffic,
 };
 use crate::config::{clash_controller, load_secret, ClientCfg, NodesFile, Paths, RuntimeConfig};
 use crate::dto::{
-    ApplyResult, Bootstrap, ConnectionsPayload, DelayMap, DoctorReport, ExplainResult, HelperState,
-    LogEntry, LogErrors, NodeList, PrivResult, RouteChange, RouteLists, Settings, Snapshot,
+    AdviseReport, AiCheckReport, AiConfigSafe, ApplyResult, AskResult, Bootstrap,
+    ConnectionsPayload, DelayMap, DoctorReport, ExplainResult, HelperState, LogEntry, LogErrors,
+    NodeList, PrivResult, RouteChange, RouteLists, RulesUpdateResult, Settings, Snapshot,
     SwitchResult, TrafficSample, UpdateInfo,
 };
 use crate::error::{AppError, AppResult};
@@ -28,7 +30,7 @@ use serde_json::Value;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
-// 超时：python 启动约 150ms，正常命令都在 1s 内；留大余量是为了「机器很卡/内核在重启」时
+// 超时：原生 CLI 正常命令都在 1s 内；留大余量是为了「机器很卡/内核在重启」时
 // 不误报超时。测速/体检/升级这类会碰网络或遍历节点的单独给更长的时间。
 const T_QUICK: Duration = Duration::from_secs(25);
 /// `apply` 会渲染配置、做校验、热应用，必要时还会走一次预检重启；
@@ -182,6 +184,8 @@ pub fn build_snapshot(
         active,
         active_server,
         active_type,
+        clash_mode: st.clash_mode,
+        ai_node: st.ai_node,
         tun_enabled,
         tun_ready: st.tun_ready,
         tun_iface,
@@ -293,15 +297,10 @@ pub async fn snapshot_now(state: &AppState, fresh_helper: bool) -> AppResult<Sna
 pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
     let settings = state.settings();
     let paths = state.paths();
-    let python = state.python();
 
-    // 一次 status 同时拿到 version/core_version/running —— 少起一个 python 进程。
+    // 一次 status 同时拿到 version/core_version/running —— 少起一个 CLI 进程。
     let mut boot = Bootstrap {
         root: paths.root.display().to_string(),
-        python: python
-            .as_ref()
-            .map(|p| p.path.display().to_string())
-            .unwrap_or_default(),
         version: String::new(),
         core_version: String::new(),
         helper: state.cached_helper(),
@@ -310,9 +309,6 @@ pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
 
     if !paths.looks_like_root() {
         return Err(AppError::cli_missing(&paths.root));
-    }
-    if python.is_none() {
-        return Err(AppError::python_missing());
     }
 
     boot.helper = query_helper(&state).await;
@@ -349,7 +345,7 @@ pub async fn list_nodes(state: State<'_, AppState>, refresh: Option<bool>) -> Ap
         let v = cli.run_json(&jargs(&["list", "--json"]), T_QUICK).await?;
         return Ok(parse_list(&v));
     }
-    // 默认直接读文件：省一个 python 进程，节点页秒开。
+    // 默认直接读文件：省一次 CLI 进程，节点页秒开。
     match NodesFile::load(&paths.nodes_json()) {
         Ok(nf) => Ok(nf.to_node_list()),
         Err(_) => {
@@ -388,18 +384,28 @@ pub async fn switch_node(
     app: AppHandle,
     state: State<'_, AppState>,
     name: String,
+    group: Option<String>,
 ) -> AppResult<SwitchResult> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::invalid_arg("节点名不能为空"));
     }
+    let grp = group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("proxy");
+    if grp != "proxy" && grp != "ai" {
+        return Err(AppError::invalid_arg(format!("未知策略组：{grp}")));
+    }
     let cli = state.cli();
-    let v = cli
-        .run_json(
-            &args_with_json("switch", std::slice::from_ref(&name)),
-            T_SWITCH,
-        )
-        .await?;
+    let mut args = vec!["switch".to_string(), name.clone()];
+    if grp != "proxy" {
+        args.push("--group".into());
+        args.push(grp.into());
+    }
+    args.push("--json".into());
+    let v = cli.run_json(&args, T_SWITCH).await?;
     let res = parse_switch(&v);
     if !res.ok {
         return Err(
@@ -409,6 +415,44 @@ pub async fn switch_node(
     }
     events::nudge(&app);
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn set_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> AppResult<String> {
+    let canon = match mode.trim().to_ascii_lowercase().as_str() {
+        "rule" => "Rule",
+        "global" => "Global",
+        "direct" => "Direct",
+        other => {
+            return Err(AppError::invalid_arg(format!(
+                "未知分流模式：{other}（可选：Rule / Global / Direct）"
+            )))
+        }
+    };
+    let paths = state.paths();
+    let res = clash_of(&paths).set_mode(canon).await?;
+    events::nudge(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn close_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<()> {
+    let id = id.trim().to_string();
+    if id.is_empty() {
+        return Err(AppError::invalid_arg("连接 ID 不能为空"));
+    }
+    let paths = state.paths();
+    clash_of(&paths).close_connection(&id).await?;
+    events::nudge(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -517,7 +561,7 @@ pub async fn set_route(
 ) -> AppResult<RouteChange> {
     let kind = kind.trim().to_string();
     let action = action.trim().to_string();
-    if kind != "proxy" && kind != "direct" {
+    if kind != "proxy" && kind != "direct" && kind != "ai" {
         return Err(AppError::invalid_arg(format!("未知的分流目标：{kind}")));
     }
     let cli = state.cli();
@@ -525,22 +569,38 @@ pub async fn set_route(
     let (args, tag) = match action.as_str() {
         "add" => {
             let list = validate_domains(&domains)?;
-            // allow = 加进 proxy_domains，deny = 加进 direct_domains。
-            let cmd = if kind == "proxy" { "allow" } else { "deny" };
-            let mut args = vec![cmd.to_string()];
+            let mut args = if kind == "direct" {
+                vec!["deny".to_string()]
+            } else {
+                vec!["allow".to_string()]
+            };
+            if kind == "ai" {
+                args.push("--ai".into());
+            }
             args.extend(list);
             args.push("--json".into());
             (args, "add".to_string())
         }
         "remove" => {
             let list = validate_domains(&domains)?;
-            let mut args = vec!["route".to_string(), "rm".to_string()];
+            let mut args = vec![
+                "route".to_string(),
+                "rm".to_string(),
+                "--kind".to_string(),
+                kind.clone(),
+            ];
             args.extend(list);
             args.push("--json".into());
             (args, "remove".to_string())
         }
         "clear" => (
-            vec!["route".to_string(), "clear".to_string(), "--json".into()],
+            vec![
+                "route".to_string(),
+                "clear".to_string(),
+                "--kind".to_string(),
+                kind.clone(),
+                "--json".into(),
+            ],
             "clear".to_string(),
         ),
         other => return Err(AppError::invalid_arg(format!("未知的操作：{other}"))),
@@ -559,6 +619,177 @@ pub async fn set_route(
     }
     events::nudge(&app);
     Ok(change)
+}
+
+#[tauri::command]
+pub async fn set_process_route(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+    action: String,
+    names: Vec<String>,
+) -> AppResult<RouteChange> {
+    let kind = kind.trim().to_string();
+    let action = action.trim().to_string();
+    if kind != "proxy" && kind != "direct" {
+        return Err(AppError::invalid_arg(format!("未知的进程分流目标：{kind}")));
+    }
+    let cleaned: Vec<String> = names
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .collect();
+    if matches!(action.as_str(), "add" | "remove") && cleaned.is_empty() {
+        return Err(AppError::invalid_arg(
+            "请输入有效的进程名（如 WeChat / Cursor）",
+        ));
+    }
+    let mut args = vec!["process".to_string()];
+    match action.as_str() {
+        "add" => {
+            args.push(if kind == "proxy" {
+                "allow".into()
+            } else {
+                "deny".into()
+            });
+            args.extend(cleaned);
+        }
+        "remove" => {
+            args.push("rm".into());
+            args.extend(cleaned);
+        }
+        "clear" => {
+            args.push("clear".into());
+            args.push("--kind".into());
+            args.push(kind.clone());
+        }
+        other => return Err(AppError::invalid_arg(format!("未知的进程操作：{other}"))),
+    }
+    args.push("--json".into());
+    let cli = state.cli();
+    let v = cli.run_json(&args, T_APPLY).await?;
+    let change = parse_route_change(&v, &kind, &action);
+    events::nudge(&app);
+    Ok(change)
+}
+
+#[tauri::command]
+pub async fn rules_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<RulesUpdateResult> {
+    let cli = state.cli();
+    let v = cli
+        .run_json(&jargs(&["rules", "update", "--json"]), T_TEST)
+        .await?;
+    events::nudge(&app);
+    Ok(parse_rules_update(&v))
+}
+
+#[tauri::command]
+pub async fn check_ai(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    nodes: Option<Vec<String>>,
+    cached: Option<bool>,
+    auto_bind: Option<bool>,
+) -> AppResult<AiCheckReport> {
+    let cli = state.cli();
+    let mut args = vec!["check-ai".to_string()];
+    if cached.unwrap_or(false) {
+        args.push("--cached".into());
+    }
+    if auto_bind.unwrap_or(false) {
+        args.push("--auto-bind".into());
+    }
+    if let Some(list) = nodes {
+        for n in list {
+            let t = n.trim();
+            if !t.is_empty() && !t.starts_with('-') {
+                args.push(t.to_string());
+            }
+        }
+    }
+    args.push("--json".into());
+    let v = cli.run_json(&args, T_TEST).await?;
+    if auto_bind.unwrap_or(false) {
+        events::nudge(&app);
+    }
+    Ok(parse_ai_check(&v))
+}
+
+#[tauri::command]
+pub async fn advise(state: State<'_, AppState>, use_llm: Option<bool>) -> AppResult<AdviseReport> {
+    let cli = state.cli();
+    let mut args = vec!["advise".to_string()];
+    if use_llm.unwrap_or(false) {
+        args.push("--llm".into());
+    }
+    args.push("--json".into());
+    let v = cli.run_json(&args, T_SWITCH).await?;
+    Ok(parse_advise(&v))
+}
+
+#[tauri::command]
+pub async fn ask_ai(
+    state: State<'_, AppState>,
+    question: String,
+    no_llm: Option<bool>,
+) -> AppResult<AskResult> {
+    let q = question.trim().to_string();
+    if q.is_empty() {
+        return Err(AppError::invalid_arg("请输入问题"));
+    }
+    let cli = state.cli();
+    let mut args = vec!["ask".to_string()];
+    if no_llm.unwrap_or(false) {
+        args.push("--no-llm".into());
+    }
+    args.push("--json".into());
+    args.push("--".into());
+    args.push(q);
+    let v = cli.run_json(&args, T_SWITCH).await?;
+    Ok(parse_ask(&v))
+}
+
+#[tauri::command]
+pub async fn ai_config_get(state: State<'_, AppState>) -> AppResult<AiConfigSafe> {
+    let cli = state.cli();
+    let v = cli
+        .run_json(&jargs(&["ai-config", "--json"]), T_QUICK)
+        .await?;
+    Ok(parse_ai_config(&v))
+}
+
+#[tauri::command]
+pub async fn ai_config_save(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+    endpoint: Option<String>,
+    model: Option<String>,
+    api_key: Option<String>,
+) -> AppResult<AiConfigSafe> {
+    let cli = state.cli();
+    let mut args = vec!["ai-config".to_string()];
+    if let Some(p) = provider.filter(|s| matches!(s.as_str(), "openai" | "anthropic" | "ollama")) {
+        args.push("--provider".into());
+        args.push(p);
+    }
+    if let Some(ep) = endpoint {
+        args.push("--endpoint".into());
+        args.push(ep.trim().to_string());
+    }
+    if let Some(m) = model {
+        args.push("--model".into());
+        args.push(m.trim().to_string());
+    }
+    if let Some(k) = api_key {
+        args.push("--api-key".into());
+        args.push(k.trim().to_string());
+    }
+    args.push("--json".into());
+    let v = cli.run_json(&args, T_QUICK).await?;
+    Ok(parse_ai_config(&v))
 }
 
 /// 应用配置：只跑用户级的 `proxyctl apply --json`（不传 `--restart`）。
@@ -780,11 +1011,10 @@ async fn install_or_uninstall(
     uninstall: bool,
 ) -> AppResult<PrivResult> {
     let paths = state.paths();
-    let python = state.python_path();
     if !paths.looks_like_root() {
         return Err(AppError::cli_missing(&paths.root));
     }
-    let line = helper::install_command_line(&python, &paths.root, uninstall);
+    let line = helper::install_command_line(&paths.root, uninstall);
     let res = helper::run_admin(&line, T_PRIV).await?;
     if res.code == -128 {
         // 用户在系统弹窗点了取消：不是错误，前端不该弹红色 toast。
@@ -836,7 +1066,7 @@ pub async fn save_settings(
         return Ok(next);
     }
 
-    let need_reinit = next.root != prev.root || next.python != prev.python;
+    let need_reinit = next.root != prev.root;
     if need_reinit {
         // 根目录写错时直接报错，不落盘 —— 否则下次启动应用会指向不存在的目录。
         next = state.reinit(next)?;

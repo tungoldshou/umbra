@@ -1,7 +1,11 @@
 // 浏览器预览（VITE_MOCK=1）与无 Tauri 环境下的假后端。数据取自真实输出并脱敏。
 import type {
+  AdviseReport,
+  AiCheckReport,
+  AiConfigSafe,
   AppliedStatus,
   ApplyResult,
+  AskResult,
   Bootstrap,
   ColdChange,
   ConnectionsPayload,
@@ -17,6 +21,7 @@ import type {
   PrivResult,
   RouteChange,
   RouteLists,
+  RulesUpdateResult,
   Settings,
   Snapshot,
   SwitchResult,
@@ -34,7 +39,6 @@ const helper: HelperState = {
 
 const settings: Settings = {
   root: "/Users/zc/Projects/proxyctl",
-  python: "/opt/homebrew/bin/python3",
   theme: "dark",
   tray_title: true,
   launch_at_login: false,
@@ -59,6 +63,8 @@ const DELAYS: DelayMap = {
 };
 
 let active = "vps-hy2";
+let aiNode = "vps-hy2";
+let clashMode: "Rule" | "Global" | "Direct" = "Rule";
 let running = true;
 
 // 应用配置后仍待重启的冷改动：日志级别必须重启内核才能换。
@@ -84,6 +90,8 @@ function snapshot(): Snapshot {
     active: running ? active : null,
     active_server: running ? "203.0.113.10:20000" : null,
     active_type: running ? "hysteria2" : null,
+    clash_mode: clashMode,
+    ai_node: aiNode,
     tun_enabled: true,
     tun_ready: running,
     tun_iface: running ? "utun9" : null,
@@ -260,7 +268,6 @@ export async function bootstrap(): Promise<Bootstrap> {
   const theme = themeOverride() ?? settings.theme;
   return {
     root: settings.root!,
-    python: settings.python!,
     version: "0.3.4",
     core_version: "1.12.12",
     helper,
@@ -277,9 +284,24 @@ export async function listNodes(): Promise<NodeList> {
   return { active, nodes: NODES.map((n) => ({ ...n })) };
 }
 
-export async function switchNode(name: string): Promise<SwitchResult> {
-  active = name;
+export async function switchNode(name: string, group?: "proxy" | "ai"): Promise<SwitchResult> {
+  if (group === "ai") {
+    aiNode = name;
+  } else {
+    active = name;
+  }
   return { ok: true, node: name, delay: DELAYS[name] ?? null };
+}
+
+export async function setMode(mode: "Rule" | "Global" | "Direct"): Promise<string> {
+  clashMode = mode;
+  emit("snapshot", snapshot());
+  return mode;
+}
+
+export async function closeConnection(_id: string): Promise<void> {
+  void _id;
+  return;
 }
 
 export async function testNodes(names?: string[]): Promise<DelayMap> {
@@ -298,13 +320,28 @@ export async function trafficHistory(hours: number): Promise<TrafficSample[]> {
 }
 
 // 路由表：mock 下也持久化，保证增删清空在演示中自洽。
-const ROUTE: RouteLists = {
-  proxy_domains: ["googleapis.cn", "gstatic.com", "openai.com"],
+const ROUTE: Required<RouteLists> = {
+  proxy_domains: ["googleapis.cn", "gstatic.com"],
   direct_domains: ["opencode.ai", "z.ai", "openviking.local"],
+  ai_domains: ["openai.com", "chatgpt.com", "claude.ai", "anthropic.com", "gemini.google.com", "cursor.sh"],
+  direct_processes: ["WeChat"],
+  proxy_processes: [],
+  apple_cn_direct: true,
+  ai_group: true,
+  ai_node: "vps-hy2",
+  auto_group: true,
 };
 
 export async function getRoute(): Promise<RouteLists> {
-  return { proxy_domains: [...ROUTE.proxy_domains], direct_domains: [...ROUTE.direct_domains] };
+  return {
+    ...ROUTE,
+    proxy_domains: [...ROUTE.proxy_domains],
+    direct_domains: [...ROUTE.direct_domains],
+    ai_domains: [...ROUTE.ai_domains],
+    direct_processes: [...ROUTE.direct_processes],
+    proxy_processes: [...ROUTE.proxy_processes],
+    ai_node: aiNode,
+  };
 }
 
 /**
@@ -377,15 +414,17 @@ export async function applyConfig(): Promise<ApplyResult> {
   };
 }
 
-export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove" | "clear", domains: string[]): Promise<RouteChange> {
-  const key = kind === "proxy" ? "proxy_domains" : "direct_domains";
+export async function setRoute(
+  kind: "proxy" | "direct" | "ai",
+  action: "add" | "remove" | "clear",
+  domains: string[],
+): Promise<RouteChange> {
+  const key = kind === "proxy" ? "proxy_domains" : kind === "direct" ? "direct_domains" : "ai_domains";
   const list = ROUTE[key];
-  const tags = kind === "proxy" ? ["pc-proxy-domains"] : ["pc-direct-domains"];
+  const tags = [kind === "proxy" ? "pc-proxy-domains" : kind === "direct" ? "pc-direct-domains" : "pc-ai-domains"];
   if (action === "clear") {
-    // 真实 CLI 的 `route clear` 清空两张显式名单，不只是当前这一张。
-    const removed = [...ROUTE.proxy_domains, ...ROUTE.direct_domains];
-    ROUTE.proxy_domains.length = 0;
-    ROUTE.direct_domains.length = 0;
+    const removed = [...list];
+    list.length = 0;
     appliedState = { ...appliedState, drift: [] };
     return {
       ok: true,
@@ -395,7 +434,7 @@ export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove
       removed,
       hot: removed.length > 0,
       needs_restart: false,
-      hot_tags: removed.length > 0 ? ["pc-proxy-domains", "pc-direct-domains"] : [],
+      hot_tags: removed.length > 0 ? tags : [],
       cold_keys: [],
       restarted: false,
       detail: removed.length > 0 ? "" : "分流名单本就为空",
@@ -428,7 +467,7 @@ export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove
     action: `${kind}:${action}`,
     changed,
     unchanged,
-    removed: [],
+    removed: action === "remove" ? changed : [],
     hot: changed.length > 0,
     needs_restart: false,
     hot_tags: changed.length > 0 ? tags : [],
@@ -439,18 +478,167 @@ export async function setRoute(kind: "proxy" | "direct", action: "add" | "remove
   };
 }
 
+export async function setProcessRoute(
+  kind: "proxy" | "direct",
+  action: "add" | "remove" | "clear",
+  names: string[],
+): Promise<RouteChange> {
+  const list = kind === "proxy" ? ROUTE.proxy_processes : ROUTE.direct_processes;
+  const tag = kind === "proxy" ? "pc-proxy-processes" : "pc-direct-processes";
+  if (action === "clear") {
+    const removed = [...list];
+    list.length = 0;
+    return {
+      ok: true, action: `${kind}:clear`, changed: [], unchanged: [], removed,
+      hot: removed.length > 0, needs_restart: false, hot_tags: removed.length > 0 ? [tag] : [],
+      cold_keys: [], restarted: false, detail: "", code: 0,
+    };
+  }
+  const changed: string[] = [];
+  for (const name of names) {
+    if (action === "add" && !list.includes(name)) {
+      list.push(name);
+      changed.push(name);
+    } else if (action === "remove" && list.includes(name)) {
+      list.splice(list.indexOf(name), 1);
+      changed.push(name);
+    }
+  }
+  return {
+    ok: true, action: `${kind}:${action}`, changed, unchanged: [], removed: action === "remove" ? changed : [],
+    hot: changed.length > 0, needs_restart: false, hot_tags: changed.length > 0 ? [tag] : [],
+    cold_keys: [], restarted: false, detail: "", code: 0,
+  };
+}
+
+export async function rulesUpdate(): Promise<RulesUpdateResult> {
+  return { ok: true, updated: ["geosite-gfw", "geosite-cn", "geoip-cn", "geosite-category-ads-all"], failed: [], reloaded: true };
+}
+
+export async function checkAi(_opts?: { nodes?: string[]; cached?: boolean; autoBind?: boolean }): Promise<AiCheckReport> {
+  void _opts;
+  return {
+    ok: true,
+    checked_at: new Date().toISOString(),
+    recommended: "vps-hy2",
+    bound: null,
+    results: NODES.filter((n) => !n.disabled).map((n, i) => ({
+      node: n.name,
+      country: i === 0 ? "US" : i === 1 ? "US" : "JP",
+      exit_ip: n.server,
+      trace_ms: DELAYS[n.name] ?? 240,
+      score: i === 0 ? 5 : 4,
+      total: 5,
+      services: {
+        openai: { label: "OpenAI", ok: true, http_code: 401, latency_ms: 210, detail: "可用" },
+        claude: { label: "Claude", ok: i === 0, http_code: i === 0 ? 401 : 403, latency_ms: 260, detail: i === 0 ? "可用" : "403 拒绝" },
+        gemini: { label: "Gemini", ok: true, http_code: 403, latency_ms: 190, detail: "可用" },
+        cursor: { label: "Cursor", ok: true, http_code: 200, latency_ms: 220, detail: "可用" },
+        copilot: { label: "Copilot", ok: true, http_code: 200, latency_ms: 180, detail: "可用" },
+      },
+    })),
+  };
+}
+
+export async function advise(_useLlm = false): Promise<AdviseReport> {
+  void _useLlm;
+  return {
+    ok: true,
+    used_llm: false,
+    total_connections: 42,
+    final_connections: 14,
+    diagnostics: ["14/42 条连接落入默认 final，建议把高频国内/CDN 域名显式加入直连。"],
+    suggestions: [
+      {
+        id: "direct:lhhyt.com",
+        domain: "lhhyt.com",
+        recommended_action: "direct",
+        reason: "目标 IP 位于国内（命中 geoip-cn），加入直连可避免 DNS 绕美解析（省 400ms+）",
+        confidence: "high",
+        current_rule: "geoip-cn",
+        current_chain: "direct",
+        count: 6,
+        bytes: 128_000,
+        source: "heuristic",
+      },
+      {
+        id: "ai:t3.codes",
+        domain: "t3.codes",
+        recommended_action: "ai",
+        reason: "海外 AI 服务建议归入独立 AI 策略组，绑定纯净节点防止风控",
+        confidence: "high",
+        current_rule: "final",
+        current_chain: "vps-hy2",
+        count: 5,
+        bytes: 84_000,
+        source: "heuristic",
+      },
+    ],
+    llm_error: null,
+  };
+}
+
+const mockAiCfg: AiConfigSafe = {
+  ok: true,
+  provider: "openai",
+  endpoint: "https://api.openai.com/v1",
+  model: "gpt-4o-mini",
+  has_api_key: false,
+  api_key_masked: "",
+  configured: false,
+};
+
+export async function aiConfigGet(): Promise<AiConfigSafe> {
+  return { ...mockAiCfg };
+}
+
+export async function aiConfigSave(patch: {
+  provider?: string;
+  endpoint?: string;
+  model?: string;
+  apiKey?: string;
+}): Promise<AiConfigSafe> {
+  if (patch.provider) mockAiCfg.provider = patch.provider;
+  if (patch.endpoint != null) mockAiCfg.endpoint = patch.endpoint;
+  if (patch.model != null) mockAiCfg.model = patch.model;
+  if (patch.apiKey != null) {
+    mockAiCfg.has_api_key = patch.apiKey.length > 0;
+    mockAiCfg.api_key_masked = patch.apiKey ? `${patch.apiKey.slice(0, 4)}...${patch.apiKey.slice(-4)}` : "";
+  }
+  mockAiCfg.configured = mockAiCfg.has_api_key || mockAiCfg.provider === "ollama";
+  return { ...mockAiCfg };
+}
+
+export async function askAi(question: string): Promise<AskResult> {
+  return {
+    ok: true,
+    answer: `已分析问题「${question}」：\n- 当前内核运行中，主出口 \`${active}\`，分流模式 \`${clashMode}\`。\n- 可一键执行下方推荐动作（热生效，无需重启内核）。`,
+    actions: [
+      { type: "deny", target: "lhhyt.com", label: "将 lhhyt.com 加入直连", reason: "避免 DNS 绕美解析" },
+      { type: "switch_ai", target: "vps-hy2", label: "AI 分组绑定到 vps-hy2", reason: "OpenAI / Claude 全解锁" },
+    ],
+    used_llm: false,
+    llm_error: null,
+  };
+}
+
 export async function explain(domain: string): Promise<ExplainResult[]> {
+  const isAi = domain.includes("openai") || domain.includes("claude");
   const proxied = !domain.endsWith(".cn");
   return [
     {
       domain,
       matched: true,
-      rule_index: proxied ? 1 : 3,
-      reason: proxied ? "rule_set=geosite-gfw" : "rule_set=geoip-cn",
-      action: proxied ? "proxy" : "direct",
-      outbound: proxied ? "proxy" : "direct",
-      exit: proxied ? "vps-hy2 (hysteria2 203.0.113.10:20000)" : "本机直连",
-      verdict: proxied ? "走代理 → vps-hy2 (hysteria2 203.0.113.10:20000)" : "走直连 → 本机",
+      rule_index: isAi ? 15 : proxied ? 18 : 21,
+      reason: isAi ? "rule_set=pc-ai-domains" : proxied ? "rule_set=geosite-gfw" : "rule_set=geosite-cn",
+      action: "",
+      outbound: isAi ? "ai" : proxied ? "proxy" : "direct",
+      exit: isAi ? `ai → ${aiNode}` : proxied ? "vps-hy2 (hysteria2 203.0.113.10:20000)" : "本机直连",
+      verdict: isAi ? `AI 分组 → ${aiNode}` : proxied ? "走代理 → vps-hy2" : "直连（不走代理）",
+      dns_server: proxied ? "remote" : "direct",
+      dns_reason: isAi ? "rule_set=pc-ai-domains" : proxied ? "rule_set=geosite-gfw" : "rule_set=geosite-cn",
+      resolved_ips: proxied ? ["162.159.140.245"] : ["223.5.5.5"],
+      geoip_hit: "",
     },
   ];
 }

@@ -44,8 +44,8 @@ impl Paths {
     /// 这个目录像不像 proxyctl 仓库根。
     ///
     /// 只看「proxyctl 文件存在」不够：`~/.local/bin/proxyctl` 常常是个几十字节的
-    /// 转发脚本（exec python3 ...），把它当根会导致所有命令都跑错地方。
-    /// 真正的 CLI 是 170KB+ 的单文件 Python 脚本，所以用文件大小兜底。
+    /// 转发脚本或软链垫片，把它当根会导致所有命令都跑错地方。
+    /// 真正的 CLI 是原生 Rust 单二进制（数 MB），所以用文件大小兜底。
     pub fn looks_like_root(&self) -> bool {
         const MIN_CLI_BYTES: u64 = 4096;
         std::fs::metadata(self.cli())
@@ -490,7 +490,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pc-root-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // 假 CLI 必须够大：looks_like_root 用文件大小挡掉 ~/.local/bin 那种转发脚本
-        let fake = format!("#!/usr/bin/env python3\n# {}\n", "x".repeat(5000));
+        let fake = format!("#!/bin/sh\n# {}\n", "x".repeat(5000));
         std::fs::write(dir.join("proxyctl"), fake).unwrap();
         let paths = detect_root(Some(dir.to_str().unwrap())).unwrap();
         assert_eq!(paths.cli(), paths.root.join("proxyctl"));
@@ -517,7 +517,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("proxyctl"),
-            "#!/bin/sh\nexec python3 /real/proxyctl \"$@\"\n",
+            "#!/bin/sh\nexec /usr/local/bin/proxyctl \"$@\"\n",
         )
         .unwrap();
         assert!(

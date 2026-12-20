@@ -61,7 +61,8 @@ while [ $# -gt 0 ]; do
     --help|-h)    usage; exit 0 ;;
     --version|-V)
       if [ -f "$PKG_ROOT/VERSION" ]; then cat "$PKG_ROOT/VERSION"
-      else grep -m1 '^VERSION = ' "$PKG_ROOT/proxyctl" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/'
+      elif [ -x "$PKG_ROOT/proxyctl" ]; then
+        "$PKG_ROOT/proxyctl" --version 2>/dev/null | awk 'NF {v=$NF} END {if (v) print v}' || true
       fi
       exit 0 ;;
     *) echo "✘ 未知参数：$1（--help 看用法）" >&2; exit 1 ;;
@@ -161,9 +162,9 @@ fi
 PKG_VER=""
 if [ -f "$PKG_ROOT/VERSION" ]; then
   PKG_VER="$(head -1 "$PKG_ROOT/VERSION" | tr -d '[:space:]')"
-elif [ -f "$PKG_ROOT/proxyctl" ]; then
-  # 从仓库直接装（没有 VERSION 文件）时，从主程序里抠版本号
-  PKG_VER="$(grep -m1 '^VERSION = ' "$PKG_ROOT/proxyctl" 2>/dev/null | sed 's/.*"\(.*\)".*/\1/')"
+elif [ -x "$PKG_ROOT/proxyctl" ]; then
+  # 从仓库直接装（没有 VERSION 文件）时，问原生二进制自己的版本号
+  PKG_VER="$("$PKG_ROOT/proxyctl" --version 2>/dev/null | awk 'NF {v=$NF} END {if (v) print v}' || true)"
 fi
 
 # ---- 内核版本 ----
@@ -346,36 +347,21 @@ fi
 # =========================================================================== 依赖
 step "依赖检查"
 
-# 找可用的 python3（>= 3.9）。顺序：$PYTHON → PATH → 常见安装位置。
-py_version() { "$1" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null; }
-py_ok()      { "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; }
-
-PYTHON_BIN=""
-PY_VER=""
-PY_TOO_OLD=""
-for cand in ${PYTHON:-} $(command -v python3 2>/dev/null || true) \
-            /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-  [ -n "$cand" ] || continue
-  [ -x "$cand" ] || continue
-  v="$(py_version "$cand" || true)"
-  [ -n "$v" ] || continue
-  if py_ok "$cand"; then PYTHON_BIN="$cand"; PY_VER="$v"; break; fi
-  [ -n "$PY_TOO_OLD" ] || PY_TOO_OLD="$cand $v"
-done
-
 # 缺失依赖表：每项是 "命令|包名|说明"
 missing=()
 dep_ok() { printf '  %s✔%s %-14s %s\n' "$C_OK" "$C_R" "$1" "${2:-}"; }
 
-if [ -n "$PYTHON_BIN" ]; then
-  dep_ok "python3" "$PY_VER  ($PYTHON_BIN)"
-else
-  if [ -n "$PY_TOO_OLD" ]; then
-    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "python3" "版本过低（${PY_TOO_OLD}），需要 >= 3.9"
+# 程序本体是包内原生 Rust 二进制，不依赖 Python 解释器。
+if [ -f "$PKG_ROOT/proxyctl" ]; then
+  if [ -x "$PKG_ROOT/proxyctl" ]; then
+    dep_ok "proxyctl" "原生二进制（$PKG_ROOT/proxyctl）"
   else
-    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "python3" "找不到"
+    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "proxyctl" "没有可执行位"
+    missing+=("proxyctl||安装包里的原生二进制没有可执行位")
   fi
-  missing+=("python3")
+else
+  printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "proxyctl" "找不到原生二进制"
+  missing+=("proxyctl||安装包缺少原生二进制 proxyctl")
 fi
 
 # 通用依赖 + 平台依赖。值里用 | 分隔「包名」与「用途说明」。
@@ -471,27 +457,51 @@ fi
 # =========================================================================== 包校验
 step "安装包校验"
 
+# MANIFEST.json 用原生 sed/awk 解析（与 build-release.sh 生成的单行 files 格式对应）。
+# mf_scalar <字段名> <MANIFEST 路径>
+mf_scalar() {
+  sed -n "s/^  \"$1\": \"\(.*\)\",\{0,1\}$/\1/p" "$2" | head -1
+}
+# mf_files <MANIFEST 路径> → 每行 path<TAB>size<TAB>sha256
+mf_files() {
+  awk '
+    /^    \{"path": ".*", "size": [0-9]+, "sha256": "[0-9a-f]+"\},?$/ {
+      line=$0
+      sub(/^    \{"path": "/, "", line)
+      path=line
+      sub(/", "size": .*$/, "", path)
+      rest=line
+      sub(/^[^"]*", "size": /, "", rest)
+      size=rest
+      sub(/, "sha256": .*$/, "", size)
+      sum=rest
+      sub(/^[0-9]+, "sha256": "/, "", sum)
+      sub(/"},?$/, "", sum)
+      printf "%s\t%s\t%s\n", path, size, sum
+    }
+  ' "$1"
+}
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    openssl dgst -sha256 "$1" | sed 's/.*= *//'
+  fi
+}
+
 MANIFEST_OK=0
-MF_RAW=""
 if [ "$MAINT" = 1 ]; then
   # 回滚/卸载用不到包内容：本地文件本来就可能被改过（回滚后 VERSION 与 MANIFEST
   # 天然不一致），在这里卡住会让用户连卸载都做不了。只读一下版本号用于显示。
   info "回滚/卸载不校验安装包完整性（不需要包本身）"
-  if [ -f "$PKG_ROOT/MANIFEST.json" ] && [ -n "$PYTHON_BIN" ]; then
-    PKG_VER="$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version") or "")' "$PKG_ROOT/MANIFEST.json" 2>/dev/null || true)"
+  if [ -f "$PKG_ROOT/MANIFEST.json" ]; then
+    PKG_VER="$(sed -n 's/^  "version": "\(.*\)",\{0,1\}$/\1/p' "$PKG_ROOT/MANIFEST.json" | head -1)"
   fi
   [ -n "$PKG_VER" ] || PKG_VER="未知"
 elif [ -f "$PKG_ROOT/MANIFEST.json" ]; then
-  MF_RAW="$("$PYTHON_BIN" - "$PKG_ROOT/MANIFEST.json" <<'PY' 2>/dev/null || true
-import json, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-for k in ("name", "version", "os", "arch", "built_at", "python_min"):
-    print("%s\t%s" % (k, d.get(k) or ""))
-for f in d.get("files") or []:
-    print("file\t%s" % (f.get("path") or ""))
-PY
-)"
-  if [ -z "$MF_RAW" ]; then
+  if [ -z "$(mf_scalar name "$PKG_ROOT/MANIFEST.json")" ] && [ -z "$(mf_scalar version "$PKG_ROOT/MANIFEST.json")" ]; then
     die "MANIFEST.json 解析失败（文件损坏？）" "位置：$PKG_ROOT/MANIFEST.json"
   fi
   MANIFEST_OK=1
@@ -500,18 +510,11 @@ else
   info "发布包一定有这个文件；从仓库直接装才会缺"
 fi
 
-mf_field() {
-  printf '%s\n' "$MF_RAW" | while IFS="$(printf '\t')" read -r k v; do
-    if [ "$k" = "$1" ]; then printf '%s' "$v"; break; fi
-  done
-}
-
 if [ "$MANIFEST_OK" = 1 ]; then
-  MF_NAME="$(mf_field name)"
-  MF_VER="$(mf_field version)"
-  MF_OS="$(mf_field os)"
-  MF_ARCH="$(mf_field arch)"
-  MF_PYMIN="$(mf_field python_min)"
+  MF_NAME="$(mf_scalar name "$PKG_ROOT/MANIFEST.json")"
+  MF_VER="$(mf_scalar version "$PKG_ROOT/MANIFEST.json")"
+  MF_OS="$(mf_scalar os "$PKG_ROOT/MANIFEST.json")"
+  MF_ARCH="$(mf_scalar arch "$PKG_ROOT/MANIFEST.json")"
   [ -n "$MF_NAME" ] || die "MANIFEST.json 缺少 name 字段"
   [ "$MF_NAME" = "$PKG_NAME" ] || die "包名不对：MANIFEST 写 ${MF_NAME}，期望 $PKG_NAME"
   [ -n "$MF_VER" ] || die "MANIFEST.json 缺少 version 字段"
@@ -524,43 +527,34 @@ if [ "$MANIFEST_OK" = 1 ]; then
     die "架构不匹配：这个包是 $MF_ARCH 的，当前机器是 $ARCH" \
         "请下载 proxyctl-<版本>-$OS-$ARCH.tar.gz"
   fi
-  if [ -n "$MF_PYMIN" ] && [ -n "$PYTHON_BIN" ]; then
-    # python_min 形如 "3.9"，只比较主次版本
-    pm_maj="${MF_PYMIN%%.*}"
-    pm_min="$(printf '%s' "${MF_PYMIN#*.}" | sed 's/[^0-9].*//')"
-    [ -n "$pm_min" ] || pm_min=0
-    if ! "$PYTHON_BIN" -c "import sys; sys.exit(0 if sys.version_info[:2] >= ($pm_maj, $pm_min) else 1)" 2>/dev/null; then
-      die "python3 版本过低：需要 >= ${MF_PYMIN}，当前 ${PY_VER}（${PYTHON_BIN}）" \
-          "macOS: brew install python@3.12    Debian/Ubuntu: sudo apt-get install python3.12"
-    fi
-  fi
-  ok "$PKG_NAME ${PKG_VER}（$MF_OS/${MF_ARCH}，python >= ${MF_PYMIN:-未标注}）"
-  info "构建时间：$(mf_field built_at)"
+  ok "$PKG_NAME ${PKG_VER}（$MF_OS/${MF_ARCH}，原生 Rust 二进制）"
+  info "构建时间：$(mf_scalar built_at "$PKG_ROOT/MANIFEST.json")"
   # 逐文件校验：包在路上被截断/篡改的话，这里就拦住
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1; then
+    die "找不到 sha256 校验工具：需要 sha256sum、shasum 或 openssl 之一"
+  fi
   bad_sum=0
   checked=0
-  for line in $("$PYTHON_BIN" - "$PKG_ROOT/MANIFEST.json" <<'PY' 2>/dev/null || true
-import hashlib, json, os, sys
-root = os.path.dirname(os.path.abspath(sys.argv[1]))
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-for f in d.get("files") or []:
-    p = os.path.join(root, f["path"])
-    if not os.path.exists(p):
-        print("MISSING\t%s" % f["path"])
-        continue
-    h = hashlib.sha256(open(p, "rb").read()).hexdigest()
-    if h != f.get("sha256"):
-        print("BAD\t%s" % f["path"])
-PY
-); do
-    [ -n "$line" ] || continue
-    case "$line" in
-      MISSING*) err "包里缺少文件：${line#MISSING	}"; bad_sum=1 ;;
-      BAD*)     err "校验和不符（文件被改过）：${line#BAD	}"; bad_sum=1 ;;
-    esac
-  done
+  TAB="$(printf '\t')"
+  while IFS="$TAB" read -r rel size want_sum; do
+    [ -n "$rel" ] || continue
+    checked=$((checked + 1))
+    p="$PKG_ROOT/$rel"
+    if [ ! -f "$p" ]; then err "包里缺少文件：$rel"; bad_sum=1; continue; fi
+    got_size="$(wc -c < "$p" | tr -d '[:space:]')"
+    if [ "$got_size" != "$size" ]; then
+      err "文件大小不符（被截断/改过）：$rel（$got_size != $size）"
+      bad_sum=1
+      continue
+    fi
+    got_sum="$(sha256_of "$p" || true)"
+    if [ "$got_sum" != "$want_sum" ]; then
+      err "校验和不符（文件被改过）：$rel"
+      bad_sum=1
+    fi
+  done < <(mf_files "$PKG_ROOT/MANIFEST.json")
+  [ "$checked" -gt 0 ] || die "MANIFEST.json 里没有可校验的文件条目" "位置：$PKG_ROOT/MANIFEST.json"
   if [ "$bad_sum" = 0 ]; then
-    checked="$("$PYTHON_BIN" -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("files") or []))' "$PKG_ROOT/MANIFEST.json" 2>/dev/null || echo '?')"
     ok "全部 $checked 个文件校验和一致"
   else
     die "安装包内容校验失败，拒绝安装" "重新下载：官方发布页的 proxyctl-<版本>-$OS-$ARCH.tar.gz 与同名 .sha256"
@@ -603,17 +597,17 @@ if [ "$DO_ROLLBACK" = 1 ]; then
   step "回滚到上一份版本快照"
   [ -f "$PREFIX/proxyctl" ] || die "没找到已安装的 proxyctl：$PREFIX" "先正常安装一次：bash $SELF"
   if [ "$DRY_RUN" = 1 ]; then
-    info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl snapshot list"
-    info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl snapshot restore"
+    info "[dry-run] $PREFIX/proxyctl snapshot list"
+    info "[dry-run] $PREFIX/proxyctl snapshot restore"
     ok "dry-run 结束"
     exit 0
   fi
   info "当前安装：$PREFIX"
-  "$PYTHON_BIN" "$PREFIX/proxyctl" snapshot list || true
+  "$PREFIX/proxyctl" snapshot list || true
   printf '\n'
   warn "即将用最近一份快照覆盖当前程序文件（nodes.json / subs.json / runtime/ 不动）"
   confirm "继续回滚？" || { info "已取消"; exit 0; }
-  "$PYTHON_BIN" "$PREFIX/proxyctl" snapshot restore
+  "$PREFIX/proxyctl" snapshot restore
   ok "回滚完成（想再往前退一份：proxyctl snapshot restore <快照名>）"
   exit 0
 fi
@@ -653,10 +647,10 @@ if [ "$DO_UNINSTALL" = 1 ]; then
   if [ -f "$PREFIX/proxyctl" ]; then
     info "停止内核…"
     if [ "$DRY_RUN" = 1 ]; then
-      info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl down"
+      info "[dry-run] $PREFIX/proxyctl down"
     else
-      "$PYTHON_BIN" "$PREFIX/proxyctl" down || \
-        warn "停内核失败（TUN 模式需要 root：sudo $PYTHON_BIN $PREFIX/proxyctl down）"
+      "$PREFIX/proxyctl" down || \
+        warn "停内核失败（TUN 模式需要 root：sudo $PREFIX/proxyctl down）"
     fi
   fi
 
@@ -720,10 +714,10 @@ if [ -f "$PREFIX/proxyctl" ]; then
   if [ -f "$PREFIX/VERSION" ]; then CUR_VER="$(head -1 "$PREFIX/VERSION" | tr -d '[:space:]')"; fi
   ok "检测到已安装版本 ${CUR_VER:-未知}：$PREFIX"
   if [ "$DRY_RUN" = 1 ]; then
-    info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl snapshot create"
+    info "[dry-run] $PREFIX/proxyctl snapshot create"
   else
     info "升级前快照当前版本…"
-    if "$PYTHON_BIN" "$PREFIX/proxyctl" snapshot create; then
+    if "$PREFIX/proxyctl" snapshot create; then
       ok "已快照（回滚：bash $SELF --rollback）"
     else
       warn "快照失败：升级后无法自动回滚（仍继续安装）"
@@ -755,13 +749,12 @@ step "复制文件"
 # 没有就按仓库布局兜底。两种都不会碰 nodes.json / subs.json / runtime/ / backups/。
 pkg_files() {
   if [ "$MANIFEST_OK" = 1 ]; then
-    printf '%s\n' "$MF_RAW" | while IFS="$(printf '\t')" read -r k v; do
-      if [ "$k" = "file" ] && [ -n "$v" ]; then printf '%s\n' "$v"; fi
+    mf_files "$PKG_ROOT/MANIFEST.json" | while IFS="$(printf '\t')" read -r rel _ _; do
+      [ -n "$rel" ] && printf '%s\n' "$rel"
     done
     return 0
   fi
-  for f in proxyctl subcmd.py watchdog.py monitor-vps.py urilib.py helperd.py \
-           monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
+  for f in proxyctl monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
     if [ -f "$PKG_ROOT/$f" ]; then printf '%s\n' "$f"; fi
   done
   if [ -f "$PKG_ROOT/bin/sing-box" ]; then printf '%s\n' "bin/sing-box"; fi
@@ -831,11 +824,7 @@ else
   if [ -f "$PREFIX/nodes.json" ]; then
     ok "保留已有 nodes.json（不覆盖）"
   else
-    "$PYTHON_BIN" - "$PREFIX/nodes.json" <<'PY'
-import json, sys
-cfg = {"core": {"path": "bin/sing-box"}, "nodes": [], "active": ""}
-open(sys.argv[1], "w", encoding="utf-8").write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
-PY
+    printf '{\n  "core": {\n    "path": "bin/sing-box"\n  },\n  "nodes": [],\n  "active": ""\n}\n' > "$PREFIX/nodes.json"
     chmod 600 "$PREFIX/nodes.json"
     ok "已生成最小 nodes.json（接着跑 proxyctl import 或 proxyctl sub add 导入节点）"
   fi
@@ -852,15 +841,14 @@ step "安装命令"
 
 WRAPPER="$BIN_DIR/$PKG_NAME"
 if [ "$DRY_RUN" = 1 ]; then
-  info "[dry-run] 写包装脚本 $WRAPPER → exec $PYTHON_BIN $PREFIX/proxyctl"
+  info "[dry-run] 写包装脚本 $WRAPPER → exec $PREFIX/proxyctl"
 else
   mkdir -p "$BIN_DIR"
-  # 用 3 行包装脚本而不是软链：软链依赖 shebang 里的 `env python3`，
-  # 用户 PATH 里的 python3 可能不是我们检测到的那个（pyenv/asdf 很常见）。
-  # 包装脚本写死探测到的绝对路径，行为可预测。
+  # 用短包装脚本而不是软链：包装脚本写死当前安装目录的绝对路径，
+  # 不依赖任何解释器或 PATH 解析，行为可预测。
   cat > "$WRAPPER.tmp.$$" <<EOF
 #!/bin/sh
-exec "$PYTHON_BIN" "$PREFIX/proxyctl" "\$@"
+exec "$PREFIX/proxyctl" "\$@"
 EOF
   chmod 755 "$WRAPPER.tmp.$$"
   mv -f "$WRAPPER.tmp.$$" "$WRAPPER"
@@ -877,11 +865,11 @@ esac
 
 step "生成配置与体检"
 
-run_proxyctl() { "$PYTHON_BIN" "$PREFIX/proxyctl" "$@"; }
+run_proxyctl() { "$PREFIX/proxyctl" "$@"; }
 
 if [ "$DRY_RUN" = 1 ]; then
-  info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl gen"
-  info "[dry-run] $PYTHON_BIN $PREFIX/proxyctl doctor"
+  info "[dry-run] $PREFIX/proxyctl gen"
+  info "[dry-run] $PREFIX/proxyctl doctor"
 else
   printf '\n'
   if run_proxyctl gen; then

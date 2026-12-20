@@ -2,7 +2,7 @@
 // 纯色底 + 1px 描边，无玻璃模糊、无渐变；启停保留在头部（Power），TUN 走特权助手白名单命令。
 import { useMemo } from "react";
 import { Check, ChevronRight, LogOut, Minus, Plug, Power, Radio, ShieldCheck, Wrench } from "lucide-react";
-import { DelayPill, IconButton, RateNumber, Sparkline, StatusChip, StatusDot, Switch } from "@/components/primitives";
+import { DelayPill, IconButton, RateNumber, Segmented, Sparkline, StatusChip, StatusDot, Switch } from "@/components/primitives";
 import { useBackendEvent } from "@/lib/hooks";
 import { PRIV_LABEL, powerAction } from "@/lib/actions";
 import { toastOk } from "@/lib/errors";
@@ -20,6 +20,7 @@ export function Panel() {
   const busy = useDataStore((state) => state.busy);
   const runPriv = useDataStore((state) => state.runPriv);
   const switchNode = useDataStore((state) => state.switchNode);
+  const setMode = useDataStore((state) => state.setMode);
   const applySnapshot = useDataStore((state) => state.applySnapshot);
   const applyRates = useDataStore((state) => state.applyRates);
 
@@ -128,6 +129,25 @@ export function Panel() {
         </div>
 
         <div className="panel-group">
+          <div className="field">
+            <span className="field-label">分流模式</span>
+            <div className="field-trail">
+              <Segmented
+                size="sm"
+                ariaLabel="分流模式"
+                value={(snapshot?.clash_mode as "Rule" | "Global" | "Direct") || "Rule"}
+                options={[
+                  { value: "Rule", label: "规则" },
+                  { value: "Global", label: "全局" },
+                  { value: "Direct", label: "直连" },
+                ]}
+                onChange={(mode) => {
+                  if (!running || busy != null) return;
+                  void setMode(mode);
+                }}
+              />
+            </div>
+          </div>
           <div
             className="field"
             title="当前版本只读取系统代理状态，修改请在「系统设置 › 网络」中操作"

@@ -6,8 +6,8 @@
     <string>com.zc.proxyctl.watchdog</string>
     <key>ProgramArguments</key>
     <array>
-        <string>__PYTHON__</string>
-        <string>__ROOT__/watchdog.py</string>
+        <string>__ROOT__/proxyctl</string>
+        <string>watchdog</string>
     </array>
     <key>WorkingDirectory</key>
     <string>__ROOT__</string>

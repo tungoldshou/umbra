@@ -10,8 +10,8 @@
 
 use proxyctl_mac_lib::clash::Clash;
 use proxyctl_mac_lib::cli::{
-    detect_python, parse_doctor, parse_list, parse_log_errors, parse_route, parse_stats,
-    parse_status, parse_update, samples_to_traffic, Cli,
+    parse_doctor, parse_list, parse_log_errors, parse_route, parse_stats, parse_status,
+    parse_update, samples_to_traffic, Cli,
 };
 use proxyctl_mac_lib::commands::build_snapshot;
 use proxyctl_mac_lib::config::{
@@ -34,8 +34,7 @@ fn repo_root() -> String {
 
 fn cli() -> Cli {
     let root = detect_root(Some(&repo_root())).expect("要能找到 proxyctl 仓库");
-    let py = detect_python(None).expect("要能找到 python3");
-    Cli::new(root.root, py.path)
+    Cli::new(root.root)
 }
 
 fn args(list: &[&str]) -> Vec<String> {

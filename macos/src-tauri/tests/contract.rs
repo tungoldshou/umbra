@@ -11,7 +11,7 @@ use proxyctl_mac_lib::cli::{
 };
 use proxyctl_mac_lib::commands::build_snapshot;
 use proxyctl_mac_lib::config::{NodesFile, RuntimeConfig};
-use proxyctl_mac_lib::dto::{HelperState, Settings};
+use proxyctl_mac_lib::dto::{Bootstrap, HelperState, Settings};
 use proxyctl_mac_lib::helper;
 use proxyctl_mac_lib::logs::LogSource;
 use std::path::{Path, PathBuf};
@@ -311,6 +311,60 @@ fn settings_patch_roundtrip_uses_real_file() {
 }
 
 #[test]
+fn legacy_settings_with_python_field_still_loads() {
+    // 迁移前落盘的 settings.json 带 "python" 字段：必须能平滑读取，且不再回写。
+    let dir = std::env::temp_dir().join(format!("pc-contract-legacy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    std::fs::write(
+        &path,
+        r#"{"root":"/Users/zc/Projects/proxyctl","python":"/opt/homebrew/bin/python3",
+            "theme":"dark","tray_title":true,"launch_at_login":false,
+            "reduce_motion":false,"poll":{"snapshot":3,"connections":2,"logs":500}}"#,
+    )
+    .unwrap();
+    let s = Settings::load_from(&path);
+    assert_eq!(s.root.as_deref(), Some("/Users/zc/Projects/proxyctl"));
+    assert_eq!(s.theme, "dark");
+    assert_eq!(s.poll.connections, 2);
+    let wire = serde_json::to_string(&s).unwrap();
+    assert!(!wire.contains("python"), "新配置不再带 python 字段：{wire}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn bootstrap_contract_has_no_python_field() {
+    let boot = Bootstrap {
+        root: "/repo".into(),
+        version: "0.3.4".into(),
+        core_version: "1.12.12".into(),
+        helper: HelperState::default(),
+        settings: Settings::default(),
+    };
+    let wire = serde_json::to_string(&boot).unwrap();
+    assert!(
+        !wire.contains("\"python\""),
+        "Bootstrap 不再暴露 python：{wire}"
+    );
+    assert!(wire.contains("\"root\""));
+    assert!(wire.contains("\"settings\""));
+}
+
+#[test]
+fn helper_install_command_uses_native_binary() {
+    let line = helper::install_command_line(Path::new("/Users/zc/My Projects/proxyctl"), false);
+    assert_eq!(
+        line,
+        "'/Users/zc/My Projects/proxyctl/proxyctl' helper install"
+    );
+    assert!(!line.contains("python"), "安装命令不能依赖解释器：{line}");
+    assert_eq!(
+        helper::install_command_line(Path::new("/repo"), true),
+        "'/repo/proxyctl' helper uninstall"
+    );
+}
+
+#[test]
 fn helper_request_rejects_commands_outside_whitelist() {
     // 客户端只能发白名单里的命令，别指望助手兜底
     assert!(helper::encode_request("up", &["--tun".into()]).is_ok());
@@ -576,7 +630,7 @@ fn route_change_accepts_legacy_array_fields_and_distrusts_bad_code() {
 }
 
 #[test]
-fn status_applied_object_matches_python_shape() {
+fn status_applied_object_matches_cli_shape() {
     let st = parse_status(&serde_json::json!({
         "running": true, "pid": 4242, "core_version": "sing-box 1.12.12",
         "applied": {

@@ -2,10 +2,15 @@
 # 打包 proxyctl 发布归档。
 #
 # 用法：
-#   bash build-release.sh                      # 版本取 proxyctl 里的 VERSION，产物进 dist/
-#   bash build-release.sh --version 0.3.1      # 覆盖版本号
+#   bash build-release.sh                      # 版本取 Cargo.toml 的 [workspace.package].version，产物进 dist/
+#   bash build-release.sh --version 0.3.1      # 覆盖版本号（仅改发布包标注，二进制内嵌版本仍来自 Cargo.toml）
+#   bash build-release.sh --skip-build         # 跳过 cargo build，复用 target/release/proxyctl
 #   bash build-release.sh --out /tmp/rel       # 指定输出目录
 #   bash build-release.sh --all-arch           # 额外尝试交叉打包（默认只打本机）
+#
+# 构建：调用 `cargo build --release --bin proxyctl`，把 target/release/proxyctl
+# 作为包内原生二进制 `proxyctl` 打包。整个归档不包含任何 *.py 文件，
+# 打包与自检只依赖系统原生命令（awk/sed/find/tar/sha256sum|shasum|openssl），不依赖 Python。
 #
 # 产物（发布源就是一个能放这三个东西的目录）：
 #   latest.txt                              —— 最新版本号（一行）
@@ -21,6 +26,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG="proxyctl"
 OUT_DIR="$REPO_ROOT/dist"
 WANT_VER=""
+SKIP_BUILD=0
 ALL_ARCH=0
 STAGE_ROOT=""
 CHECK_ROOT=""
@@ -30,8 +36,9 @@ usage() {
 打包 proxyctl 发布归档。
 
 用法：
-  bash build-release.sh                    # 版本取 proxyctl 里的 VERSION，产物进 dist/
+  bash build-release.sh                    # 版本取 Cargo.toml 的 [workspace.package].version，产物进 dist/
   bash build-release.sh --version 0.3.1    # 覆盖版本号
+  bash build-release.sh --skip-build       # 跳过 cargo build，复用 target/release/proxyctl
   bash build-release.sh --out /tmp/rel     # 指定输出目录
 
 产物：
@@ -51,6 +58,7 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "✘ --out 需要目录" >&2; exit 1; }
       OUT_DIR="$2"; shift 2 ;;
     --out=*) OUT_DIR="${1#--out=}"; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
     --all-arch) ALL_ARCH=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "✘ 未知参数：$1（--help 看用法）" >&2; exit 1 ;;
@@ -93,10 +101,27 @@ case "$(uname -m)" in
 esac
 
 # ---- 版本 ----
-VER="$WANT_VER"
-if [ -z "$VER" ]; then
-  VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$REPO_ROOT/proxyctl" | head -1)"
-  [ -n "$VER" ] || die "读不到版本号：$REPO_ROOT/proxyctl 里没有 VERSION = \"...\"" \
+# 版本号唯一来源：根 Cargo.toml 的 [workspace.package] version = "..."
+CARGO_VER="$(awk '
+  /^\[workspace\.package\]/ { in_pkg=1; next }
+  /^\[/ { in_pkg=0 }
+  in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
+    line=$0
+    sub(/^[^=]*=[[:space:]]*"/, "", line)
+    sub(/".*$/, "", line)
+    print line
+    exit
+  }
+' "$REPO_ROOT/Cargo.toml" 2>/dev/null || true)"
+if [ -n "$WANT_VER" ]; then
+  VER="$WANT_VER"
+  if [ -n "$CARGO_VER" ] && [ "$CARGO_VER" != "$VER" ]; then
+    warn "版本覆盖：发布包标注为 $VER，但 cargo 构建的二进制内嵌版本仍是 Cargo.toml 的 $CARGO_VER"
+    warn "如需 --version 与包一致，请同步修改 Cargo.toml 的 [workspace.package].version 后重新构建"
+  fi
+else
+  VER="$CARGO_VER"
+  [ -n "$VER" ] || die "读不到版本号：$REPO_ROOT/Cargo.toml 里没有 [workspace.package] version = \"...\"" \
     "用 --version 显式指定"
 fi
 case "$VER" in
@@ -106,10 +131,11 @@ esac
 step "打包 proxyctl $VER ($OS/$ARCH)"
 printf '  %-10s %s\n' "仓库" "$REPO_ROOT"
 printf '  %-10s %s\n' "输出目录" "$OUT_DIR"
+printf '  %-10s %s\n' "Cargo版本" "${CARGO_VER:-未读到}"
+printf '  %-10s %s\n' "构建方式" "$([ "$SKIP_BUILD" = 1 ] && echo '复用已有二进制 (--skip-build)' || echo 'cargo build --release --bin proxyctl')"
 
 # ---- 前置检查：必需文件都在 ----
-required_files="proxyctl subcmd.py watchdog.py monitor-vps.py urilib.py
-helperd.py monitor-vps.local.example.json README.md TUN.md install.sh get.sh bin/sing-box"
+required_files="Cargo.toml monitor-vps.local.example.json README.md TUN.md install.sh get.sh bin/sing-box"
 missing=""
 for f in $required_files; do
   [ -f "$REPO_ROOT/$f" ] || missing="$missing $f"
@@ -118,6 +144,20 @@ if [ -n "$missing" ]; then
   die "仓库缺少必需文件：$missing" \
     "bin/sing-box 是 32MB 内核二进制，发布包必须带；先跑 proxyctl setup 或手动放入"
 fi
+# 打包 / 自检用到的原生 sha256 工具（不依赖 Python）
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1; then
+  die "找不到 sha256 工具：需要 sha256sum、shasum 或 openssl 之一"
+fi
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    openssl dgst -sha256 "$1" | sed 's/.*= *//'
+  fi
+}
+json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 [ -d "$REPO_ROOT/assets/srss" ] || die "缺少 assets/srss/（分流规则集）"
 n_srs="$(ls -1 "$REPO_ROOT"/assets/srss/*.srs 2>/dev/null | wc -l | tr -d ' ')"
 [ "$n_srs" -gt 0 ] || die "assets/srss/ 里没有 .srs 规则集" "先跑 proxyctl rules update"
@@ -133,6 +173,28 @@ else
     "Linux 发布包需要 systemd 模板；先确认 systemd/ 已提交"
 fi
 
+# ---- 构建原生二进制 ----
+step "构建原生二进制"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+case "$TARGET_DIR" in
+  /*) ;;
+  *) TARGET_DIR="$REPO_ROOT/$TARGET_DIR" ;;
+esac
+BIN_SRC="$TARGET_DIR/release/proxyctl"
+if [ "$SKIP_BUILD" = 1 ]; then
+  [ -x "$BIN_SRC" ] || die "--skip-build 需要已编译的二进制：$BIN_SRC" \
+    "先执行：cargo build --release --bin proxyctl"
+  info "跳过构建，复用已有二进制：$BIN_SRC"
+else
+  command -v cargo >/dev/null 2>&1 || die "找不到 cargo，无法构建 proxyctl" \
+    "安装 Rust 工具链，或先手动编译后加 --skip-build"
+  info "执行：cargo build --release --bin proxyctl"
+  (cd "$REPO_ROOT" && cargo build --release --bin proxyctl) || die "cargo build --release --bin proxyctl 失败"
+  [ -x "$BIN_SRC" ] || die "构建完成但找不到可执行文件：$BIN_SRC" \
+    "检查 Cargo.toml / crates/proxyctl-cli/Cargo.toml 是否定义了 [[bin]] name = \"proxyctl\""
+  ok "构建完成：$BIN_SRC"
+fi
+
 # ---- 暂存目录 ----
 STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/proxyctl-release.XXXXXX")" || die "创建暂存目录失败"
 PKG_NAME="proxyctl-$VER-$OS-$ARCH"
@@ -140,20 +202,19 @@ STAGE="$STAGE_ROOT/$PKG_NAME"
 mkdir -p "$STAGE"
 
 step "收集文件"
-copy_into() {  # copy_into <仓库相对路径> <包内相对路径>
-  src="$REPO_ROOT/$1"; rel="${2:-$1}"
+copy_into() {  # copy_into <源路径（仓库相对或绝对）> <包内相对路径>
+  case "$1" in
+    /*) src="$1" ;;
+    *) src="$REPO_ROOT/$1" ;;
+  esac
+  rel="${2:-$1}"
   [ -f "$src" ] || die "缺少文件：$1"
   mkdir -p "$STAGE/$(dirname "$rel")"
   cp -p "$src" "$STAGE/$rel"
 }
 
-# 程序本体（升级时会被替换的）
-copy_into proxyctl
-copy_into subcmd.py
-copy_into watchdog.py
-copy_into monitor-vps.py
-copy_into urilib.py
-copy_into helperd.py
+# 程序本体：单一原生 Rust 二进制（升级时会被替换）
+copy_into "$BIN_SRC" proxyctl
 copy_into monitor-vps.local.example.json
 copy_into README.md
 copy_into TUN.md
@@ -175,81 +236,49 @@ else
   done
 fi
 ok "已收集到暂存目录"
-
-# ---- 版本号一致性 ----
-# `proxyctl` 里的 VERSION 常量才是运行时真相（--version、update 的版本比较都用它）。
-# --version 只改 VERSION 文件而不改常量，会打出一个「文件写 0.3.1、程序自称 0.3.0」的包，
-# 装上之后 update 会永远认为有新版本、无限重复升级。所以覆盖版本时必须同步改常量。
-PY="$(command -v python3 || true)"
-[ -n "$PY" ] || die "找不到 python3，打包和 MANIFEST 校验都要它"
-SRC_VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$STAGE/proxyctl" | head -1)"
-if [ -n "$SRC_VER" ] && [ "$SRC_VER" != "$VER" ]; then
-  "$PY" - "$STAGE/proxyctl" "$SRC_VER" "$VER" <<'PY' || die "改写 proxyctl 里的 VERSION 常量失败"
-import io, sys
-path, old, new = sys.argv[1:4]
-with io.open(path, encoding="utf-8") as f:
-    text = f.read()
-before = 'VERSION = "%s"' % old
-after = 'VERSION = "%s"' % new
-if text.count(before) != 1:
-    sys.stderr.write("  VERSION 常量出现 %d 次，无法安全改写\n" % text.count(before))
-    sys.exit(1)
-with io.open(path, "w", encoding="utf-8") as f:
-    f.write(text.replace(before, after, 1))
-PY
-  chmod 755 "$STAGE/proxyctl"
-  ok "proxyctl 里的 VERSION 常量已改写：$SRC_VER → $VER"
-elif [ -z "$SRC_VER" ]; then
-  die "在 proxyctl 里找不到 VERSION = \"...\" 常量" "运行时版本号和发布包版本号必须一致"
-fi
-
-# ---- VERSION ----
 printf '%s\n' "$VER" > "$STAGE/VERSION"
 chmod 644 "$STAGE/VERSION"
 ok "VERSION = $VER"
 
 # ---- MANIFEST.json ----
-# 用 python 生成：JSON 转义和 sha256 都交给标准库，别在 shell 里拼。
-PY="$(command -v python3 || true)"
-[ -n "$PY" ] || die "找不到 python3，无法生成 MANIFEST.json"
-"$PY" - "$STAGE" "$VER" "$OS" "$ARCH" <<'PY' || die "生成 MANIFEST.json 失败"
-import datetime
-import hashlib
-import json
-import os
-import sys
-
-stage, ver, os_name, arch = sys.argv[1:5]
-files = []
-for root, dirs, names in os.walk(stage):
-    dirs.sort()
-    for name in sorted(names):
-        p = os.path.join(root, name)
-        rel = os.path.relpath(p, stage).replace(os.sep, "/")
-        if rel == "MANIFEST.json":
-            continue          # 自引用：MANIFEST 不能含自己的哈希
-        # VERSION 必须进清单：proxyctl update 只按 files 清单替换文件，
-        # 不在清单里的 VERSION 升级后会停在旧版本号，和程序本体对不上。
-        with open(p, "rb") as f:
-            data = f.read()
-        files.append({"path": rel, "size": len(data),
-                      "sha256": hashlib.sha256(data).hexdigest()})
-
-manifest = {
-    "name": "proxyctl",
-    "version": ver,
-    "os": os_name,
-    "arch": arch,
-    "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "python_min": "3.9",
-    "files": files,
-}
-with open(os.path.join(stage, "MANIFEST.json"), "w", encoding="utf-8") as f:
-    json.dump(manifest, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-print("  files: %d, total %.1f MB" % (len(files), sum(x["size"] for x in files) / 1048576))
-PY
+# 用原生 shell 工具生成（awk/sed/find + sha256），不依赖 Python。
+# 每个 files 条目保持单行，方便 install.sh 与自检用 sed 解析：
+#   {"path": "...", "size": N, "sha256": "<hex>"},
+step "生成 MANIFEST.json"
+BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+ENTRIES="$STAGE_ROOT/manifest.entries"
+FILELIST="$STAGE_ROOT/filelist"
+: > "$ENTRIES"
+(cd "$STAGE" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$FILELIST"
+N_FILES=0
+TOTAL_BYTES=0
+while IFS= read -r rel; do
+  [ -n "$rel" ] || continue
+  [ "$rel" = "MANIFEST.json" ] && continue   # 自引用：MANIFEST 不能含自己的哈希
+  p="$STAGE/$rel"
+  size="$(wc -c < "$p" | tr -d '[:space:]')"
+  sum="$(sha256_file "$p")"
+  printf '    {"path": "%s", "size": %s, "sha256": "%s"},\n' \
+    "$(json_escape "$rel")" "$size" "$sum" >> "$ENTRIES"
+  N_FILES=$((N_FILES + 1))
+  TOTAL_BYTES=$((TOTAL_BYTES + size))
+done < "$FILELIST"
+[ "$N_FILES" -gt 0 ] || die "暂存目录为空，无法生成 MANIFEST.json"
+# VERSION 必须进清单：proxyctl update 只按 files 清单替换文件，
+# 不在清单里的 VERSION 升级后会停在旧版本号，和程序本体对不上。
+{
+  printf '{\n'
+  printf '  "name": "proxyctl",\n'
+  printf '  "version": "%s",\n' "$(json_escape "$VER")"
+  printf '  "os": "%s",\n' "$OS"
+  printf '  "arch": "%s",\n' "$ARCH"
+  printf '  "built_at": "%s",\n' "$BUILT_AT"
+  printf '  "files": [\n'
+  sed '$ s/,$//' "$ENTRIES"
+  printf '\n  ]\n}\n'
+} > "$STAGE/MANIFEST.json"
 ok "MANIFEST.json 已生成"
+info "files: $N_FILES, total $(awk -v b="$TOTAL_BYTES" 'BEGIN { printf "%.1f MB", b / 1048576 }')"
 
 # ---- 可执行位 ----
 chmod 755 "$STAGE/proxyctl" "$STAGE/bin/sing-box"
@@ -276,15 +305,7 @@ fi
 ok "归档：${TARBALL}（$(wc -c < "$TARBALL" | awk '{printf "%.1f MB", $1/1048576}')）"
 
 # ---- .sha256（两个空格分隔，和 sha256sum 输出一致）----
-SUM="$(python3 - "$TARBALL" <<'PY'
-import hashlib, sys
-h = hashlib.sha256()
-with open(sys.argv[1], "rb") as f:
-    for chunk in iter(lambda: f.read(1 << 20), b""):
-        h.update(chunk)
-print(h.hexdigest())
-PY
-)"
+SUM="$(sha256_file "$TARBALL")"
 printf '%s  %s\n' "$SUM" "$ARTIFACT" > "$TARBALL.sha256"
 ok "校验和：$TARBALL.sha256"
 info "$SUM  $ARTIFACT"
@@ -308,45 +329,70 @@ VERIFY_DIR="$CHECK_ROOT/$PKG_NAME"
 [ -f "$VERIFY_DIR/MANIFEST.json" ] || die "自检失败：缺少 MANIFEST.json"
 ok "归档结构正确（顶层单目录 ${PKG_NAME}）"
 
-# 逐个比对 MANIFEST 里的 sha256，并确认没有多出来的文件
-"$PY" - "$VERIFY_DIR" <<'PY' || die "自检失败：MANIFEST 与归档内容不一致"
-import hashlib
-import json
-import os
-import sys
-
-root = sys.argv[1]
-mf = json.load(open(os.path.join(root, "MANIFEST.json"), encoding="utf-8"))
-bad = []
-for f in mf["files"]:
-    p = os.path.join(root, f["path"])
-    if not os.path.exists(p):
-        bad.append("%s 缺失" % f["path"]); continue
-    data = open(p, "rb").read()
-    if len(data) != f["size"]:
-        bad.append("%s 大小不符（%d != %d）" % (f["path"], len(data), f["size"])); continue
-    if hashlib.sha256(data).hexdigest() != f["sha256"]:
-        bad.append("%s sha256 不符" % f["path"])
-declared = {f["path"] for f in mf["files"]} | {"MANIFEST.json", "VERSION"}
-actual = set()
-for base, dirs, names in os.walk(root):
-    for n in names:
-        actual.add(os.path.relpath(os.path.join(base, n), root).replace(os.sep, "/"))
-extra = sorted(actual - declared)
-if extra:
-    bad.append("归档里有 MANIFEST 未声明的文件：%s" % ", ".join(extra[:5]))
-if bad:
-    print("  " + "\n  ".join(bad), file=sys.stderr)
-    sys.exit(1)
-print("  %d 个文件全部通过 sha256 校验" % len(mf["files"]))
-PY
+# 逐个比对 MANIFEST 里的 size 与 sha256，并确认没有多出来的文件（原生工具解析）
+MF_VER="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$VERIFY_DIR/MANIFEST.json" | head -1)"
+[ "$MF_VER" = "$VER" ] || die "自检失败：MANIFEST version ($MF_VER) 与 $VER 不一致"
+MF_FILES="$CHECK_ROOT/manifest.files"
+DECLARED="$CHECK_ROOT/declared.txt"
+ACTUAL="$CHECK_ROOT/actual.txt"
+awk '
+  /^    \{"path": ".*", "size": [0-9]+, "sha256": "[0-9a-f]+"\},?$/ {
+    line=$0
+    sub(/^    \{"path": "/, "", line)
+    path=line
+    sub(/", "size": .*$/, "", path)
+    rest=line
+    sub(/^[^"]*", "size": /, "", rest)
+    size=rest
+    sub(/, "sha256": .*$/, "", size)
+    sum=rest
+    sub(/^[0-9]+, "sha256": "/, "", sum)
+    sub(/"},?$/, "", sum)
+    printf "%s\t%s\t%s\n", path, size, sum
+  }
+' "$VERIFY_DIR/MANIFEST.json" > "$MF_FILES"
+[ -s "$MF_FILES" ] || die "自检失败：MANIFEST.json 里解析不到 files 条目"
+TAB="$(printf '\t')"
+: > "$DECLARED"
+checked=0
+bad=0
+while IFS="$TAB" read -r rel size want_sum; do
+  [ -n "$rel" ] || continue
+  checked=$((checked + 1))
+  printf '%s\n' "$rel" >> "$DECLARED"
+  p="$VERIFY_DIR/$rel"
+  if [ ! -f "$p" ]; then err "自检失败：$rel 缺失"; bad=1; continue; fi
+  got_size="$(wc -c < "$p" | tr -d '[:space:]')"
+  if [ "$got_size" != "$size" ]; then
+    err "自检失败：$rel 大小不符（$got_size != $size）"; bad=1; continue
+  fi
+  got_sum="$(sha256_file "$p")"
+  if [ "$got_sum" != "$want_sum" ]; then err "自检失败：$rel sha256 不符"; bad=1; fi
+done < "$MF_FILES"
+[ "$bad" = 0 ] || die "自检失败：MANIFEST 与归档内容不一致"
+ok "$checked 个文件全部通过 size 与 sha256 校验"
+(cd "$VERIFY_DIR" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > "$ACTUAL"
+while IFS= read -r rel; do
+  [ -n "$rel" ] || continue
+  [ "$rel" = "MANIFEST.json" ] && continue
+  if ! grep -Fxq "$rel" "$DECLARED"; then
+    err "自检失败：归档里有 MANIFEST 未声明的文件：$rel"
+    bad=1
+  fi
+done < "$ACTUAL"
+[ "$bad" = 0 ] || die "自检失败：MANIFEST 与归档内容不一致"
 ok "MANIFEST 与归档内容一致"
 
 # 关键文件必须在
-for f in proxyctl helperd.py bin/sing-box VERSION MANIFEST.json install.sh; do
+for f in proxyctl bin/sing-box VERSION MANIFEST.json install.sh; do
   [ -f "$VERIFY_DIR/$f" ] || die "自检失败：包里缺少 $f"
 done
-ok "关键文件齐全（proxyctl / helperd.py / bin/sing-box / VERSION / MANIFEST.json / install.sh）"
+[ -x "$VERIFY_DIR/proxyctl" ] || die "自检失败：proxyctl 不是可执行的原生二进制"
+PY_FOUND="$(cd "$VERIFY_DIR" && find . -name '*.py')"
+if [ -n "$PY_FOUND" ]; then
+  die "自检失败：归档里不应包含任何 *.py 文件" "$PY_FOUND"
+fi
+ok "关键文件齐全（proxyctl / bin/sing-box / VERSION / MANIFEST.json / install.sh，无 *.py）"
 
 # 平台任务目录对得上
 if [ "$OS" = "darwin" ]; then
@@ -373,7 +419,8 @@ if ! grep -lq '__ROOT__' $TPL_FILES 2>/dev/null; then
     "模板应在安装时才渲染，不能把构建机的绝对路径打进发布包"
 fi
 # shellcheck disable=SC2086
-if grep -l "$REPO_ROOT" $TPL_FILES 2>/dev/null | head -3 | grep -q .; then
+LEAK="$(grep -l "$REPO_ROOT" $TPL_FILES 2>/dev/null || true)"
+if [ -n "$LEAK" ]; then
   die "自检失败：$TASK_DIRS/ 里泄漏了构建机路径 $REPO_ROOT" \
     "模板被误渲染了；检查是否有人手改了 $TASK_DIRS/ 下的模板"
 fi
@@ -388,7 +435,8 @@ done
 ok "无用户数据/运行时垃圾（nodes.json、subs.json、runtime/、__pycache__）"
 
 # 归档里不能有可疑路径
-if tar -tzf "$TARBALL" | grep -Eq '(^/|/\.\./|^\.\./)'; then
+tar -tzf "$TARBALL" > "$CHECK_ROOT/tar-list.txt"
+if grep -Eq '(^/|/\.\./|^\.\./)' "$CHECK_ROOT/tar-list.txt"; then
   die "自检失败：归档里有绝对路径或 .. 路径" "proxyctl update 会拒绝这种包"
 fi
 ok "归档内路径安全（无绝对路径、无 ..）"

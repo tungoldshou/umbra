@@ -1,8 +1,11 @@
 # proxyctl
 
-macOS / Linux 上的自建轻量代理客户端：sing-box 内核的前端，Python 单文件、零第三方依赖。
+macOS / Linux 上的自建轻量代理客户端：**全 Rust 原生单二进制** `proxyctl` + sing-box 内核 + Tauri 2 macOS 桌面端，**零 Python 依赖**。
 负责内核/端口/系统代理/TUN/DNS 全生命周期，节点热切换、订阅拉取、延迟测速、带宽自动调参，
-以及一组 launchd 守护任务（看门狗、VPS 流量监控、开机 DNS 自救）。
+以及内置的守护子命令（`proxyctl watchdog`、`proxyctl monitor-vps`、`proxyctl repair` 等）。
+
+原 `helperd.py`、`watchdog.py`、`monitor-vps.py`、`subcmd.py`、`urilib.py`、`ai_tools.py`、`mcp_server.py`
+全部合并进单一 Rust 可执行文件 `proxyctl`，运行时不再需要 Python 解释器或第三方 Python 包。
 
 - 版本：0.3.6（`./proxyctl -V`）
 - 本机路径：`~/Projects/proxyctl`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移）
@@ -26,8 +29,9 @@ bash install.sh --rollback         # 回滚到上一份快照
 bash install.sh --uninstall        # 卸载（不动 nodes.json / .snapshots/）
 ```
 
-`install.sh` 会自动检测 OS/架构/init 系统（launchd / systemd）/python3/依赖，
+`install.sh` 会自动检测 OS/架构/init 系统（launchd / systemd）/依赖，
 缺什么提示装什么；`--no-deps` 只警告不退出，`--no-services` 跳过定时任务。
+安装包内是已编译好的原生 `proxyctl` 二进制，目标机器不需要 Python。
 
 ### 在已有仓库里用
 
@@ -46,6 +50,26 @@ sudo ./proxyctl down         # 停止（会自动还原 DNS 与系统代理）
 
 > 本机当前是 TUN 接管模式（utun9，DNS 172.19.0.2）。TUN 模式下**不要**再开系统代理，
 > 否则流量会绕开 TUN 的 DNS 劫持；`proxyctl sysproxy on` 会直接拒绝。
+
+## 从源码构建（Rust workspace）
+
+仓库根 `Cargo.toml` 是 Cargo workspace，版本号统一在 `[workspace.package] version` 维护：
+
+```bash
+cargo build --release --bin proxyctl   # 产出 target/release/proxyctl（单文件原生二进制）
+cargo test --workspace                 # 运行 Rust workspace 测试
+```
+
+产物可以直接替代仓库根或安装目录里的 `proxyctl`：
+
+```bash
+./target/release/proxyctl --version
+./target/release/proxyctl doctor
+```
+
+发布包由 `build-release.sh` 调用 `cargo build --release --bin proxyctl` 构建（或用 `--skip-build`
+复用已有 `target/release/proxyctl`），再把原生二进制、`bin/sing-box`、规则集与守护模板打进归档；
+归档里不含任何 `.py` 文件。
 
 ## DNS 分流与广告拦截
 
@@ -91,6 +115,11 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `proxyctl snapshot [list\|create\|verify\|restore]` | 程序本体快照（升级/回滚用）；`restore` 不带参数回滚到最新一份 |
 | `proxyctl update [--check\|--auto]` | 检查/安装新版本：校验 sha256 + MANIFEST，升级前自动快照，健康检查失败自动回滚 |
 | `proxyctl sub add/update/list` | 订阅管理（拉取→去重→实测→排序） |
+| `proxyctl watchdog` | 内置看门狗：当前节点挂了自动切换，全挂则告警（launchd/systemd 定时调用） |
+| `proxyctl monitor-vps [--speed] [--quiet]` | 内置 VPS 流量/服务健康/线路延迟巡检（`--speed` 额外测速） |
+| `proxyctl helper [install\|uninstall\|status\|serve --root]` | 特权助手管理（macOS root LaunchDaemon / 本机免密操作） |
+| `proxyctl mcp` | 以 MCP stdio server 方式启动 AI 工具接口 |
+| `proxyctl check-ai / advise / ask / ai-config` | AI 解锁检测、分流建议、自然语言排障与配置 |
 
 ## 热应用：能热的真热，必须重启的如实说
 
@@ -138,7 +167,7 @@ proxyctl apply --restart   # 允许重启：先 sing-box check 新配置 → 停
 
 ## Mac 客户端（ProxyCtl.app）
 
-原生菜单栏客户端：概览、节点、连接、流量、规则、日志、设置，外加一个菜单栏面板；TUN 等特权操作通过一次性安装的 root 助手免密执行。
+Tauri 2 + React 原生菜单栏客户端：概览、节点、连接、流量、规则、日志、设置，外加一个菜单栏面板；TUN 等特权操作通过一次性安装的 root 助手免密执行。
 
 ```bash
 cd macos
@@ -153,7 +182,15 @@ pnpm install
 ## 目录结构
 
 ```
-proxyctl/               主程序（单文件 Python，无依赖；ROOT 按 __file__ 解析）
+Cargo.toml              Rust workspace 根：统一版本号（[workspace.package] version）与成员列表
+crates/
+  proxyctl-cli/         唯一可执行入口（[[bin]] name = "proxyctl"），汇总所有子命令
+  proxyctl-core/        配置模型、sing-box 配置渲染、apply、规则集、Clash API、日志分析、路径
+  proxyctl-sys/         原生平台控制（系统代理/DNS/TUN/权限）与特权助手 helper
+  proxyctl-sub/         订阅拉取、分享链接解析、Clash YAML、去重、测速
+  proxyctl-ai/          AI 解锁检测、分流建议、自然语言排障、MCP stdio server
+  proxyctl-ops/         测速/调参/规则更新/统计/备份/快照/更新/体检/看门狗/VPS 监控
+macos/                  Tauri 2 macOS 桌面端（React + Rust 后端）
 nodes.json              节点与 client 配置（0600，含凭据，不入库）
 subs.json               订阅列表（不入库）
 bin/sing-box            内核二进制（39M，不入库；proxyctl setup 从 v2rayN 目录复制）
@@ -161,26 +198,26 @@ assets/srss/*.srs       geosite/geoip 规则集（不入库；proxyctl rules upd
 runtime/                config.json、pid、日志、cache.db、DNS/系统代理备份（不入库）
 backups/                proxyctl backup 的归档（tar.gz，含 nodes/subs/runtime 配置；不入库）
 .snapshots/             proxyctl snapshot 的程序本体快照（升级/回滚用；不入库）
-launchd/                守护任务模板（__ROOT__ / __PYTHON__ 占位）+ install.sh
-systemd/                Linux 守护任务模板（.service/.timer，__ROOT__ / __PYTHON__ 占位）+ install.sh
-install.sh              顶层安装器：检测 OS/架构/init/依赖，安装、升级、回滚、卸载
+launchd/                macOS 守护任务模板（__ROOT__ 占位）+ install.sh
+systemd/                Linux 守护任务模板（.service/.timer，__ROOT__ 占位）+ install.sh
+install.sh              顶层安装器：检测 OS/架构/init/依赖，安装原生二进制、升级、回滚、卸载
 get.sh                  curl | bash 引导安装（PROXYCTL_BASE_URL 可换下载源）
-build-release.sh        打发布包：tar.gz + .sha256 + latest.txt（proxyctl update 的发布源）
-watchdog.py             看门狗：当前节点挂了自动切换，全挂则告警
-monitor-vps.py          VPS 流量/服务健康/线路延迟巡检
+build-release.sh        打发布包：cargo build --release --bin proxyctl → tar.gz + .sha256 + latest.txt
 monitor-vps.local.example.json  VPS 连接信息示例（真实值放 monitor-vps.local.json，不入库）
 monitor-vps.local.json  真实的 VPS 地址/SSH 端口/trafficStats secret（0600，不入库）
-urilib.py               分享链接 → sing-box outbound 解析（订阅 / 导入共用）
-subcmd.py               订阅管理实现（proxyctl sub 调用）
-tests/test_tun.py       TUN/DNS 防泄漏补丁的回归测试（全部打桩，不碰真系统）
+tests/                  开发期回归测试（不随发布包分发；运行时不依赖 Python）
 TUN.md                  TUN / DNS 接管的设计与踩坑记录
 ```
+
+> 运行时只有单个原生二进制 `proxyctl` + `bin/sing-box` + 规则集资源，**不需要 Python 或任何 Python 包**。
+> `proxyctl watchdog` / `proxyctl monitor-vps` 等原先的独立脚本现在都是 `proxyctl` 的内置子命令。
 
 所有路径都相对仓库根目录计算，**整个目录可以整体搬家**，搬家后按下面三步收尾即可。
 
 ## launchd 守护任务
 
-`launchd/*.plist` 是模板，`install.sh` 按仓库当前位置渲染到 `~/Library/LaunchAgents` 并加载。
+`launchd/*.plist` 是模板，只含 `__ROOT__` 占位符；`install.sh` 按仓库当前位置渲染到 `~/Library/LaunchAgents` 并加载。
+模板直接调用原生二进制 `__ROOT__/proxyctl`，看门狗与 VPS 监控分别是 `proxyctl watchdog` 与 `proxyctl monitor-vps`。
 仓库搬家后重跑一次，不要手改 `~/Library` 里的副本。
 
 ```bash
@@ -205,7 +242,9 @@ bash launchd/install.sh uninstall # 全部卸载
 ./proxyctl rules update          # 规则集过期时（含广告规则集，自动走 geo db 导出）
 ./proxyctl tune                  # 换了线路/服务端后重测 hysteria2 带宽
 ./proxyctl sub update --all      # 订阅节点更新
-python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
+cargo test --workspace           # Rust workspace 测试
+bash -n install.sh get.sh build-release.sh launchd/install.sh systemd/install.sh
+plutil -lint launchd/*.plist     # macOS plist 模板语法检查
 ```
 
 ## 贡献须知（踩过的坑）
@@ -230,11 +269,11 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
 
 其余约定：
 
-- `proxyctl` 是单文件、零第三方依赖（`subcmd.py` 里 `import yaml` 是可选加速，缺了走内置最小解析器）。
+- `proxyctl` 是单一原生 Rust 二进制，**零 Python 运行时依赖**；所有子命令（`helper` / `watchdog` / `monitor-vps` / `mcp` / `sub` / `check-ai` / `advise` / `ask` / `ai-config`）都编译在这一个二进制里。
 - 数据文件（`nodes.json` / `subs.json` / `runtime/`）绝不进 `update` 的替换列表，也不进快照。
-- 新增对外命令时要一起加 `--json`（脚本化用）与 `tests/test_tun.py` 里的断言。
-- 改 `launchd/` 或 `systemd/` 模板时用 `__ROOT__` / `__PYTHON__` 占位符，不要写死绝对路径。
-- 提交前跑：`python3 -m py_compile` 全部 py、`python3 tests/test_tun.py`、`python3 tests/test_apply.py`、
+- 新增对外命令时要一起加 `--json`（脚本化用）与对应回归测试。
+- 改 `launchd/` 或 `systemd/` 模板时只用 `__ROOT__` 占位符，直接调用 `__ROOT__/proxyctl <子命令>`，不要写死绝对路径，也不要再引入 Python 解释器占位符。
+- 提交前跑：`cargo fmt --check`、`cargo test --workspace`、`cargo build --release --bin proxyctl`、
   `plutil -lint launchd/*.plist`、`bash -n` 全部 sh。
 
 ## 搬家 / 迁移清单
@@ -255,10 +294,12 @@ python3 tests/test_tun.py        # 回归测试（隔离沙箱，可随时跑）
   `runtime/api_secret`（0600）是 clash api 的 Bearer token，`doctor` 会检查两者是否泄漏。
 - clash api 默认**需要鉴权**（`experimental.clash_api.secret`，取自 `runtime/api_secret`）：
   只绑 `127.0.0.1` 不足以防同机进程和浏览器 DNS rebinding 读写代理状态。
-  `proxyctl` 自己的 `api_get/api_put`、`subcmd.py` 的实测实例都会自动带 token。
+  `proxyctl` 自己的 `api_get/api_put`、`proxyctl sub` 的实测实例都会自动带 token。
 - `bin/sing-box`、`assets/srss/` 是可再生成的二进制资产，不入库；换机后跑 `./proxyctl setup`。
 
 ## 更新记录
+
+> 说明：以下 0.3.6 及更早条目中的 `.py` 文件名是迁移前 Python 实现的历史名称；现已全部合并进单一 Rust 原生二进制 `proxyctl`，发布包与运行时不再包含任何 Python 文件。
 
 ### 0.3.6（2026-11-24）
 

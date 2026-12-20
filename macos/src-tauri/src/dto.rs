@@ -5,7 +5,7 @@
 //!
 //! 两条硬规则：
 //! 1. 这里**永远不出现** password / uuid / secret / public_key 之类字段。
-//!    节点密码只在 Python 侧用，Rust 连读都不读（serde 默认忽略未知字段）。
+//!    节点密码只在 CLI 侧用，Rust 连读都不读（serde 默认忽略未知字段）。
 //! 2. 可选字段用 Option<T> 且不加 skip_serializing，序列化成 null —— 前端类型
 //!    写的是 `T | null`，缺字段会让 zustand 里的判空逻辑走错分支。
 
@@ -56,7 +56,6 @@ impl Default for PollSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub root: Option<String>,
-    pub python: Option<String>,
     pub theme: String,
     pub tray_title: bool,
     pub launch_at_login: bool,
@@ -68,7 +67,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             root: None,
-            python: None,
             theme: "dark".into(),
             tray_title: true,
             launch_at_login: false,
@@ -81,7 +79,6 @@ impl Default for Settings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bootstrap {
     pub root: String,
-    pub python: String,
     pub version: String,
     pub core_version: String,
     pub helper: HelperState,
@@ -106,6 +103,8 @@ pub struct Snapshot {
     pub active: Option<String>,
     pub active_server: Option<String>,
     pub active_type: Option<String>,
+    pub clash_mode: String,
+    pub ai_node: Option<String>,
     pub tun_enabled: bool,
     pub tun_ready: bool,
     pub tun_iface: Option<String>,
@@ -125,7 +124,7 @@ pub struct Snapshot {
 
 /// 内核当前实际应用过的配置快照（`status --json` 的 `applied`）。
 ///
-/// 字段直接对应 Python 侧 `applied_status()`：`at` / `pid` / `core_version`
+/// 字段直接对应 CLI 侧 `applied_status()`：`at` / `pid` / `core_version`
 /// 来自 applied.json；`cold` 是必须重启才能生效的段；`drift` 是运行中的规则集
 /// 与期望内容不一致的项；`baseline == true` 表示还没有应用快照。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -220,6 +219,20 @@ pub struct ConnectionsPayload {
 pub struct RouteLists {
     pub proxy_domains: Vec<String>,
     pub direct_domains: Vec<String>,
+    #[serde(default)]
+    pub ai_domains: Vec<String>,
+    #[serde(default)]
+    pub direct_processes: Vec<String>,
+    #[serde(default)]
+    pub proxy_processes: Vec<String>,
+    #[serde(default)]
+    pub apple_cn_direct: bool,
+    #[serde(default)]
+    pub ai_group: bool,
+    #[serde(default)]
+    pub ai_node: Option<String>,
+    #[serde(default)]
+    pub auto_group: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,6 +322,105 @@ pub struct ExplainResult {
     pub outbound: String,
     pub exit: String,
     pub verdict: String,
+    #[serde(default)]
+    pub dns_server: String,
+    #[serde(default)]
+    pub dns_reason: String,
+    #[serde(default)]
+    pub resolved_ips: Vec<String>,
+    #[serde(default)]
+    pub geoip_hit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RulesUpdateResult {
+    pub ok: bool,
+    pub updated: Vec<String>,
+    pub failed: Vec<String>,
+    pub reloaded: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiServiceStatus {
+    pub label: String,
+    pub ok: bool,
+    pub http_code: i64,
+    pub latency_ms: i64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiNodeCheck {
+    pub node: String,
+    pub country: String,
+    pub exit_ip: String,
+    pub trace_ms: Option<i64>,
+    pub score: u32,
+    pub total: u32,
+    pub services: BTreeMap<String, AiServiceStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiCheckReport {
+    pub ok: bool,
+    pub checked_at: Option<String>,
+    pub recommended: Option<String>,
+    pub bound: Option<String>,
+    pub results: Vec<AiNodeCheck>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdviseSuggestion {
+    pub id: String,
+    pub domain: String,
+    pub recommended_action: String,
+    pub reason: String,
+    pub confidence: String,
+    pub current_rule: String,
+    pub current_chain: String,
+    pub count: u64,
+    pub bytes: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdviseReport {
+    pub ok: bool,
+    pub used_llm: bool,
+    pub total_connections: u64,
+    pub final_connections: u64,
+    pub diagnostics: Vec<String>,
+    pub suggestions: Vec<AdviseSuggestion>,
+    pub llm_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskAction {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub target: String,
+    pub label: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskResult {
+    pub ok: bool,
+    pub answer: String,
+    pub actions: Vec<AskAction>,
+    pub used_llm: bool,
+    pub llm_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiConfigSafe {
+    pub ok: bool,
+    pub provider: String,
+    pub endpoint: String,
+    pub model: String,
+    pub has_api_key: bool,
+    pub api_key_masked: String,
+    pub configured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

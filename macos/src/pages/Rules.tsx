@@ -1,22 +1,21 @@
-// 分流规则：域名探测 + 强制代理 / 强制直连域名列表增删清空。
-// 规则列表是页面局部状态（data store 不托管路由表），每次写操作后重新拉取以保证一致。
-// 探测结果保留最近 5 条，重复域名以最新一次为准（置顶）。
+// 分流规则：域名探测（DNS+路由+GeoIP）+ AI 分流顾问 + 强制代理 / 强制直连 / AI 专用 / 进程分流。
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Compass, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { Check, Compass, Cpu, Download, Plus, RefreshCw, Search, Sparkles, Trash2 } from "lucide-react";
 import { backend } from "@/lib/backend";
 import { toastError, toastInfo, toastOk } from "@/lib/errors";
-import type { ExplainResult, RouteLists } from "@/lib/types";
+import type { AdviseReport, AdviseSuggestion, ExplainResult, RouteLists } from "@/lib/types";
+import { useDataStore } from "@/stores/data";
 import { Card, ErrorState, PageHeader, Skeleton, Toolbar } from "@/components/primitives";
 import { Modal } from "@/components/Modal";
 import { RuleCard } from "@/components/RuleCard";
 import "@/styles/pages/rules.css";
 
-type Kind = "proxy" | "direct";
+type Kind = "proxy" | "direct" | "ai";
+type ProcKind = "proxy" | "direct";
 
-const KIND_LABEL: Record<Kind, string> = { proxy: "代理", direct: "直连" };
+const KIND_LABEL: Record<Kind, string> = { proxy: "代理", direct: "直连", ai: "AI 专用" };
 const MAX_PROBES = 5;
 
-/** 探测表格的一行：把 ExplainResult 收敛成单行可读的三列。 */
 interface ProbeRow {
   key: string;
   domain: string;
@@ -26,6 +25,9 @@ interface ProbeRow {
   action: string;
   outbound: string;
   verdict: string;
+  dnsServer: string;
+  dnsReason: string;
+  resolvedIps: string[];
 }
 
 function toProbeRows(results: ExplainResult[]): ProbeRow[] {
@@ -38,16 +40,25 @@ function toProbeRows(results: ExplainResult[]): ProbeRow[] {
     action: item.action,
     outbound: item.outbound,
     verdict: item.verdict,
+    dnsServer: item.dns_server ?? "",
+    dnsReason: item.dns_reason ?? "",
+    resolvedIps: item.resolved_ips ?? [],
   }));
 }
 
+/** 修复原 Bug：CLI 把 proxy/direct/ai 放在 outbound 字段，action 只在 reject/hijack-dns 时非空。 */
 function verdictOf(row: ProbeRow): { label: string; className: string } {
-  if (row.action === "proxy") return { label: "走代理", className: "pill pill-accent" };
-  if (row.action === "direct") return { label: "直连", className: "pill" };
-  return { label: "默认", className: "pill pill-muted" };
+  if (row.action === "reject") return { label: "已拦截", className: "pill pill-danger" };
+  if (row.outbound === "ai") return { label: "AI 分组", className: "pill pill-accent" };
+  if (row.outbound === "proxy" || row.action === "proxy") return { label: "走代理", className: "pill pill-accent" };
+  if (row.outbound === "direct" || row.action === "direct") return { label: "直连", className: "pill" };
+  return { label: "默认代理", className: "pill pill-muted" };
 }
 
 export function RulesPage() {
+  const nodes = useDataStore((s) => s.nodes);
+  const switchNode = useDataStore((s) => s.switchNode);
+
   const [route, setRoute] = useState<RouteLists | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [busy, setBusy] = useState<string | null>(null);
@@ -59,7 +70,15 @@ export function RulesPage() {
 
   const [proxyDraft, setProxyDraft] = useState("");
   const [directDraft, setDirectDraft] = useState("");
+  const [aiDraft, setAiDraft] = useState("");
+  const [procDirectDraft, setProcDirectDraft] = useState("");
+  const [procProxyDraft, setProcProxyDraft] = useState("");
   const [clearing, setClearing] = useState<Kind | null>(null);
+
+  const [updatingRules, setUpdatingRules] = useState(false);
+  const [advising, setAdvising] = useState(false);
+  const [advice, setAdvice] = useState<AdviseReport | null>(null);
+  const [acceptedIds, setAcceptedIds] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     setStatus((current) => (current === "ready" ? "ready" : "loading"));
@@ -81,9 +100,20 @@ export function RulesPage() {
     () => ({
       proxy: route?.proxy_domains.length ?? 0,
       direct: route?.direct_domains.length ?? 0,
+      ai: route?.ai_domains?.length ?? 0,
+      procDirect: route?.direct_processes?.length ?? 0,
+      procProxy: route?.proxy_processes?.length ?? 0,
     }),
     [route],
   );
+
+  const aiNodeChoices = useMemo(() => {
+    const enabled = (nodes?.nodes ?? []).filter((n) => !n.disabled).map((n) => n.name);
+    const list = ["proxy"];
+    if (route?.auto_group && enabled.length >= 2) list.push("auto");
+    list.push(...enabled);
+    return list;
+  }, [nodes, route]);
 
   async function mutate(kind: Kind, action: "add" | "remove" | "clear", domains: string[]) {
     const trimmed = domains.map((item) => item.trim()).filter(Boolean);
@@ -105,8 +135,6 @@ export function RulesPage() {
           : action === "remove"
             ? result.removed.length || result.changed.length
             : result.removed.length;
-      // 三种真实结局分开说：热生效 / 已写盘但要重启 / 内核没跑只写了盘。
-      // changed 为 0 时没有实际动作，不加任何「已生效」尾巴。
       const tail =
         count === 0
           ? ""
@@ -119,7 +147,8 @@ export function RulesPage() {
         if (result.changed.length > 0) {
           toastOk(`已加入${KIND_LABEL[kind]}列表${tail}`, result.changed.join("、"));
           if (kind === "proxy") setProxyDraft("");
-          else setDirectDraft("");
+          else if (kind === "direct") setDirectDraft("");
+          else setAiDraft("");
         } else {
           toastInfo("域名已在列表中", trimmed.join("、"));
         }
@@ -145,9 +174,31 @@ export function RulesPage() {
     }
   }
 
+  async function mutateProcess(kind: ProcKind, action: "add" | "remove" | "clear", names: string[]) {
+    const trimmed = names.map((s) => s.trim()).filter(Boolean);
+    if (action === "add" && trimmed.length === 0) return;
+    setBusy(`proc:${kind}:${action}`);
+    try {
+      const result = await backend.setProcessRoute(kind, action, trimmed);
+      if (action === "add") {
+        toastOk(`已加入${kind === "proxy" ? "代理" : "直连"}进程`, result.changed.join("、") || trimmed.join("、"));
+        if (kind === "proxy") setProcProxyDraft("");
+        else setProcDirectDraft("");
+      } else if (action === "remove") {
+        toastOk("已移除进程规则", trimmed.join("、"));
+      } else {
+        toastOk("已清空进程规则");
+      }
+      await load();
+    } catch (error) {
+      toastError(error, "进程分流更新失败");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function runExplain() {
-    // 用户可能粘贴 FQDN（末尾带点）：geosite 规则按名字匹配，带点会全部落空。
-    const target = domain.trim().replace(/\.+$/, "");
+    const target = domain.trim();
     if (!target) return;
     setExplaining(true);
     try {
@@ -168,6 +219,50 @@ export function RulesPage() {
     }
   }
 
+  async function runUpdateRules() {
+    if (updatingRules) return;
+    setUpdatingRules(true);
+    try {
+      const res = await backend.rulesUpdate();
+      if (res.updated.length > 0) {
+        toastOk(
+          res.reloaded ? "规则集已热更新" : "规则集已下载",
+          `${res.updated.join("、")}${res.failed.length ? `（未更新：${res.failed.join("、")}）` : ""}`,
+        );
+      } else {
+        toastError({ code: "rules_update_empty", message: "没有规则集被更新", hint: "检查网络连通性" });
+      }
+    } catch (error) {
+      toastError(error, "规则集更新失败");
+    } finally {
+      setUpdatingRules(false);
+    }
+  }
+
+  async function runAdvise(useLlm: boolean) {
+    if (advising) return;
+    setAdvising(true);
+    setAcceptedIds({});
+    try {
+      const report = await backend.advise(useLlm);
+      setAdvice(report);
+      if (report.suggestions.length === 0) {
+        toastInfo("当前连接分流良好", `共分析 ${report.total_connections} 条连接，暂无待调整域名`);
+      }
+    } catch (error) {
+      toastError(error, "AI 分流分析失败");
+    } finally {
+      setAdvising(false);
+    }
+  }
+
+  async function acceptSuggestion(sug: AdviseSuggestion) {
+    const kind: Kind =
+      sug.recommended_action === "direct" ? "direct" : sug.recommended_action === "ai" ? "ai" : "proxy";
+    await mutate(kind, "add", [sug.domain]);
+    setAcceptedIds((prev) => ({ ...prev, [sug.id]: true }));
+  }
+
   if (status === "error" && !route) {
     return (
       <div className="page-body fill rules-page">
@@ -181,17 +276,24 @@ export function RulesPage() {
     <div className="page-body fill rules-page">
       <PageHeader
         title="分流规则"
-        desc={`强制代理 ${totals.proxy} · 强制直连 ${totals.direct} · 探测实时`}
+        desc={`强制代理 ${totals.proxy} · 强制直连 ${totals.direct} · AI 专用 ${totals.ai} · 进程 ${totals.procDirect + totals.procProxy}`}
         actions={
-          <button type="button" className="btn" onClick={() => void load()} disabled={status === "loading"}>
-            <RefreshCw aria-hidden="true" />
-            刷新
-          </button>
+          <>
+            <button type="button" className="btn" onClick={() => void runUpdateRules()} disabled={updatingRules}>
+              <Download aria-hidden="true" />
+              {updatingRules ? "更新中…" : "更新规则集"}
+            </button>
+            <button type="button" className="btn" onClick={() => void load()} disabled={status === "loading"}>
+              <RefreshCw aria-hidden="true" />
+              刷新
+            </button>
+          </>
         }
       />
 
       <Card
         title="域名分流探测"
+        subtitle="同时展示 DNS 分流、解析 IP 与路由命中"
         action={
           <span className="probe-totals">
             <span className="chip chip-accent" title="强制代理域名数">
@@ -199,6 +301,9 @@ export function RulesPage() {
             </span>
             <span className="chip" title="强制直连域名数">
               直连 <b>{totals.direct}</b>
+            </span>
+            <span className="chip" title="AI 专用域名数">
+              AI <b>{totals.ai}</b>
             </span>
           </span>
         }
@@ -210,7 +315,7 @@ export function RulesPage() {
               className="input"
               type="text"
               aria-label="测试域名"
-              placeholder="域名或 URL，例如 api.openai.com"
+              placeholder="域名或 URL，例如 https://api.openai.com/v1"
               value={domain}
               onChange={(event) => setDomain(event.target.value)}
               onKeyDown={(event) => {
@@ -233,18 +338,20 @@ export function RulesPage() {
           {probes.length === 0 ? (
             <div className="probe-empty">
               <Compass aria-hidden="true" />
-              <span>{probed ? "没有解析结果，换一个域名或检查内核是否在运行。" : "输入域名后回车，查看命中的规则与最终去向。"}</span>
+              <span>{probed ? "没有解析结果，换一个域名或检查内核是否在运行。" : "输入域名或 URL 后回车，查看 DNS 分流、解析 IP 与路由去向。"}</span>
             </div>
           ) : (
             <table className="table probe-table">
               <colgroup>
-                <col style={{ width: "34%" }} />
-                <col style={{ width: "50%" }} />
+                <col style={{ width: "26%" }} />
+                <col style={{ width: "22%" }} />
+                <col style={{ width: "36%" }} />
                 <col style={{ width: "16%" }} />
               </colgroup>
               <thead>
                 <tr>
                   <th>域名</th>
+                  <th>DNS / 解析</th>
                   <th>命中规则</th>
                   <th className="probe-cell-verdict">结论</th>
                 </tr>
@@ -257,15 +364,23 @@ export function RulesPage() {
                       <td className="probe-cell-domain" title={row.domain}>
                         {row.domain}
                       </td>
+                      <td
+                        className="mono"
+                        style={{ fontSize: 11, color: "var(--text-2)" }}
+                        title={row.resolvedIps.join(", ") || row.dnsReason}
+                      >
+                        {row.dnsServer || "—"}
+                        {row.resolvedIps.length > 0 ? ` · ${row.resolvedIps[0]}` : ""}
+                      </td>
                       <td>
                         {row.matched ? (
                           <span className="probe-rule" title={row.verdict}>
                             <span className="probe-rule-id mono">#{row.ruleIndex ?? "?"}</span>
                             <span>{row.reason}</span>
-                            <span className="probe-rule-out mono">{row.outbound}</span>
+                            {row.outbound ? <span className="probe-rule-out mono">→ {row.outbound}</span> : null}
                           </span>
                         ) : (
-                          <span className="probe-rule-empty">未命中 · 走默认策略</span>
+                          <span className="probe-rule-empty">未命中 · 走默认 final</span>
                         )}
                       </td>
                       <td className="probe-cell-verdict">
@@ -280,6 +395,116 @@ export function RulesPage() {
             </table>
           )}
         </div>
+      </Card>
+
+      <Card
+        title="AI 智能分流顾问"
+        subtitle={
+          advice
+            ? `已分析 ${advice.total_connections} 条活动连接（${advice.final_connections} 条落入默认 final）${advice.used_llm ? " · LLM 增强" : ""}`
+            : "分析当前活动连接与日志报错，发现误绕海外的国内/CDN 域名与 AI 服务"
+        }
+        action={
+          <div style={{ display: "flex", gap: 6 }}>
+            <button type="button" className="btn btn-sm" disabled={advising} onClick={() => void runAdvise(false)}>
+              <Sparkles aria-hidden="true" />
+              {advising ? "分析中…" : "分析当前流量"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              disabled={advising}
+              onClick={() => void runAdvise(true)}
+              title="使用设置页中配置的 LLM 接口做进一步语义分类"
+            >
+              LLM 深度分析
+            </button>
+          </div>
+        }
+      >
+        {!advice ? (
+          <div className="probe-empty">
+            <Sparkles aria-hidden="true" />
+            <span>点击「分析当前流量」扫描活动连接与内核报错，所有建议可一键热生效、不重启内核。</span>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {advice.diagnostics.map((d) => (
+              <div
+                key={d}
+                style={{
+                  fontSize: 11.5,
+                  color: "var(--text-2)",
+                  padding: "6px 10px",
+                  background: "var(--surface-2)",
+                  borderRadius: "var(--radius-md)",
+                  border: "1px solid var(--line-soft)",
+                }}
+              >
+                {d}
+              </div>
+            ))}
+            {advice.suggestions.length === 0 ? (
+              <div className="probe-empty">当前分流状态良好，没有发现需要调整的域名。</div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {advice.suggestions.map((sug) => {
+                  const done = Boolean(acceptedIds[sug.id]);
+                  const actionLabel =
+                    sug.recommended_action === "direct"
+                      ? "加直连"
+                      : sug.recommended_action === "ai"
+                        ? "加 AI 组"
+                        : "加代理";
+                  return (
+                    <div
+                      key={sug.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        padding: "6px 10px",
+                        border: "1px solid var(--line-soft)",
+                        borderRadius: "var(--radius-md)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span className="mono" style={{ fontSize: 12, fontWeight: 500, color: "var(--text)" }}>
+                            {sug.domain}
+                          </span>
+                          <span className="chip" style={{ fontSize: 10 }}>
+                            {sug.confidence}
+                          </span>
+                          {sug.count > 0 && (
+                            <span style={{ fontSize: 10.5, color: "var(--text-3)" }}>{sug.count} 条连接</span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-3)", marginTop: 2 }}>{sug.reason}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className={done ? "btn btn-sm btn-ghost" : "btn btn-sm btn-primary"}
+                        disabled={done || busy != null}
+                        onClick={() => void acceptSuggestion(sug)}
+                      >
+                        {done ? (
+                          <>
+                            <Check aria-hidden="true" />
+                            已采纳
+                          </>
+                        ) : (
+                          actionLabel
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </Card>
 
       <div className="grid-2 fill">
@@ -354,34 +579,202 @@ export function RulesPage() {
                   ))}
                 </div>
               )}
-              {/* 列表被填满时，卡底用一句真实行为说明收尾，避免大片空白像未完成 */}
               <p className="rule-note">
                 {kind === "proxy"
-                  ? "命中后优先走代理，并用远程 DNS 解析；与强制直连名单互斥。"
-                  : "排在规则集之前：被广告拦截误杀的域名可在这里放行；与强制代理名单互斥。"}
+                  ? "命中后优先走代理，并用远程 DNS 解析；与直连 / AI 名单互斥。"
+                  : "排在规则集之前：被广告拦截误杀或国内 AI/业务域名可在此放行。"}
               </p>
             </Card>
           );
         })}
       </div>
 
+      <div className="grid-2 fill">
+        <Card
+          className="fill"
+          title="AI 专用分流"
+          subtitle="可绑定独立纯净节点（防止 OpenAI / Claude 风控）"
+          action={
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <select
+                className="input"
+                aria-label="AI 策略组出口节点"
+                style={{ height: 26, fontSize: 11.5, padding: "0 8px", width: "auto" }}
+                value={route?.ai_node ?? "proxy"}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  void switchNode(next, "ai").then(() => load());
+                }}
+              >
+                {aiNodeChoices.map((n) => (
+                  <option key={n} value={n}>
+                    {n === "proxy" ? "跟随主出口 (proxy)" : n === "auto" ? "自动择优 (auto)" : n}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={totals.ai === 0 || busy != null}
+                onClick={() => setClearing("ai")}
+              >
+                <Trash2 aria-hidden="true" />
+              </button>
+            </div>
+          }
+        >
+          <div className="rule-add-row">
+            <div className="input-group">
+              <Plus aria-hidden="true" />
+              <input
+                className="input"
+                type="text"
+                aria-label="加入 AI 专用域名"
+                placeholder="例如 claude.ai / openai.com"
+                value={aiDraft}
+                onChange={(e) => setAiDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void mutate("ai", "add", [aiDraft]);
+                }}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy != null || !aiDraft.trim()}
+              onClick={() => void mutate("ai", "add", [aiDraft])}
+            >
+              添加
+            </button>
+          </div>
+          {(route?.ai_domains ?? []).length === 0 ? (
+            <div className="rule-empty">暂无 AI 专用域名。</div>
+          ) : (
+            <div className="rule-list fill">
+              {(route?.ai_domains ?? []).map((item) => (
+                <RuleCard
+                  key={item}
+                  domain={item}
+                  busy={busy != null}
+                  onRemove={() => void mutate("ai", "remove", [item])}
+                />
+              ))}
+            </div>
+          )}
+          <p className="rule-note">走独立 ai 策略组并用远程 DoH 解析；与强制直连/代理互斥，热生效。</p>
+        </Card>
+
+        <Card
+          className="fill"
+          title="按进程分流"
+          subtitle="输入可执行文件名（如 WeChat / DingTalk / Cursor），零重启热生效"
+          action={
+            <span className="rule-hd-count">
+              <Cpu aria-hidden="true" style={{ width: 12, height: 12, verticalAlign: -2, marginRight: 4 }} />
+              {totals.procDirect + totals.procProxy} 个
+            </span>
+          }
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div>
+              <div style={{ fontSize: 11, color: "var(--text-3)", marginBottom: 4 }}>直连进程（不走代理）</div>
+              <div className="rule-add-row">
+                <div className="input-group">
+                  <Plus aria-hidden="true" />
+                  <input
+                    className="input"
+                    type="text"
+                    placeholder="例如 WeChat / DingTalk"
+                    value={procDirectDraft}
+                    onChange={(e) => setProcDirectDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void mutateProcess("direct", "add", [procDirectDraft]);
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy != null || !procDirectDraft.trim()}
+                  onClick={() => void mutateProcess("direct", "add", [procDirectDraft])}
+                >
+                  加直连
+                </button>
+              </div>
+              {(route?.direct_processes ?? []).length > 0 && (
+                <div className="rule-list" style={{ maxHeight: 96 }}>
+                  {(route?.direct_processes ?? []).map((p) => (
+                    <RuleCard
+                      key={`dp:${p}`}
+                      domain={p}
+                      busy={busy != null}
+                      onRemove={() => void mutateProcess("direct", "remove", [p])}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div style={{ fontSize: 11, color: "var(--text-3)", marginBottom: 4 }}>强制代理进程</div>
+              <div className="rule-add-row">
+                <div className="input-group">
+                  <Plus aria-hidden="true" />
+                  <input
+                    className="input"
+                    type="text"
+                    placeholder="例如 git / curl / Cursor"
+                    value={procProxyDraft}
+                    onChange={(e) => setProcProxyDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void mutateProcess("proxy", "add", [procProxyDraft]);
+                    }}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy != null || !procProxyDraft.trim()}
+                  onClick={() => void mutateProcess("proxy", "add", [procProxyDraft])}
+                >
+                  加代理
+                </button>
+              </div>
+              {(route?.proxy_processes ?? []).length > 0 && (
+                <div className="rule-list" style={{ maxHeight: 96 }}>
+                  {(route?.proxy_processes ?? []).map((p) => (
+                    <RuleCard
+                      key={`pp:${p}`}
+                      domain={p}
+                      busy={busy != null}
+                      onRemove={() => void mutateProcess("proxy", "remove", [p])}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+          <p className="rule-note">按进程分流排在域名规则之前，需在 TUN 模式下由内核自动识别进程。</p>
+        </Card>
+      </div>
+
       <Card title="判定顺序" subtitle="按从上到下匹配，命中即停">
         <ol className="rule-order">
           <li className="rule-order-item">
-            <b>1. 强制代理</b>
-            <span>显式名单，命中后优先走代理出口，并用远程 DNS 解析。</span>
+            <b>1. 局域网与节点自身</b>
+            <span>私有地址、节点服务器 IP 永远直连，防止 Global 断网与测速套娃。</span>
           </li>
           <li className="rule-order-item">
-            <b>2. 强制直连</b>
-            <span>显式名单，排在订阅规则集之前，可放行被误杀的域名。</span>
+            <b>2. 分流模式 & 进程 & 显式名单</b>
+            <span>Direct/Global 模式、按进程名单、强制代理/直连/AI 专用名单（均支持热更新）。</span>
           </li>
           <li className="rule-order-item">
-            <b>3. 规则集与广告拦截</b>
-            <span>geosite、geoip 与广告拦截按订阅顺序生效。</span>
+            <b>3. 规则集与 Apple CN</b>
+            <span>广告拦截 → geosite-gfw → Apple/iCloud 国内 CDN → geosite-cn → geoip-cn。</span>
           </li>
           <li className="rule-order-item">
             <b>4. 默认出口</b>
-            <span>都没命中时，由当前节点与分流模式决定去向。</span>
+            <span>均未命中时走主出口（可选自动择优 auto 或指定节点）。</span>
           </li>
         </ol>
       </Card>
@@ -389,8 +782,8 @@ export function RulesPage() {
       <Modal
         open={clearing != null}
         onClose={() => setClearing(null)}
-        title="清空域名列表"
-        subtitle={clearing ? `清空后这些域名回到默认分流逻辑，此操作不可撤销。` : undefined}
+        title={`清空${clearing ? KIND_LABEL[clearing] : ""}域名列表`}
+        subtitle="只清空当前选中的列表，不会影响其他名单；此操作不可撤销。"
         footer={
           <>
             <button type="button" className="btn btn-ghost" onClick={() => setClearing(null)}>
@@ -413,7 +806,8 @@ export function RulesPage() {
         }
       >
         <p className="modal-note">
-          当前共有 {clearing === "proxy" ? totals.proxy : totals.direct} 个域名。
+          当前共有{" "}
+          {clearing === "proxy" ? totals.proxy : clearing === "direct" ? totals.direct : totals.ai} 个域名。
         </p>
       </Modal>
     </div>

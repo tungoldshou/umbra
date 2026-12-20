@@ -1,5 +1,10 @@
 # TUN 全局接管 + DNS 防泄漏（2026-10-22 起）
 
+> 架构：全 Rust 原生单二进制 `proxyctl` + sing-box 内核 + Tauri 2 macOS 桌面端，零 Python 运行时依赖。
+> 根 `Cargo.toml` 是 workspace（`crates/proxyctl-core`、`proxyctl-sys`、`proxyctl-sub`、`proxyctl-ai`、`proxyctl-ops`、`proxyctl-cli`），
+> 用 `cargo build --release --bin proxyctl` 构建。`proxyctl watchdog` 与 `proxyctl monitor-vps` 是内置子命令，
+> 不再有独立的 `watchdog.py` / `monitor-vps.py` 脚本。
+
 ## 现在是什么状态
 
 所有流量（不只浏览器）走 **TUN 接口 utun9**，DNS 全部指向 TUN 内的 `172.19.0.2`，
@@ -170,7 +175,9 @@ v6 路由，放后面的话，CN 站的 AAAA 会先命中 `geoip-cn → direct`�
 ## 回归测试
 
 ```sh
-python3 tests/test_tun.py
+cargo test --workspace        # Rust workspace 回归测试
+bash -n install.sh get.sh build-release.sh launchd/install.sh systemd/install.sh
+plutil -lint launchd/*.plist
 ```
 
 覆盖：DNS 备份权限、备份防投毒、还原失败保留备份、`dns on` 校验返回值、
@@ -295,7 +302,7 @@ print("delta =", count() - b)                          # 期望 +5；去掉上�
 已直接报 "This operation is no longer supported"；ad-hoc 重签也照样 rejected）。
 
 **影响范围**：只影响**走 LaunchServices 的启动路径** —— Finder 双击、`open`、或某个 GUI
-程序把它当 App 打开。`proxyctl` 自己用 `subprocess.Popen` 直接 execve 启动内核，**不经过
+程序把它当 App 打开。`proxyctl`（Rust 原生二进制）直接以 `execve` 启动内核，**不经过
 LaunchServices**，所以 `sudo proxyctl up --tun` 完全不受影响。
 
 **处置**：

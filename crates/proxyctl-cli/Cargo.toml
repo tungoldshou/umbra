@@ -1,0 +1,24 @@
+[package]
+name = "proxyctl-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "proxyctl"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+libc.workspace = true
+proxyctl-ai.workspace = true
+proxyctl-core.workspace = true
+proxyctl-ops.workspace = true
+proxyctl-sub.workspace = true
+proxyctl-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

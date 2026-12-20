@@ -35,3 +35,7 @@ urlencoding = "2"
 
 [profile.release]
 strip = true
+
+# Standalone package: the repo-root Cargo.toml is a workspace for the native
+# CLI crates and intentionally does not include the macOS Tauri app.
+[workspace]

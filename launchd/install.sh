@@ -6,8 +6,9 @@
 #   bash launchd/install.sh status     # 查看加载状态与路径是否匹配当前仓库
 #   bash launchd/install.sh uninstall  # 全部卸载并删除生成的 plist
 #
-# 说明：launchd/ 下的 *.plist 是模板，__ROOT__ 与 __PYTHON__ 是占位符；本脚本按仓库实际位置渲染到
+# 说明：launchd/ 下的 *.plist 是模板，__ROOT__ 是唯一的占位符；本脚本按仓库实际位置渲染到
 # ~/Library/LaunchAgents 再加载。仓库搬家后重跑一次即可，不要手改 ~/Library 里的副本。
+# 所有任务都直接调用原生二进制 __ROOT__/proxyctl 及其内置子命令，不依赖 Python。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,30 +31,7 @@ for f in "$ROOT"/launchd/com.zc.proxyctl.*.plist; do
   templates+=("$f")
 done
 
-# 探测 python3：模板里用 __PYTHON__ 占位，避免硬编码 /opt/homebrew（Intel Mac 与
-# 没装 homebrew 的机器会挂）。顺序：$PYTHON → PATH 里的 python3 → 常见安装位置。
-detect_python() {
-  if [ -n "${PYTHON:-}" ] && [ -x "$PYTHON" ]; then
-    echo "$PYTHON"
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    command -v python3
-    return 0
-  fi
-  for p in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-    if [ -x "$p" ]; then
-      echo "$p"
-      return 0
-    fi
-  done
-  return 1
-}
-
-PYTHON_BIN="$(detect_python || true)"
-[ -n "$PYTHON_BIN" ] || { echo "✘ 找不到 python3（设 PYTHON=/path/to/python3 再试）"; exit 1; }
-
-render() { sed -e "s|__ROOT__|$ROOT|g" -e "s|__PYTHON__|$PYTHON_BIN|g" "$1"; }
+render() { sed -e "s|__ROOT__|$ROOT|g" "$1"; }
 
 case "$CMD" in
   install)

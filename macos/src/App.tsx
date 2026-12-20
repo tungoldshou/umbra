@@ -13,6 +13,7 @@ import { useDataStore } from "@/stores/data";
 import { useUiStore } from "@/stores/ui";
 import { Sidebar } from "@/components/Sidebar";
 import { TopBar } from "@/components/TopBar";
+import { AiCopilotModal } from "@/components/AiCopilotModal";
 import { EmptyState } from "@/components/primitives";
 import { OverviewPage } from "@/pages/Overview";
 import { NodesPage } from "@/pages/Nodes";
@@ -95,6 +96,7 @@ function useSystemTheme(): "dark" | "light" {
 export default function App() {
   // Tauri 下窗口 label 只能异步读取：先给 pending，判定完再渲染，避免面板窗口闪一下主壳。
   const [kind, setKind] = useState<"panel" | "main" | "pending">(initialWindowKind());
+  const [aiOpen, setAiOpen] = useState(false);
   const page = useUiStore((state) => state.page);
   const themeMode = useUiStore((state) => state.themeMode);
   const reduceMotion = useUiStore((state) => state.reduceMotion);
@@ -184,6 +186,18 @@ export default function App() {
     else delete document.documentElement.dataset.panel;
   }, [kind]);
 
+  useEffect(() => {
+    if (kind !== "main") return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setAiOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [kind]);
+
   const content = useMemo(() => {
     const Page = PAGES[page] ?? OverviewPage;
     return <Page />;
@@ -208,7 +222,7 @@ export default function App() {
         <div className="sr-only" role="status" aria-live="polite">
           {hasSnapshot ? (running ? "代理运行中" : "代理已停止") : ""}
         </div>
-        <TopBar />
+        <TopBar onOpenAi={() => setAiOpen(true)} />
         <div className="app-body">
           <Sidebar />
           <main
@@ -222,6 +236,7 @@ export default function App() {
           </main>
         </div>
       </div>
+      <AiCopilotModal open={aiOpen} onClose={() => setAiOpen(false)} />
       <Toaster theme={resolvedTheme} position="bottom-right" offset={16} gap={8} />
     </MotionConfig>
   );

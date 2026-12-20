@@ -8,31 +8,32 @@ on:
 
 jobs:
   test:
+    name: Rust CLI / Workspace 与脚本检查
     runs-on: macos-latest
+    timeout-minutes: 25
     env:
-      PYTHONDONTWRITEBYTECODE: "1"
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.12"
+          components: clippy
 
-      - name: 语法检查
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Rust Workspace 编译与测试（全 6 crate，隔离测试）
         run: |
-          python -m py_compile proxyctl helperd.py subcmd.py urilib.py watchdog.py monitor-vps.py tests/test_tun.py tests/test_helper.py tests/test_apply.py
-          echo "✔ 全部文件编译通过"
+          cargo test --workspace
 
-      - name: 回归测试（打桩，不需要 root / 网络）
+      - name: Rust Clippy 检查
         run: |
-          python tests/test_tun.py
-          python tests/test_helper.py
-          python tests/test_apply.py
+          cargo clippy --workspace --all-targets
 
-      - name: 检查仓库里没有凭据
+      - name: 检查仓库里没有凭据与遗留 Python 脚本
         run: |
           # nodes.json / subs.json / runtime/ 都在 .gitignore 里；这里再兜一层，
-          # 防止有人把带密码的文件强制 add 进来。
+          # 防止有人把带密码的文件或旧 .py 文件误提交进来。
           set -e
           bad=0
           for f in nodes.json subs.json monitor-vps.local.json; do
@@ -43,6 +44,11 @@ jobs:
           done
           if git ls-files | grep -qE '^runtime/'; then
             echo "✘ runtime/ 不该被提交"
+            bad=1
+          fi
+          if git ls-files '*.py' | grep -q .; then
+            echo "✘ 仓库中存在残留 .py 文件："
+            git ls-files '*.py'
             bad=1
           fi
           exit $bad
@@ -57,12 +63,13 @@ jobs:
       - name: shell 脚本语法
         run: |
           bash -n launchd/install.sh
+          bash -n systemd/install.sh
           bash -n install.sh
+          bash -n get.sh
           bash -n build-release.sh
 
   # Mac 客户端（macos/，Tauri 2 + React 19）的门禁：Rust 侧 fmt / clippy / test，
-  # 前端侧 tsc / eslint / vitest / vite build。上面的 test job 只管 Python 和脚本，
-  # 客户端代码原来完全没进 CI，这个 job 补上。
+  # 前端侧 tsc / eslint / vitest / vite build。
   macos-client:
     name: macOS 客户端（Rust + 前端）
     runs-on: macos-latest
