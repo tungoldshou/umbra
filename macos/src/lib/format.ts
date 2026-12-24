@@ -76,7 +76,7 @@ export type DelayTone = "ok" | "good" | "warn" | "danger" | "muted";
 /**
  * 延迟色阶。
  *
- * 注意这里的 delay 是**经代理完整握手**的耗时（`proxyctl test` / Clash API 对
+ * 注意这里的 delay 是**经代理完整握手**的耗时（`umbra test` / Clash API 对
  * https://www.gstatic.com/generate_204 打一次请求），= 握手 + TLS + HTTP ≈ 3×RTT，
  * 不是网络 RTT。阈值因此按三倍放：洛杉矶线路 RTT ~130ms 时这里显示 ~390ms，
  * 属于正常值，不该判成红色。真正的低延迟门槛大约是 RTT 80ms（港/日/新）。

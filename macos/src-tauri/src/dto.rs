@@ -178,7 +178,7 @@ pub struct Rates {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrafficSample {
-    /// ISO8601 带时区，直接来自 `proxyctl stats --json`。
+    /// ISO8601 带时区，直接来自 `umbra stats --json`。
     pub at: String,
     /// 累计字节（不是速率）——前端画总量用。
     pub down: u64,
@@ -265,7 +265,7 @@ pub struct RouteChange {
     pub code: i32,
 }
 
-/// `proxyctl apply --json` 里「必须重启才能生效」的一项。
+/// `umbra apply --json` 里「必须重启才能生效」的一项。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ColdChange {
     /// 稳定的机器可读 key：inbounds / dns / outbounds / route.rules / log / experimental / baseline
@@ -274,7 +274,7 @@ pub struct ColdChange {
     pub label: String,
 }
 
-/// 应用配置的结果（`proxyctl apply --json`）。
+/// 应用配置的结果（`umbra apply --json`）。
 ///
 /// 关键语义：`ok == true && needs_restart == true` 不是失败 —— 能热的部分已经生效，
 /// 剩下的必须重启内核，退出码是 3。前端要据此显示「部分生效，待重启」而不是报错。
@@ -492,7 +492,7 @@ pub struct PrivResult {
 
 /// 一次唤醒自愈的结果（`power` 事件的负载）。
 ///
-/// 字段来自 `proxyctl wake --json`（`slept` 由 Rust 侧的墙钟跳变算出来），
+/// 字段来自 `umbra wake --json`（`slept` 由 Rust 侧的墙钟跳变算出来），
 /// 前端 `types.ts` 里的 `WakeOutcome` 必须逐字对应。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WakeOutcome {
@@ -509,7 +509,7 @@ pub struct WakeOutcome {
 }
 
 impl WakeOutcome {
-    /// 解析 `proxyctl wake --json` 的输出。缺字段就按「没做」处理，不报错。
+    /// 解析 `umbra wake --json` 的输出。缺字段就按「没做」处理，不报错。
     pub fn from_json(value: &serde_json::Value, slept: u64) -> Self {
         Self {
             slept,
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn wake_outcome_takes_what_proxyctl_reports() {
+    fn wake_outcome_takes_what_umbra_reports() {
         let v = serde_json::json!({
             "ok": true,
             "core": true,
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn wake_outcome_tolerates_throttled_and_missing_fields() {
-        // 被 20s 节流时 proxyctl 只回 skipped，没有 reloaded/trimmed。
+        // 被 20s 节流时 umbra 只回 skipped，没有 reloaded/trimmed。
         let v = serde_json::json!({ "ok": true, "skipped": "距上次唤醒重载不足 20s" });
         let w = WakeOutcome::from_json(&v, 5);
         assert!(!w.reloaded);

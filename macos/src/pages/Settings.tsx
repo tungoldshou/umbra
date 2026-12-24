@@ -105,9 +105,9 @@ export function SettingsPage() {
   }
 
   async function copyMcpSnippet() {
-    const cliPath = `${boot?.root ?? "/Users/zc/Projects/proxyctl"}/proxyctl`;
+    const cliPath = `${boot?.root ?? "/Users/zc/Projects/umbra"}/umbra`;
     const snippet = JSON.stringify(
-      { mcpServers: { proxyctl: { command: cliPath, args: ["mcp"] } } },
+      { mcpServers: { umbra: { command: cliPath, args: ["mcp"] } } },
       null,
       2,
     );
@@ -145,7 +145,7 @@ export function SettingsPage() {
             ? "内核仍在跑旧配置；修好配置后可再试"
             : result.state === "failed"
               ? "内核当前没有运行，检查配置后重新启动"
-              : "看「日志」页的报错，或跑 proxyctl apply --dry-run 看会改什么";
+              : "看「日志」页的报错，或跑 umbra apply --dry-run 看会改什么";
         toastError({
           code: `apply_${result.code}`,
           message: result.detail.trim() || fallback,
@@ -199,7 +199,7 @@ export function SettingsPage() {
     return (
       <div className="page-body">
         <PageHeader title="设置" desc="外观、连接、内核与特权助手" />
-        <ErrorState message="配置读取失败，请确认 ProxyCtl 安装完整。" onRetry={() => void loadBootstrap()} />
+        <ErrorState message="配置读取失败，请确认 Umbra 安装完整。" onRetry={() => void loadBootstrap()} />
       </div>
     );
   }
@@ -619,14 +619,14 @@ export function SettingsPage() {
             </div>
           </Card>
 
-          <Card title="关于" subtitle="ProxyCtl">
+          <Card title="关于" subtitle="Umbra">
             <div className="about-block">
               <svg className="about-mark" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
                 <path d="M8 1.4 13.7 4.7v6.6L8 14.6 2.3 11.3V4.7L8 1.4Z" stroke="currentColor" strokeWidth="1.2" />
                 <circle cx="8" cy="8" r="1.6" fill="currentColor" />
               </svg>
               <div className="about-main">
-                <div className="about-name">ProxyCtl</div>
+                <div className="about-name">Umbra</div>
                 <div className="about-ver mono">
                   v{boot.version} · 内核 {boot.core_version}
                 </div>
@@ -646,7 +646,7 @@ export function SettingsPage() {
             <div className="settings-actions">
               <button type="button" className="btn btn-sm btn-ghost" onClick={() => void quitApp()}>
                 <LogOut aria-hidden="true" />
-                退出 ProxyCtl
+                退出 Umbra
               </button>
             </div>
           </Card>

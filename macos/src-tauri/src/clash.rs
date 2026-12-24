@@ -91,7 +91,7 @@ impl Clash {
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(
                 AppError::new("clash_unauthorized", "Clash API 鉴权失败（密钥不对）")
-                    .hint("proxyctl 重启过的话 api_secret 会变，重新打开窗口即可"),
+                    .hint("umbra 重启过的话 api_secret 会变，重新打开窗口即可"),
             );
         }
         if !resp.status().is_success() {
@@ -133,7 +133,7 @@ impl Clash {
             .to_string())
     }
 
-    /// 热切换：PUT /proxies/proxy。比 `proxyctl switch`（起 CLI 进程）快得多，
+    /// 热切换：PUT /proxies/proxy。比 `umbra switch`（起 CLI 进程）快得多，
     /// 但**不改** nodes.json —— 持久化由调用方决定要不要补 CLI。
     pub async fn switch(&self, name: &str) -> AppResult<()> {
         let resp = self

@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# proxyctl 安装器。
+# umbra 安装器。
 #
 # 用法：
-#   bash install.sh                       # 装到 ~/.proxyctl
+#   bash install.sh                       # 装到 ~/.umbra
 #   bash install.sh --prefix /opt/foo     # 自定义安装目录
-#   sudo bash install.sh --system         # 装到 /opt/proxyctl（命令进 /usr/local/bin）
+#   sudo bash install.sh --system         # 装到 /opt/umbra（命令进 /usr/local/bin）
 #   bash install.sh --rollback            # 回滚到上一份版本快照
 #   bash install.sh --uninstall           # 卸载（删目录前会二次确认）
 #   bash install.sh --dry-run             # 只打印要做什么，不动手
 #
 # 选项：
-#   --prefix DIR   安装目录（默认 ~/.proxyctl；--system 时为 /opt/proxyctl）
-#   --system       系统级安装（/opt/proxyctl + /usr/local/bin，需要 root）
+#   --prefix DIR   安装目录（默认 ~/.umbra；--system 时为 /opt/umbra）
+#   --system       系统级安装（/opt/umbra + /usr/local/bin，需要 root）
 #   --no-deps      依赖缺失只警告不退出（装完可能跑不起来）
 #   --force        跳过交互确认（卸载时也跳过；仍会做安全路径校验）
-#   --rollback     用 proxyctl snapshot restore 回到上一份快照
+#   --rollback     用 umbra snapshot restore 回到上一份快照
 #   --uninstall    卸载
 #   --dry-run      所有动作只打印不执行
 #   --no-services  不安装定时任务（launchd/systemd），适合测试、容器或自己管服务
@@ -28,7 +28,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 PKG_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG_NAME="proxyctl"
+PKG_NAME="umbra"
 SELF="$(basename "${BASH_SOURCE[0]}")"
 
 # ---- 选项 ----
@@ -61,8 +61,8 @@ while [ $# -gt 0 ]; do
     --help|-h)    usage; exit 0 ;;
     --version|-V)
       if [ -f "$PKG_ROOT/VERSION" ]; then cat "$PKG_ROOT/VERSION"
-      elif [ -x "$PKG_ROOT/proxyctl" ]; then
-        "$PKG_ROOT/proxyctl" --version 2>/dev/null | awk 'NF {v=$NF} END {if (v) print v}' || true
+      elif [ -x "$PKG_ROOT/umbra" ]; then
+        "$PKG_ROOT/umbra" --version 2>/dev/null | awk 'NF {v=$NF} END {if (v) print v}' || true
       fi
       exit 0 ;;
     *) echo "✘ 未知参数：$1（--help 看用法）" >&2; exit 1 ;;
@@ -119,7 +119,7 @@ OS_RAW="$(uname -s)"
 case "$OS_RAW" in
   Darwin) OS="darwin"; OS_LABEL="macOS" ;;
   Linux)  OS="linux";  OS_LABEL="Linux" ;;
-  *) die "不支持的系统：$OS_RAW" "proxyctl 只支持 macOS（完整）和 Linux（部分支持）" ;;
+  *) die "不支持的系统：$OS_RAW" "umbra 只支持 macOS（完整）和 Linux（部分支持）" ;;
 esac
 
 ARCH_RAW="$(uname -m)"
@@ -162,16 +162,16 @@ fi
 PKG_VER=""
 if [ -f "$PKG_ROOT/VERSION" ]; then
   PKG_VER="$(head -1 "$PKG_ROOT/VERSION" | tr -d '[:space:]')"
-elif [ -x "$PKG_ROOT/proxyctl" ]; then
+elif [ -x "$PKG_ROOT/umbra" ]; then
   # 从仓库直接装（没有 VERSION 文件）时，问原生二进制自己的版本号
-  PKG_VER="$("$PKG_ROOT/proxyctl" --version 2>/dev/null | awk 'NF {v=$NF} END {if (v) print v}' || true)"
+  PKG_VER="$("$PKG_ROOT/umbra" --version 2>/dev/null | awk 'NF {v=$NF} END {if (v) print v}' || true)"
 fi
 
 # ---- 内核版本 ----
 # 「内核」在这套工具里有两层意思，两件都要看：
 #   1) 系统内核：uname -r。TUN 靠 utun + 路由接管，老 macOS 上行为不一致。
 #   2) sing-box 内核：包里的 bin/sing-box。架构不符 / 缺动态库 / 被 Gatekeeper
-#      隔离都会跑不起来，而它跑不起来 = 装完 proxyctl up 必然失败。
+#      隔离都会跑不起来，而它跑不起来 = 装完 umbra up 必然失败。
 KERNEL_RAW="$(uname -r 2>/dev/null || true)"
 MACOS_VER=""
 if [ "$OS" = "darwin" ]; then
@@ -231,7 +231,7 @@ else
     if command -v timeout >/dev/null 2>&1; then
       CORE_OUT="$(timeout 10 "${CORE_BIN}" version 2>&1)" || CORE_RC=$?
     else
-      CORE_TMP="${TMPDIR:-/tmp}/proxyctl-core.$$"
+      CORE_TMP="${TMPDIR:-/tmp}/umbra-core.$$"
       "${CORE_BIN}" version >"${CORE_TMP}" 2>&1 &
       CORE_PID=$!
       # 用 SECONDS 内建算截止时间，不数循环次数：小数秒 sleep 不是所有系统都有，
@@ -278,9 +278,9 @@ fi
 core_hint() {
   case "$1" in
     *"Bad CPU type"*|*"cannot execute binary file"*|*"Exec format error"*)
-      printf '内核架构与本机不符（本机 %s）：换对应架构的发布包；或装完跑 proxyctl setup 从 v2rayN 目录复制本机内核' "$ARCH" ;;
+      printf '内核架构与本机不符（本机 %s）：换对应架构的发布包；或装完跑 umbra setup 从 v2rayN 目录复制本机内核' "$ARCH" ;;
     *"Library not loaded"*|*"dyld"*|*"error while loading shared libraries"*)
-      printf '内核缺动态库（打包机系统版本比本机新）：换本机构建的包；或跑 proxyctl setup 复制本机内核' ;;
+      printf '内核缺动态库（打包机系统版本比本机新）：换本机构建的包；或跑 umbra setup 复制本机内核' ;;
     *"Killed"*|*"killed"*|*"Operation not permitted"*|*"cannot be opened"*)
       if [ "$OS" = "darwin" ]; then
         printf '内核被 Gatekeeper 隔离拦下：xattr -d com.apple.quarantine "%s"' "$CORE_BIN"
@@ -296,7 +296,7 @@ core_hint() {
         printf '被安全策略拦下'
       fi ;;
     timeout)
-      printf '执行 10 秒无响应（二进制损坏或系统弹窗卡住）：换本机构建的包，或跑 proxyctl setup 复制内核' ;;
+      printf '执行 10 秒无响应（二进制损坏或系统弹窗卡住）：换本机构建的包，或跑 umbra setup 复制内核' ;;
     "") printf '内核无法执行（没有任何输出）' ;;
     *) printf '内核无法执行，原始输出：%s' "$1" ;;
   esac
@@ -330,13 +330,13 @@ printf '  %s %s\n' "$(pad_label "sing-box")" "$CORE_SHOW"
 
 if [ -n "${MACOS_MAJOR}" ] && [ "${MACOS_MAJOR}" -lt "${TUN_MIN_MACOS}" ]; then
   warn "macOS ${MACOS_VER} 低于 TUN 基线（macOS ${TUN_MIN_MACOS}）：TUN 模式可能起不来"
-  info "  不拦安装；装完先用系统代理模式：proxyctl sysproxy on"
+  info "  不拦安装；装完先用系统代理模式：umbra sysproxy on"
 fi
 if [ "${CORE_BROKEN}" = 1 ]; then
   warn "包内 sing-box $(core_hint "${CORE_WHY}")"
-  info "  不拦安装；装完可跑 proxyctl setup 从 v2rayN 目录复制本机内核"
+  info "  不拦安装；装完可跑 umbra setup 从 v2rayN 目录复制本机内核"
 elif [ "${CORE_MISSING}" = 1 ]; then
-  info "包里没有 bin/sing-box（仓库模式常见）：装完跑 proxyctl setup 从 v2rayN 目录复制内核"
+  info "包里没有 bin/sing-box（仓库模式常见）：装完跑 umbra setup 从 v2rayN 目录复制内核"
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -352,16 +352,16 @@ missing=()
 dep_ok() { printf '  %s✔%s %-14s %s\n' "$C_OK" "$C_R" "$1" "${2:-}"; }
 
 # 程序本体是包内原生 Rust 二进制，不依赖 Python 解释器。
-if [ -f "$PKG_ROOT/proxyctl" ]; then
-  if [ -x "$PKG_ROOT/proxyctl" ]; then
-    dep_ok "proxyctl" "原生二进制（$PKG_ROOT/proxyctl）"
+if [ -f "$PKG_ROOT/umbra" ]; then
+  if [ -x "$PKG_ROOT/umbra" ]; then
+    dep_ok "umbra" "原生二进制（$PKG_ROOT/umbra）"
   else
-    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "proxyctl" "没有可执行位"
-    missing+=("proxyctl||安装包里的原生二进制没有可执行位")
+    printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "umbra" "没有可执行位"
+    missing+=("umbra||安装包里的原生二进制没有可执行位")
   fi
 else
-  printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "proxyctl" "找不到原生二进制"
-  missing+=("proxyctl||安装包缺少原生二进制 proxyctl")
+  printf '  %s✘%s %-14s %s\n' "$C_ERR" "$C_R" "umbra" "找不到原生二进制"
+  missing+=("umbra||安装包缺少原生二进制 umbra")
 fi
 
 # 通用依赖 + 平台依赖。值里用 | 分隔「包名」与「用途说明」。
@@ -521,11 +521,11 @@ if [ "$MANIFEST_OK" = 1 ]; then
   PKG_VER="$MF_VER"
   if [ -n "$MF_OS" ] && [ "$MF_OS" != "$OS" ]; then
     die "平台不匹配：这个包是 $MF_OS 的，当前系统是 $OS" \
-        "请下载 proxyctl-<版本>-$OS-$ARCH.tar.gz"
+        "请下载 umbra-<版本>-$OS-$ARCH.tar.gz"
   fi
   if [ -n "$MF_ARCH" ] && [ "$MF_ARCH" != "$ARCH" ]; then
     die "架构不匹配：这个包是 $MF_ARCH 的，当前机器是 $ARCH" \
-        "请下载 proxyctl-<版本>-$OS-$ARCH.tar.gz"
+        "请下载 umbra-<版本>-$OS-$ARCH.tar.gz"
   fi
   ok "$PKG_NAME ${PKG_VER}（$MF_OS/${MF_ARCH}，原生 Rust 二进制）"
   info "构建时间：$(mf_scalar built_at "$PKG_ROOT/MANIFEST.json")"
@@ -557,7 +557,7 @@ if [ "$MANIFEST_OK" = 1 ]; then
   if [ "$bad_sum" = 0 ]; then
     ok "全部 $checked 个文件校验和一致"
   else
-    die "安装包内容校验失败，拒绝安装" "重新下载：官方发布页的 proxyctl-<版本>-$OS-$ARCH.tar.gz 与同名 .sha256"
+    die "安装包内容校验失败，拒绝安装" "重新下载：官方发布页的 umbra-<版本>-$OS-$ARCH.tar.gz 与同名 .sha256"
   fi
 fi
 
@@ -586,35 +586,35 @@ assert_safe_path() {
   return 0
 }
 
-# 只认「看起来像 proxyctl 安装目录」的目录：避免手滑 rm -rf 掉别的项目
+# 只认「看起来像 umbra 安装目录」的目录：避免手滑 rm -rf 掉别的项目
 looks_like_install() {
   d="$1"
-  [ -f "$d/proxyctl" ] || [ -f "$d/VERSION" ] || [ -f "$d/MANIFEST.json" ] || [ -d "$d/.snapshots" ] || [ -d "$d/runtime" ]
+  [ -f "$d/umbra" ] || [ -f "$d/VERSION" ] || [ -f "$d/MANIFEST.json" ] || [ -d "$d/.snapshots" ] || [ -d "$d/runtime" ]
 }
 
 # =========================================================================== 回滚
 if [ "$DO_ROLLBACK" = 1 ]; then
   step "回滚到上一份版本快照"
-  [ -f "$PREFIX/proxyctl" ] || die "没找到已安装的 proxyctl：$PREFIX" "先正常安装一次：bash $SELF"
+  [ -f "$PREFIX/umbra" ] || die "没找到已安装的 umbra：$PREFIX" "先正常安装一次：bash $SELF"
   if [ "$DRY_RUN" = 1 ]; then
-    info "[dry-run] $PREFIX/proxyctl snapshot list"
-    info "[dry-run] $PREFIX/proxyctl snapshot restore"
+    info "[dry-run] $PREFIX/umbra snapshot list"
+    info "[dry-run] $PREFIX/umbra snapshot restore"
     ok "dry-run 结束"
     exit 0
   fi
   info "当前安装：$PREFIX"
-  "$PREFIX/proxyctl" snapshot list || true
+  "$PREFIX/umbra" snapshot list || true
   printf '\n'
   warn "即将用最近一份快照覆盖当前程序文件（nodes.json / subs.json / runtime/ 不动）"
   confirm "继续回滚？" || { info "已取消"; exit 0; }
-  "$PREFIX/proxyctl" snapshot restore
-  ok "回滚完成（想再往前退一份：proxyctl snapshot restore <快照名>）"
+  "$PREFIX/umbra" snapshot restore
+  ok "回滚完成（想再往前退一份：umbra snapshot restore <快照名>）"
   exit 0
 fi
 
 # =========================================================================== 卸载
 if [ "$DO_UNINSTALL" = 1 ]; then
-  step "卸载 proxyctl"
+  step "卸载 umbra"
   assert_safe_path "$PREFIX" "安装目录"
   WRAPPER="$BIN_DIR/$PKG_NAME"
   assert_safe_path "$WRAPPER" "命令包装脚本"
@@ -623,40 +623,40 @@ if [ "$DO_UNINSTALL" = 1 ]; then
   printf '    · 安装目录      %s\n' "$PREFIX"
   [ -f "$WRAPPER" ] && printf '    · 命令包装脚本  %s\n' "$WRAPPER"
   if [ "$INIT_SYS" = "launchd" ]; then
-    printf '    · launchd 任务  %s/Library/LaunchAgents/com.zc.proxyctl.*.plist\n' "$HOME"
+    printf '    · launchd 任务  %s/Library/LaunchAgents/com.zc.umbra.*.plist\n' "$HOME"
   elif [ "$INIT_SYS" = "systemd" ]; then
-    printf '    · systemd 任务  %s/systemd/user/proxyctl-*.service|timer\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+    printf '    · systemd 任务  %s/systemd/user/umbra-*.service|timer\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
   fi
-  printf '  保留：系统代理/DNS 设置（卸载后若还开着，先 proxyctl down）\n'
+  printf '  保留：系统代理/DNS 设置（卸载后若还开着，先 umbra down）\n'
 
   # 特权助手是系统域 LaunchDaemon（/Library/LaunchDaemons，root:wheel），本脚本没有
   # root 权限删不掉，也不该在用户级卸载里偷偷 sudo。只提示，让用户显式执行。
-  HELPER_PLIST="/Library/LaunchDaemons/com.zc.proxyctl.helper.plist"
+  HELPER_PLIST="/Library/LaunchDaemons/com.zc.umbra.helper.plist"
   if [ -f "$HELPER_PLIST" ]; then
     warn "检测到特权助手：$HELPER_PLIST"
     info "它不随安装目录一起删除；先执行：sudo $WRAPPER helper uninstall"
   fi
 
   if ! looks_like_install "$PREFIX" && [ -e "$PREFIX" ]; then
-    die "$PREFIX 存在但不像 proxyctl 安装目录，为安全起见不删" \
+    die "$PREFIX 存在但不像 umbra 安装目录，为安全起见不删" \
         "确认要删请手动执行：rm -rf '$PREFIX'"
   fi
   printf '\n'
   confirm "确认卸载？（不可撤销）" || { info "已取消"; exit 0; }
 
-  if [ -f "$PREFIX/proxyctl" ]; then
+  if [ -f "$PREFIX/umbra" ]; then
     info "停止内核…"
     if [ "$DRY_RUN" = 1 ]; then
-      info "[dry-run] $PREFIX/proxyctl down"
+      info "[dry-run] $PREFIX/umbra down"
     else
-      "$PREFIX/proxyctl" down || \
-        warn "停内核失败（TUN 模式需要 root：sudo $PREFIX/proxyctl down）"
+      "$PREFIX/umbra" down || \
+        warn "停内核失败（TUN 模式需要 root：sudo $PREFIX/umbra down）"
     fi
   fi
 
   # 先备份用户数据，再删目录 —— nodes.json 里是用户攒的节点，删了找不回来
   if [ -f "$PREFIX/nodes.json" ] || [ -f "$PREFIX/subs.json" ]; then
-    BK="$HOME/.proxyctl-uninstalled-$(date +%Y%m%d-%H%M%S)"
+    BK="$HOME/.umbra-uninstalled-$(date +%Y%m%d-%H%M%S)"
     if [ "$DRY_RUN" = 1 ]; then
       info "[dry-run] 备份 nodes.json / subs.json → $BK"
     else
@@ -685,12 +685,39 @@ if [ "$DO_UNINSTALL" = 1 ]; then
   act "删除安装目录 $PREFIX" rm -rf "$PREFIX"
   printf '\n'
   ok "已卸载"
-  info "如果 $BIN_DIR 是你为 proxyctl 才加进 PATH 的，可以从 shell 配置里去掉"
+  info "如果 $BIN_DIR 是你为 umbra 才加进 PATH 的，可以从 shell 配置里去掉"
   exit 0
 fi
 
 # =========================================================================== 安装 / 升级
 step "准备安装"
+
+# 旧版 proxyctl 的目录 / 助手不会自动删除：明确提示，避免新旧守护进程并存。
+if [ -d "$HOME/.proxyctl" ] && [ "$HOME/.proxyctl" != "$PREFIX" ]; then
+  warn "检测到旧版安装目录：$HOME/.proxyctl"
+  info "旧配置不会自动迁移；如需沿用，把 nodes.json / subs.json 复制到 $PREFIX/"
+  if [ -x "$HOME/.proxyctl/umbra" ]; then
+    info "旧版内核若还在运行，先停止：$HOME/.proxyctl/umbra down（TUN 模式加 sudo）"
+  fi
+  info "确认新版正常后可手动清理：rm -rf \"$HOME/.proxyctl\""
+fi
+if [ -d "/opt/proxyctl" ] && [ "/opt/proxyctl" != "$PREFIX" ]; then
+  warn "检测到旧版系统安装目录：/opt/proxyctl"
+  info "确认新版正常后可手动清理：sudo rm -rf /opt/proxyctl"
+fi
+if [ -d "$HOME/Library/Application Support/ProxyCtl" ]; then
+  warn "检测到旧版桌面端设置目录：$HOME/Library/Application Support/ProxyCtl"
+  info "新版使用 $HOME/Library/Application Support/Umbra；确认新版正常后可手动删除旧目录"
+fi
+if [ -f "/Library/LaunchDaemons/com.zc.proxyctl.helper.plist" ]; then
+  warn "检测到旧版特权助手：com.zc.proxyctl.helper"
+  info "安装完成后清理旧助手并装新助手："
+  info "  sudo launchctl bootout system/com.zc.proxyctl.helper 2>/dev/null || true"
+  info "  sudo rm -f /Library/LaunchDaemons/com.zc.proxyctl.helper.plist"
+  info "  sudo rm -rf /opt/proxyctl-helper /var/db/proxyctl"
+  info "  sudo rm -f /var/run/proxyctl-helper.sock /var/run/proxyctl-helper.lock /var/log/proxyctl-helper.log"
+  info "  sudo $PREFIX/umbra helper install"
+fi
 
 # 安装也要过路径安全校验（不能只在卸载时校验）：
 # `--prefix /` 真的会把文件写进根目录，`--prefix /tmp` 会把整个 /tmp 当安装目录。
@@ -702,22 +729,22 @@ assert_safe_path "$WRAPPER" "命令包装脚本"
 if [ "$SYSTEM" = 1 ] && [ "$DRY_RUN" = 0 ]; then
   if [ "$(id -u)" != "0" ]; then
     die "--system 需要 root：sudo bash $SELF --system" \
-        "不想用 root 就去掉 --system，默认装到 ~/.proxyctl"
+        "不想用 root 就去掉 --system，默认装到 ~/.umbra"
   fi
 fi
 
-# 已安装版本：先快照，再覆盖。快照交给 proxyctl snapshot，不自己实现。
+# 已安装版本：先快照，再覆盖。快照交给 umbra snapshot，不自己实现。
 EXISTING=0
-if [ -f "$PREFIX/proxyctl" ]; then
+if [ -f "$PREFIX/umbra" ]; then
   EXISTING=1
   CUR_VER=""
   if [ -f "$PREFIX/VERSION" ]; then CUR_VER="$(head -1 "$PREFIX/VERSION" | tr -d '[:space:]')"; fi
   ok "检测到已安装版本 ${CUR_VER:-未知}：$PREFIX"
   if [ "$DRY_RUN" = 1 ]; then
-    info "[dry-run] $PREFIX/proxyctl snapshot create"
+    info "[dry-run] $PREFIX/umbra snapshot create"
   else
     info "升级前快照当前版本…"
-    if "$PREFIX/proxyctl" snapshot create; then
+    if "$PREFIX/umbra" snapshot create; then
       ok "已快照（回滚：bash $SELF --rollback）"
     else
       warn "快照失败：升级后无法自动回滚（仍继续安装）"
@@ -754,7 +781,7 @@ pkg_files() {
     done
     return 0
   fi
-  for f in proxyctl monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
+  for f in umbra monitor-vps.local.example.json README.md TUN.md VERSION install.sh get.sh; do
     if [ -f "$PKG_ROOT/$f" ]; then printf '%s\n' "$f"; fi
   done
   if [ -f "$PKG_ROOT/bin/sing-box" ]; then printf '%s\n' "bin/sing-box"; fi
@@ -784,7 +811,7 @@ for rel in $FILE_LIST; do
   fi
   mkdir -p "$(dirname "$dst")"
   cp -f "$src" "$dst"
-  # 可执行位跟着源文件走：proxyctl / bin/sing-box / *.sh 都是 755
+  # 可执行位跟着源文件走：umbra / bin/sing-box / *.sh 都是 755
   if [ -x "$src" ]; then chmod 755 "$dst"; else chmod 644 "$dst"; fi
 done
 if [ "$DRY_RUN" = 1 ]; then
@@ -794,7 +821,7 @@ else
 fi
 
 # MANIFEST.json 自己不在 files 里（自引用哈希不可能），单独装 ——
-# proxyctl update 之后要读它判断版本，install.sh 下次也要读。
+# umbra update 之后要读它判断版本，install.sh 下次也要读。
 if [ "$MANIFEST_OK" = 1 ]; then
   act "安装 MANIFEST.json" cp -f "$PKG_ROOT/MANIFEST.json" "$PREFIX/MANIFEST.json"
 fi
@@ -826,7 +853,7 @@ else
   else
     printf '{\n  "core": {\n    "path": "bin/sing-box"\n  },\n  "nodes": [],\n  "active": ""\n}\n' > "$PREFIX/nodes.json"
     chmod 600 "$PREFIX/nodes.json"
-    ok "已生成最小 nodes.json（接着跑 proxyctl import 或 proxyctl sub add 导入节点）"
+    ok "已生成最小 nodes.json（接着跑 umbra import 或 umbra sub add 导入节点）"
   fi
   if [ -f "$PREFIX/subs.json" ]; then
     ok "保留已有 subs.json（不覆盖）"
@@ -841,14 +868,14 @@ step "安装命令"
 
 WRAPPER="$BIN_DIR/$PKG_NAME"
 if [ "$DRY_RUN" = 1 ]; then
-  info "[dry-run] 写包装脚本 $WRAPPER → exec $PREFIX/proxyctl"
+  info "[dry-run] 写包装脚本 $WRAPPER → exec $PREFIX/umbra"
 else
   mkdir -p "$BIN_DIR"
   # 用短包装脚本而不是软链：包装脚本写死当前安装目录的绝对路径，
   # 不依赖任何解释器或 PATH 解析，行为可预测。
   cat > "$WRAPPER.tmp.$$" <<EOF
 #!/bin/sh
-exec "$PREFIX/proxyctl" "\$@"
+exec "$PREFIX/umbra" "\$@"
 EOF
   chmod 755 "$WRAPPER.tmp.$$"
   mv -f "$WRAPPER.tmp.$$" "$WRAPPER"
@@ -858,30 +885,30 @@ fi
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *)
-    warn "$BIN_DIR 不在 PATH 里，新开终端后直接敲 proxyctl 会找不到"
+    warn "$BIN_DIR 不在 PATH 里，新开终端后直接敲 umbra 会找不到"
     info "加到 shell 配置（~/.zshrc 或 ~/.bashrc）：export PATH=\"$BIN_DIR:\$PATH\""
     ;;
 esac
 
 step "生成配置与体检"
 
-run_proxyctl() { "$PREFIX/proxyctl" "$@"; }
+run_umbra() { "$PREFIX/umbra" "$@"; }
 
 if [ "$DRY_RUN" = 1 ]; then
-  info "[dry-run] $PREFIX/proxyctl gen"
-  info "[dry-run] $PREFIX/proxyctl doctor"
+  info "[dry-run] $PREFIX/umbra gen"
+  info "[dry-run] $PREFIX/umbra doctor"
 else
   printf '\n'
-  if run_proxyctl gen; then
+  if run_umbra gen; then
     ok "配置已生成"
   else
-    warn "配置生成失败（通常是还没有节点，导入后再跑 proxyctl gen）"
+    warn "配置生成失败（通常是还没有节点，导入后再跑 umbra gen）"
   fi
   printf '\n'
-  if run_proxyctl doctor; then
+  if run_umbra doctor; then
     ok "体检完成"
   else
-    warn "体检发现问题（不影响安装，按提示修：proxyctl doctor --fix）"
+    warn "体检发现问题（不影响安装，按提示修：umbra doctor --fix）"
   fi
 fi
 
@@ -899,7 +926,7 @@ elif [ "$INIT_SYS" = "launchd" ] && [ -f "$CHECK_ROOT/launchd/install.sh" ]; the
   # 以前也只 warn 一句，看起来像成功了。系统级安装时明确交给桌面用户自己装。
   if [ "$(id -u)" = "0" ] && [ "$SYSTEM" = "1" ]; then
     info "系统级安装：跳过用户级 launchd 任务"
-    info "请用你的桌面账号（不要 sudo）执行一次：$PREFIX/proxyctl agent install"
+    info "请用你的桌面账号（不要 sudo）执行一次：$PREFIX/umbra agent install"
   elif [ "$DRY_RUN" = 1 ]; then
     info "[dry-run] bash $PREFIX/launchd/install.sh install"
   else
@@ -938,8 +965,8 @@ if [ "$EXISTING" = 1 ]; then
   info "升级完成。出问题回滚：bash $SELF --rollback"
 fi
 info "下一步："
-info "  proxyctl import        # 从 v2rayN 导入节点"
-info "  proxyctl sub add <url> # 或者加一条订阅"
-info "  proxyctl up            # 启动（TUN 需要 sudo）"
-info "  proxyctl doctor        # 体检"
+info "  umbra import        # 从 v2rayN 导入节点"
+info "  umbra sub add <url> # 或者加一条订阅"
+info "  umbra up            # 启动（TUN 需要 sudo）"
+info "  umbra doctor        # 体检"
 printf '\n'

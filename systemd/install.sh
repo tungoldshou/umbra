@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装 / 重装 / 卸载 proxyctl 的 systemd --user 定时任务（Linux）。
+# 安装 / 重装 / 卸载 umbra 的 systemd --user 定时任务（Linux）。
 #
 # 用法：
 #   bash systemd/install.sh            # 渲染并启用全部任务（可重复执行）
@@ -50,8 +50,15 @@ has_timer() {
 case "$CMD" in
   install)
     require_systemd
-    [ -x "$ROOT/proxyctl" ] || { echo "✘ 找不到 $ROOT/proxyctl，安装目录不完整"; exit 1; }
+    [ -x "$ROOT/umbra" ] || { echo "✘ 找不到 $ROOT/umbra，安装目录不完整"; exit 1; }
     mkdir -p "$UNIT_DIR"
+    for old in "$UNIT_DIR"/proxyctl-*.service "$UNIT_DIR"/proxyctl-*.timer; do
+      [ -f "$old" ] || continue
+      name="$(basename "$old")"
+      systemctl --user disable --now "$name" 2>/dev/null || true
+      rm -f "$old"
+      echo "✔ 已清理旧任务 $name"
+    done
     rendered=""
     for src in $(templates); do
       name="$(basename "$src")"
@@ -78,7 +85,7 @@ case "$CMD" in
       esac
     done
     echo
-    systemctl --user list-timers --all --no-pager 2>/dev/null | grep -i "proxyctl" || echo "  (没有活动的 proxyctl timer)"
+    systemctl --user list-timers --all --no-pager 2>/dev/null | grep -i "umbra" || echo "  (没有活动的 umbra timer)"
     ;;
   uninstall)
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
@@ -108,8 +115,8 @@ case "$CMD" in
     echo "安装目录：$ROOT"
     echo "unit 目录：$UNIT_DIR"
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user list-timers --all --no-pager 2>/dev/null | grep -i "proxyctl" \
-        || echo "  (systemd 中没有活动的 proxyctl timer)"
+      systemctl --user list-timers --all --no-pager 2>/dev/null | grep -i "umbra" \
+        || echo "  (systemd 中没有活动的 umbra timer)"
     else
       echo "  (本机没有 systemctl)"
     fi

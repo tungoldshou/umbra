@@ -1,8 +1,8 @@
-//! ProxyCtl 后端入口。
+//! Umbra 后端入口。
 //!
 //! 模块分层（从下往上）：
 //! - `error` / `dto`：错误类型与前后端数据契约；
-//! - `config` / `settings` / `cli`：仓库根探测、本地设置持久化、调用 `proxyctl` CLI；
+//! - `config` / `settings` / `cli`：仓库根探测、本地设置持久化、调用 `umbra` CLI；
 //! - `clash` / `helper` / `logs` / `sys`：三条数据来源（Clash API、特权助手 socket、内核日志、系统信息）；
 //! - `state`：进程内缓存（Tauri managed state）；
 //! - `commands`：24 个 `#[tauri::command]`；
@@ -105,7 +105,7 @@ pub fn run() {
 
             // 托盘先建：即使下面探测失败，用户也还有入口。
             if let Err(e) = tray::build(&handle) {
-                eprintln!("[proxyctl] 建托盘失败：{e}");
+                eprintln!("[umbra] 建托盘失败：{e}");
             }
 
             let settings = app.state::<AppState>().settings();
@@ -114,7 +114,7 @@ pub fn run() {
             // 事件循环全部跑在 tauri 的 async runtime 上，出错只打日志不退出。
             events::spawn_all(handle.clone());
 
-            // 睡眠唤醒自愈：墙钟跳变检测 + `proxyctl wake`（默认只压日志，不重启内核）。
+            // 睡眠唤醒自愈：墙钟跳变检测 + `umbra wake`（默认只压日志，不重启内核）。
             power::spawn_wake_loop(handle.clone());
 
             // 启动即显示主窗口：双击 App 后如果只有菜单栏图标，用户会以为没启动。
@@ -127,7 +127,7 @@ pub fn run() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("构建 ProxyCtl 失败")
+        .expect("构建 Umbra 失败")
         .run(|app, event| {
             // Dock 图标被点（窗口全在托盘里）→ 把主窗口叫回来，这是菜单栏应用的惯例。
             if let tauri::RunEvent::Reopen { .. } = event {

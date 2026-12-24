@@ -1,4 +1,4 @@
-//! 真机冒烟测试（默认 `#[ignore]`，只在装了 ProxyCtl 的 Mac 上手动跑）。
+//! 真机冒烟测试（默认 `#[ignore]`，只在装了 Umbra 的 Mac 上手动跑）。
 //!
 //! ```bash
 //! cd macos/src-tauri && cargo test --offline --test live -- --ignored --test-threads=1
@@ -8,18 +8,16 @@
 //! helper status + Clash API 的 GET。绝不碰 allow / deny / switch / up / down / route rm，
 //! 那些会改写 nodes.json 和运行中的内核。
 
-use proxyctl_mac_lib::clash::Clash;
-use proxyctl_mac_lib::cli::{
+use std::time::Duration;
+use umbra_mac_lib::clash::Clash;
+use umbra_mac_lib::cli::{
     parse_doctor, parse_list, parse_log_errors, parse_route, parse_stats, parse_status,
     parse_update, samples_to_traffic, Cli,
 };
-use proxyctl_mac_lib::commands::build_snapshot;
-use proxyctl_mac_lib::config::{
-    clash_controller, detect_root, load_secret, NodesFile, RuntimeConfig,
-};
-use proxyctl_mac_lib::dto::HelperState;
-use proxyctl_mac_lib::helper;
-use std::time::Duration;
+use umbra_mac_lib::commands::build_snapshot;
+use umbra_mac_lib::config::{clash_controller, detect_root, load_secret, NodesFile, RuntimeConfig};
+use umbra_mac_lib::dto::HelperState;
+use umbra_mac_lib::helper;
 
 const T: Duration = Duration::from_secs(60);
 
@@ -33,7 +31,7 @@ fn repo_root() -> String {
 }
 
 fn cli() -> Cli {
-    let root = detect_root(Some(&repo_root())).expect("要能找到 proxyctl 仓库");
+    let root = detect_root(Some(&repo_root())).expect("要能找到 umbra 仓库");
     Cli::new(root.root)
 }
 
@@ -42,7 +40,7 @@ fn args(list: &[&str]) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "需要真机 ProxyCtl 环境"]
+#[ignore = "需要真机 Umbra 环境"]
 async fn live_status_and_list() {
     let c = cli();
     let status = parse_status(&c.run_json(&args(&["status", "--json"]), T).await.unwrap());
@@ -66,7 +64,7 @@ async fn live_status_and_list() {
 }
 
 #[tokio::test]
-#[ignore = "需要真机 ProxyCtl 环境"]
+#[ignore = "需要真机 Umbra 环境"]
 async fn live_snapshot_matches_real_config() {
     let c = cli();
     let paths = detect_root(Some(&repo_root())).unwrap();
@@ -91,7 +89,7 @@ async fn live_snapshot_matches_real_config() {
 }
 
 #[tokio::test]
-#[ignore = "需要真机 ProxyCtl 环境"]
+#[ignore = "需要真机 Umbra 环境"]
 async fn live_route_doctor_stats() {
     let c = cli();
     let route = parse_route(&c.run_json(&args(&["route", "--json"]), T).await.unwrap());
@@ -117,7 +115,7 @@ async fn live_route_doctor_stats() {
 }
 
 #[tokio::test]
-#[ignore = "需要真机 ProxyCtl 环境"]
+#[ignore = "需要真机 Umbra 环境"]
 async fn live_log_errors_and_tail() {
     let c = cli();
     let out = c.run_text(&args(&["log", "--errors"]), T).await.unwrap();
@@ -128,7 +126,7 @@ async fn live_log_errors_and_tail() {
     }
 
     let paths = detect_root(Some(&repo_root())).unwrap();
-    let src = proxyctl_mac_lib::logs::LogSource::new(paths.singbox_log());
+    let src = umbra_mac_lib::logs::LogSource::new(paths.singbox_log());
     if src.exists() {
         let entries = src.tail(50).unwrap();
         assert!(entries.iter().all(|e| !e.raw.contains('\u{1b}')));
@@ -137,7 +135,7 @@ async fn live_log_errors_and_tail() {
 }
 
 #[tokio::test]
-#[ignore = "需要真机 ProxyCtl 环境 + 可用的 Clash API"]
+#[ignore = "需要真机 Umbra 环境 + 可用的 Clash API"]
 async fn live_clash_api() {
     let paths = detect_root(Some(&repo_root())).unwrap();
     let controller = clash_controller(&paths, 10813);
@@ -155,7 +153,7 @@ async fn live_clash_api() {
 }
 
 #[tokio::test]
-#[ignore = "需要真机 ProxyCtl 环境"]
+#[ignore = "需要真机 Umbra 环境"]
 async fn live_helper_status_and_update() {
     let c = cli();
     // helper status 永远 exit 0，未安装时 error 有中文提示

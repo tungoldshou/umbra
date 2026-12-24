@@ -315,7 +315,7 @@ export const useDataStore = create<DataState>()((set, get) => ({
       const next = await backend.setNodeEnabled(name, enabled);
       set({ nodes: next, nodesStatus: "ready" });
       toastOk(enabled ? `已启用 ${name}` : `已停用 ${name}`);
-      // 停用当前节点时 proxyctl 会把 active 换到下一个可用节点，快照要跟着刷。
+      // 停用当前节点时 umbra 会把 active 换到下一个可用节点，快照要跟着刷。
       await get().loadSnapshot();
       return true;
     } catch (error) {

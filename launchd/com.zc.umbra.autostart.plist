@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.zc.umbra.autostart</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__ROOT__/umbra</string>
+    <string>autostart</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><false/>
+  <key>StandardOutPath</key><string>/tmp/umbra-autostart.log</string>
+  <key>StandardErrorPath</key><string>/tmp/umbra-autostart.log</string>
+</dict>
+</plist>

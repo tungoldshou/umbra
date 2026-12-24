@@ -109,4 +109,4 @@ fi
 
 echo "图标已更新：src-tauri/icons/"
 echo "已装到 ~/Applications 的旧图标要立刻刷新："
-echo "  codesign --force --deep --sign - ~/Applications/ProxyCtl.app && touch ~/Applications/ProxyCtl.app && killall Dock"
+echo "  codesign --force --deep --sign - ~/Applications/Umbra.app && touch ~/Applications/Umbra.app && killall Dock"

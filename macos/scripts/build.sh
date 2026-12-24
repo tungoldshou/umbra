@@ -9,8 +9,8 @@ pnpm install
 pnpm build
 pnpm tauri build
 
-SRC="src-tauri/target/release/bundle/macos/ProxyCtl.app"
-DEST="$HOME/Applications/ProxyCtl.app"
+SRC="src-tauri/target/release/bundle/macos/Umbra.app"
+DEST="$HOME/Applications/Umbra.app"
 [ -d "$SRC" ] || { echo "找不到构建产物：$SRC" >&2; exit 1; }
 
 mkdir -p "$HOME/Applications"
@@ -19,5 +19,5 @@ cp -R "$SRC" "$DEST"
 codesign --force --deep --sign - "$DEST" >/dev/null
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 
-echo "已安装：$DEST"
+echo "已安装：$DEST（Umbra）"
 open "$DEST"

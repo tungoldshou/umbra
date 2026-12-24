@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装 / 重装 / 卸载 proxyctl 的 launchd 守护任务。
+# 安装 / 重装 / 卸载 umbra 的 launchd 守护任务。
 #
 # 用法：
 #   bash launchd/install.sh            # 渲染并加载全部任务（可重复执行）
@@ -8,7 +8,7 @@
 #
 # 说明：launchd/ 下的 *.plist 是模板，__ROOT__ 是唯一的占位符；本脚本按仓库实际位置渲染到
 # ~/Library/LaunchAgents 再加载。仓库搬家后重跑一次即可，不要手改 ~/Library 里的副本。
-# 所有任务都直接调用原生二进制 __ROOT__/proxyctl 及其内置子命令，不依赖 Python。
+# 所有任务都直接调用原生二进制 __ROOT__/umbra 及其内置子命令，不依赖 Python。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -16,27 +16,45 @@ LAUNCH_DIR="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 CMD="${1:-install}"
 
-# 注意：com.zc.proxyctl.autostart 不在这里装 —— 它对应 `proxyctl agent install`，
+# 注意：com.zc.umbra.autostart 不在这里装 —— 它对应 `umbra agent install`，
 # 属于"开机自动拉起内核"的可选项，由用户显式决定；本脚本只装常驻的维护任务。
 #
-# com.zc.proxyctl.helper 也必须跳过：它是 root LaunchDaemon（/Library/LaunchDaemons，
-# 0660 root:staff 的 socket），只能由 `sudo proxyctl helper install` 装到系统域。
+# com.zc.umbra.helper 也必须跳过：它是 root LaunchDaemon（/Library/LaunchDaemons，
+# 0660 root:staff 的 socket），只能由 `sudo umbra helper install` 装到系统域。
 # 装进 ~/Library/LaunchAgents 会因为不是 root 而反复启动失败。
 templates=()
-for f in "$ROOT"/launchd/com.zc.proxyctl.*.plist; do
+for f in "$ROOT"/launchd/com.zc.umbra.*.plist; do
   case "$(basename "$f")" in
-    com.zc.proxyctl.autostart.plist) continue ;;
-    com.zc.proxyctl.helper.plist) continue ;;
+    com.zc.umbra.autostart.plist) continue ;;
+    com.zc.umbra.helper.plist) continue ;;
   esac
   templates+=("$f")
 done
+
+legacy_labels=(
+  com.zc.proxyctl.autostart
+  com.zc.proxyctl.monitor
+  com.zc.proxyctl.monitor-speed
+  com.zc.proxyctl.repair
+  com.zc.proxyctl.stats
+  com.zc.proxyctl.update
+  com.zc.proxyctl.watchdog
+  com.local.proxyctl
+)
 
 render() { sed -e "s|__ROOT__|$ROOT|g" "$1"; }
 
 case "$CMD" in
   install)
-    [ -x "$ROOT/proxyctl" ] || { echo "✘ 找不到 $ROOT/proxyctl，仓库不完整"; exit 1; }
+    [ -x "$ROOT/umbra" ] || { echo "✘ 找不到 $ROOT/umbra，仓库不完整"; exit 1; }
     mkdir -p "$LAUNCH_DIR"
+    for label in "${legacy_labels[@]}"; do
+      if [ -f "$LAUNCH_DIR/$label.plist" ] || launchctl print "$DOMAIN/$label" >/dev/null 2>&1; then
+        launchctl bootout "$DOMAIN/$label" 2>/dev/null || true
+        rm -f "$LAUNCH_DIR/$label.plist"
+        echo "✔ 已清理旧任务 $label"
+      fi
+    done
     for src in "${templates[@]}"; do
       name="$(basename "$src")"
       label="${name%.plist}"
@@ -48,7 +66,16 @@ case "$CMD" in
       echo "✔ $label → $dst"
     done
     echo
-    launchctl list | grep -i "proxyctl" || echo "  (launchd 列表为空)"
+    launchctl list | grep -i "umbra" || echo "  (launchd 列表为空)"
+    if [ -f /Library/LaunchDaemons/com.zc.proxyctl.helper.plist ]; then
+      echo
+      echo "! 检测到旧版特权助手 com.zc.proxyctl.helper，请清理后重装新助手："
+      echo "    sudo launchctl bootout system/com.zc.proxyctl.helper 2>/dev/null || true"
+      echo "    sudo rm -f /Library/LaunchDaemons/com.zc.proxyctl.helper.plist"
+      echo "    sudo rm -rf /opt/proxyctl-helper /var/db/proxyctl"
+      echo "    sudo rm -f /var/run/proxyctl-helper.sock /var/run/proxyctl-helper.lock /var/log/proxyctl-helper.log"
+      echo "    sudo $ROOT/umbra helper install"
+    fi
     ;;
   uninstall)
     for src in "${templates[@]}"; do
@@ -61,7 +88,7 @@ case "$CMD" in
     ;;
   status)
     echo "仓库根目录：$ROOT"
-    launchctl list | grep -i "proxyctl" || echo "  (launchd 中没有 proxyctl 任务)"
+    launchctl list | grep -i "umbra" || echo "  (launchd 中没有 umbra 任务)"
     for src in "${templates[@]}"; do
       name="$(basename "$src")"
       dst="$LAUNCH_DIR/$name"

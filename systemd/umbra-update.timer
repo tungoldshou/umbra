@@ -1,0 +1,15 @@
+# 对应 launchd 的 StartInterval 86400：每 24 小时检查一次更新。
+# 用 OnCalendar=daily + Persistent：机器半夜休眠错过了，开机后补跑一次。
+# RandomizedDelaySec 打散：避免所有装了 umbra 的机器同一秒砸 GitHub。
+[Unit]
+Description=每天检查一次 umbra 更新
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+AccuracySec=5min
+Unit=umbra-update.service
+
+[Install]
+WantedBy=timers.target

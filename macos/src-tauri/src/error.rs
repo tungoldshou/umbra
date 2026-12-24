@@ -35,15 +35,15 @@ impl AppError {
 
     pub fn helper_missing() -> Self {
         Self::new("helper_missing", "特权助手未安装或未运行")
-            .hint("在「设置 → 特权助手」里点安装，或用 `sudo proxyctl helper install`")
+            .hint("在「设置 → 特权助手」里点安装，或用 `sudo umbra helper install`")
     }
 
     pub fn cli_missing(root: &std::path::Path) -> Self {
         Self::new(
             "cli_missing",
-            format!("找不到 proxyctl：{}", root.join("proxyctl").display()),
+            format!("找不到 umbra：{}", root.join("umbra").display()),
         )
-        .hint("在「设置 → 通用 → 仓库根目录」里指向 proxyctl 所在目录")
+        .hint("在「设置 → 通用 → 仓库根目录」里指向 umbra 所在目录")
     }
 
     pub fn timeout(what: &str, secs: u64) -> Self {
@@ -51,14 +51,14 @@ impl AppError {
             "timeout",
             format!("{what}超时（{secs}s），内核或网络可能卡住了"),
         )
-        .hint("稍后重试；如果一直这样，看看 `proxyctl doctor`")
+        .hint("稍后重试；如果一直这样，看看 `umbra doctor`")
     }
 
     pub fn parse(what: &str, detail: impl AsRef<str>) -> Self {
         let detail = detail.as_ref();
         let short: String = detail.chars().take(300).collect();
         Self::new("parse", format!("{what} 输出无法解析：{short}"))
-            .hint("可能是 proxyctl 版本太旧（需要 0.3.x），或输出里混进了别的日志")
+            .hint("可能是 umbra 版本太旧（需要 0.3.x），或输出里混进了别的日志")
     }
 
     pub fn io(context: &str, e: impl std::fmt::Display) -> Self {

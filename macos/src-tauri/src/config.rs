@@ -24,7 +24,7 @@ impl Paths {
     }
 
     pub fn cli(&self) -> PathBuf {
-        self.root.join("proxyctl")
+        self.root.join("umbra")
     }
     pub fn nodes_json(&self) -> PathBuf {
         self.root.join("nodes.json")
@@ -41,9 +41,9 @@ impl Paths {
     pub fn singbox_log(&self) -> PathBuf {
         self.runtime_dir().join("sing-box.log")
     }
-    /// 这个目录像不像 proxyctl 仓库根。
+    /// 这个目录像不像 umbra 仓库根。
     ///
-    /// 只看「proxyctl 文件存在」不够：`~/.local/bin/proxyctl` 常常是个几十字节的
+    /// 只看「umbra 文件存在」不够：`~/.local/bin/umbra` 常常是个几十字节的
     /// 转发脚本或软链垫片，把它当根会导致所有命令都跑错地方。
     /// 真正的 CLI 是原生 Rust 单二进制（数 MB），所以用文件大小兜底。
     pub fn looks_like_root(&self) -> bool {
@@ -54,9 +54,9 @@ impl Paths {
     }
 }
 
-/// 探测 proxyctl 仓库根。顺序：显式设置 → 环境变量 → PATH 里的 proxyctl → 常见位置。
+/// 探测 umbra 仓库根。顺序：显式设置 → 环境变量 → PATH 里的 umbra → 常见位置。
 ///
-/// 为什么要 PATH：用户可能把 proxyctl 软链到 /usr/local/bin，真实仓库在别处，
+/// 为什么要 PATH：用户可能把 umbra 软链到 /usr/local/bin，真实仓库在别处，
 /// 所以必须 canonicalize 后取父目录。
 pub fn detect_root(hint: Option<&str>) -> AppResult<Paths> {
     let mut tried: Vec<String> = Vec::new();
@@ -65,12 +65,12 @@ pub fn detect_root(hint: Option<&str>) -> AppResult<Paths> {
     if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
         candidates.push(PathBuf::from(h));
     }
-    if let Ok(env) = std::env::var("PROXYCTL_ROOT") {
+    if let Ok(env) = std::env::var("UMBRA_ROOT") {
         if !env.trim().is_empty() {
             candidates.push(PathBuf::from(env));
         }
     }
-    if let Some(p) = which_proxyctl() {
+    if let Some(p) = which_umbra() {
         candidates.push(p);
     }
     for dir in default_roots() {
@@ -86,9 +86,9 @@ pub fn detect_root(hint: Option<&str>) -> AppResult<Paths> {
     }
 
     Err(
-        AppError::new("cli_missing", "找不到 proxyctl 仓库目录".to_string()).hint(
+        AppError::new("cli_missing", "找不到 umbra 仓库目录".to_string()).hint(
             if tried.is_empty() {
-                "在「设置 → 通用」里指定 proxyctl 所在目录".to_string()
+                "在「设置 → 通用」里指定 umbra 所在目录".to_string()
             } else {
                 format!(
                     "试过这些位置：{}；在「设置 → 通用」里手动指定",
@@ -99,13 +99,13 @@ pub fn detect_root(hint: Option<&str>) -> AppResult<Paths> {
     )
 }
 
-/// PATH 里找 proxyctl，解析软链后返回它所在的仓库目录。
-fn which_proxyctl() -> Option<PathBuf> {
+/// PATH 里找 umbra，解析软链后返回它所在的仓库目录。
+fn which_umbra() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        let cand = dir.join("proxyctl");
+        let cand = dir.join("umbra");
         if cand.is_file() {
-            // /usr/local/bin/proxyctl -> ~/Projects/proxyctl/proxyctl
+            // /usr/local/bin/umbra -> ~/Projects/umbra/umbra
             let real = canonical_or_self(&cand);
             return real.parent().map(|p| p.to_path_buf()).or(Some(dir));
         }
@@ -116,13 +116,14 @@ fn which_proxyctl() -> Option<PathBuf> {
 fn default_roots() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        v.push(home.join("Projects/proxyctl"));
-        v.push(home.join("proxyctl"));
-        v.push(home.join(".proxyctl"));
+        v.push(home.join("Projects/umbra"));
+        v.push(home.join("Projects/proxyctl")); // 兼容旧目录名
+        v.push(home.join("umbra"));
+        v.push(home.join(".umbra"));
     }
-    v.push(PathBuf::from("/usr/local/lib/proxyctl"));
-    v.push(PathBuf::from("/opt/homebrew/opt/proxyctl"));
-    v.push(PathBuf::from("/opt/proxyctl"));
+    v.push(PathBuf::from("/usr/local/lib/umbra"));
+    v.push(PathBuf::from("/opt/homebrew/opt/umbra"));
+    v.push(PathBuf::from("/opt/umbra"));
     v
 }
 
@@ -403,7 +404,7 @@ impl std::fmt::Debug for Secret {
     }
 }
 
-/// 读 Clash API 密钥：优先 runtime/api_secret（proxyctl 每次启动生成的 32 字符），
+/// 读 Clash API 密钥：优先 runtime/api_secret（umbra 每次启动生成的 32 字符），
 /// 其次 runtime/config.json 里内联的 secret。
 pub fn load_secret(paths: &Paths) -> Option<Secret> {
     if let Ok(raw) = std::fs::read_to_string(paths.api_secret()) {
@@ -491,9 +492,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // 假 CLI 必须够大：looks_like_root 用文件大小挡掉 ~/.local/bin 那种转发脚本
         let fake = format!("#!/bin/sh\n# {}\n", "x".repeat(5000));
-        std::fs::write(dir.join("proxyctl"), fake).unwrap();
+        std::fs::write(dir.join("umbra"), fake).unwrap();
         let paths = detect_root(Some(dir.to_str().unwrap())).unwrap();
-        assert_eq!(paths.cli(), paths.root.join("proxyctl"));
+        assert_eq!(paths.cli(), paths.root.join("umbra"));
         assert!(paths.looks_like_root());
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -502,8 +503,8 @@ mod tests {
     fn invalid_hint_never_becomes_the_root() {
         // 机器上可能装着真仓库，此时 detect_root 会正常回退到它；关键是不能把
         // 无效 hint 原样当成根返回。
-        match detect_root(Some("/nonexistent/proxyctl-dir")) {
-            Ok(p) => assert_ne!(p.root, PathBuf::from("/nonexistent/proxyctl-dir")),
+        match detect_root(Some("/nonexistent/umbra-dir")) {
+            Ok(p) => assert_ne!(p.root, PathBuf::from("/nonexistent/umbra-dir")),
             Err(e) => {
                 assert_eq!(e.code, "cli_missing");
                 assert!(e.hint.is_some());
@@ -516,8 +517,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pc-shim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join("proxyctl"),
-            "#!/bin/sh\nexec /usr/local/bin/proxyctl \"$@\"\n",
+            dir.join("umbra"),
+            "#!/bin/sh\nexec /usr/local/bin/umbra \"$@\"\n",
         )
         .unwrap();
         assert!(

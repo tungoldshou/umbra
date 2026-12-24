@@ -1,20 +1,20 @@
 //! 契约测试：用**真实 CLI/Clash 抓下来的脱敏 fixture** 跑一遍解析层。
 //!
-//! 这些 fixture 都是真机上跑 `proxyctl --json` / `curl clash_api` 的输出，只把 IP、域名、
+//! 这些 fixture 都是真机上跑 `umbra --json` / `curl clash_api` 的输出，只把 IP、域名、
 //! 节点名换成了示例值（tests/fixtures/ 里绝不含真实凭据）。单元测试在 src/ 里各自覆盖
 //! 边界情况，这里保证的是「真实形状能被完整吃下、字段名对得上前端 types.ts」。
 
-use proxyctl_mac_lib::clash::{parse_connections, parse_traffic_line};
-use proxyctl_mac_lib::cli::{
+use std::path::{Path, PathBuf};
+use umbra_mac_lib::clash::{parse_connections, parse_traffic_line};
+use umbra_mac_lib::cli::{
     parse_apply, parse_doctor, parse_explain, parse_list, parse_log_errors, parse_route,
     parse_route_change, parse_stats, parse_status, parse_update, samples_to_traffic, strip_ansi,
 };
-use proxyctl_mac_lib::commands::build_snapshot;
-use proxyctl_mac_lib::config::{NodesFile, RuntimeConfig};
-use proxyctl_mac_lib::dto::{Bootstrap, HelperState, Settings};
-use proxyctl_mac_lib::helper;
-use proxyctl_mac_lib::logs::LogSource;
-use std::path::{Path, PathBuf};
+use umbra_mac_lib::commands::build_snapshot;
+use umbra_mac_lib::config::{NodesFile, RuntimeConfig};
+use umbra_mac_lib::dto::{Bootstrap, HelperState, Settings};
+use umbra_mac_lib::helper;
+use umbra_mac_lib::logs::LogSource;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -44,7 +44,7 @@ fn status_fixture_matches_snapshot_fields() {
     // 前端要纯版本号，CLI 给的是 "sing-box 1.12.12"
     assert_eq!(st.core_version, "1.12.12");
     // 版本号只校验形状（fixture 每次发版都会变，写死会把升级变成假失败）：
-    // 形如 x.y.z，且不带 "proxyctl " 前缀。
+    // 形如 x.y.z，且不带 "umbra " 前缀。
     assert!(
         st.version.chars().all(|c| c.is_ascii_digit() || c == '.'),
         "版本号带了前缀：{}",
@@ -318,13 +318,13 @@ fn legacy_settings_with_python_field_still_loads() {
     let path = dir.join("settings.json");
     std::fs::write(
         &path,
-        r#"{"root":"/Users/zc/Projects/proxyctl","python":"/opt/homebrew/bin/python3",
+        r#"{"root":"/Users/zc/Projects/umbra","python":"/opt/homebrew/bin/python3",
             "theme":"dark","tray_title":true,"launch_at_login":false,
             "reduce_motion":false,"poll":{"snapshot":3,"connections":2,"logs":500}}"#,
     )
     .unwrap();
     let s = Settings::load_from(&path);
-    assert_eq!(s.root.as_deref(), Some("/Users/zc/Projects/proxyctl"));
+    assert_eq!(s.root.as_deref(), Some("/Users/zc/Projects/umbra"));
     assert_eq!(s.theme, "dark");
     assert_eq!(s.poll.connections, 2);
     let wire = serde_json::to_string(&s).unwrap();
@@ -352,15 +352,12 @@ fn bootstrap_contract_has_no_python_field() {
 
 #[test]
 fn helper_install_command_uses_native_binary() {
-    let line = helper::install_command_line(Path::new("/Users/zc/My Projects/proxyctl"), false);
-    assert_eq!(
-        line,
-        "'/Users/zc/My Projects/proxyctl/proxyctl' helper install"
-    );
+    let line = helper::install_command_line(Path::new("/Users/zc/My Projects/umbra"), false);
+    assert_eq!(line, "'/Users/zc/My Projects/umbra/umbra' helper install");
     assert!(!line.contains("python"), "安装命令不能依赖解释器：{line}");
     assert_eq!(
         helper::install_command_line(Path::new("/repo"), true),
-        "'/repo/proxyctl' helper uninstall"
+        "'/repo/umbra' helper uninstall"
     );
 }
 
@@ -372,8 +369,8 @@ fn helper_request_rejects_commands_outside_whitelist() {
     // encode_request 只管"命令名 + 体积"，参数语义由命令层把关：
     // dns 的参数在协议层是合法的（助手按 argv 精确匹配），到 resolve_priv_action 才判 on|off。
     assert!(helper::encode_request("dns", &["maybe".into()]).is_ok());
-    assert!(proxyctl_mac_lib::commands::resolve_priv_action("dns", &["maybe".into()]).is_err());
-    assert!(proxyctl_mac_lib::commands::resolve_priv_action("dns", &["on".into()]).is_ok());
+    assert!(umbra_mac_lib::commands::resolve_priv_action("dns", &["maybe".into()]).is_err());
+    assert!(umbra_mac_lib::commands::resolve_priv_action("dns", &["on".into()]).is_ok());
     // 请求体不能超过 8KB（助手会直接拒）
     let big = "x".repeat(9000);
     assert!(helper::encode_request("up", &[big]).is_err());

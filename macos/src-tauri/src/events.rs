@@ -77,7 +77,7 @@ async fn push_snapshot(app: &AppHandle) {
         }
         Err(e) => {
             // 内核没跑时 status 仍应成功；失败多半是仓库根/解释器没了，日志里留痕即可。
-            eprintln!("[proxyctl] snapshot 事件跳过：{e}");
+            eprintln!("[umbra] snapshot 事件跳过：{e}");
         }
     }
 }
@@ -120,7 +120,7 @@ fn spawn_traffic_loop(app: AppHandle) {
                 }
                 Err(e) => {
                     // 内核没跑是正常状态，不要刷屏：退避到 15s 再试。
-                    eprintln!("[proxyctl] traffic 流连不上：{e}");
+                    eprintln!("[umbra] traffic 流连不上：{e}");
                     tokio::time::sleep(Duration::from_secs(backoff)).await;
                     backoff = (backoff * 2).min(15);
                 }
@@ -199,7 +199,7 @@ fn spawn_logs_loop(app: AppHandle) {
                         let _ = app.emit("logs", &entries);
                     }
                 }
-                Err(e) => eprintln!("[proxyctl] 读日志失败：{e}"),
+                Err(e) => eprintln!("[umbra] 读日志失败：{e}"),
             }
         }
     });

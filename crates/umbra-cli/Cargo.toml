@@ -1,0 +1,24 @@
+[package]
+name = "umbra-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "umbra"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+libc.workspace = true
+umbra-ai.workspace = true
+umbra-core.workspace = true
+umbra-ops.workspace = true
+umbra-sub.workspace = true
+umbra-sys.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

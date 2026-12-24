@@ -157,7 +157,7 @@ mod tests {
     const SAMPLE: &str =
         "+0800 2026-10-29 02:05:09 \u{1b}[31mERROR\u{1b}[0m [abc 1m30s] router: boom\n\
 +0800 2026-10-29 02:05:10 \u{1b}[32mINFO\u{1b}[0m [abc 1m31s] inbound: ok\n\
---- proxyctl up 2026-10-29 02:14:14 ---\n\
+--- umbra up 2026-10-29 02:14:14 ---\n\
 +0800 2026-10-29 02:14:15 \u{1b}[33mWARN\u{1b}[0m [def 1s] dns: slow\n";
 
     #[test]
@@ -170,7 +170,7 @@ mod tests {
         assert_eq!(all[3].level, "WARN");
         let last2 = src.tail(2).unwrap();
         assert_eq!(last2.len(), 2);
-        assert_eq!(last2[0].message, "--- proxyctl up 2026-10-29 02:14:14 ---");
+        assert_eq!(last2[0].message, "--- umbra up 2026-10-29 02:14:14 ---");
         assert_eq!(last2[1].level, "WARN");
         std::fs::remove_dir_all(dir).ok();
     }

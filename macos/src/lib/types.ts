@@ -321,7 +321,7 @@ export interface SwitchResult {
   delay: number | null;
 }
 
-/** 「必须重启才能生效」的一项（`proxyctl apply --json` 的 cold[]）。 */
+/** 「必须重启才能生效」的一项（`umbra apply --json` 的 cold[]）。 */
 export interface ColdChange {
   /** 稳定 key：inbounds / dns / outbounds / route.rules / log / experimental / baseline */
   key: string;

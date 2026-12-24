@@ -1,5 +1,5 @@
 {
- "core": "/opt/proxyctl/bin/sing-box",
+ "core": "/opt/umbra/bin/sing-box",
  "client": {
   "mixed_port": 10808,
   "api_port": 10813,

@@ -9,13 +9,13 @@ monitor-vps.local.json
 # 例外：Rust 契约测试用的假数据 fixture（203.0.113.x 文档地址，无真实凭据）
 !macos/src-tauri/tests/fixtures/nodes.json
 
-# 内核二进制，体积大；用 proxyctl setup 从 v2rayN 目录复制
+# 内核二进制，体积大；用 umbra setup 从 v2rayN 目录复制
 bin/
 
-# 规则集，用 proxyctl rules update 生成
+# 规则集，用 umbra rules update 生成
 assets/srss/
 
-# 本机备份与版本快照（proxyctl backup / snapshot 生成）
+# 本机备份与版本快照（umbra backup / snapshot 生成）
 backups/
 .snapshots/
 *.bak*
@@ -26,7 +26,7 @@ MANIFEST.json
 
 # Rust 构建产物与仓库根编译出的原生二进制
 /target/
-/proxyctl
+/umbra
 
 # 系统杂项
 __pycache__/

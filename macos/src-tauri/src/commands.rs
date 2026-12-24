@@ -204,7 +204,7 @@ pub fn build_snapshot(
 }
 
 /// 查助手状态。策略：先 ping socket（快、能确认 running），
-/// 不通再用 `proxyctl helper status --json`（慢 ~150ms，但能给出 installed/error 细节）。
+/// 不通再用 `umbra helper status --json`（慢 ~150ms，但能给出 installed/error 细节）。
 pub async fn query_helper(state: &AppState) -> HelperState {
     let socket = helper::socket_path();
     let (running, version, ping_err) = helper::ping(&socket).await;
@@ -323,7 +323,7 @@ pub async fn bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
         }
         Err(e) => {
             // 内核没跑/配置坏了不该挡住应用启动：前端仍然要能打开设置页去修。
-            eprintln!("[proxyctl] bootstrap: 取快照失败：{e}");
+            eprintln!("[umbra] bootstrap: 取快照失败：{e}");
         }
     }
     Ok(boot)
@@ -368,7 +368,7 @@ pub async fn set_node_enabled(
         return Err(AppError::invalid_arg("节点名不能为空"));
     }
     // enable/disable 是用户级命令（只改 nodes.json），不需要特权助手。
-    // 停用当前节点时 proxyctl 会自动把 active 换到下一个可用节点，所以返回最新列表。
+    // 停用当前节点时 umbra 会自动把 active 换到下一个可用节点，所以返回最新列表。
     let cli = state.cli();
     let verb = if enabled { "enable" } else { "disable" };
     cli.run_text(&jargs(&[verb, name.as_str()]), T_QUICK)
@@ -410,7 +410,7 @@ pub async fn switch_node(
     if !res.ok {
         return Err(
             AppError::new("switch_failed", format!("切换到 {name} 失败"))
-                .hint("确认节点存在且没被停用；也可以在终端跑 `proxyctl switch <name>` 看原因"),
+                .hint("确认节点存在且没被停用；也可以在终端跑 `umbra switch <name>` 看原因"),
         );
     }
     events::nudge(&app);
@@ -536,7 +536,7 @@ pub async fn traffic_history(
         }
         Err(e) => {
             // 内核没跑时 stats 会失败；此时返回内存里已有的采样，页面画空图而不是弹错误。
-            eprintln!("[proxyctl] traffic_history: {e}");
+            eprintln!("[umbra] traffic_history: {e}");
         }
     }
     Ok(state.traffic(n))
@@ -615,7 +615,7 @@ pub async fn set_route(
             change.detail.trim().to_string()
         };
         return Err(AppError::new("route_failed", detail)
-            .hint("看「日志」页的报错，或跑 proxyctl route --json 检查 nodes.json 是否可写"));
+            .hint("看「日志」页的报错，或跑 umbra route --json 检查 nodes.json 是否可写"));
     }
     events::nudge(&app);
     Ok(change)
@@ -792,7 +792,7 @@ pub async fn ai_config_save(
     Ok(parse_ai_config(&v))
 }
 
-/// 应用配置：只跑用户级的 `proxyctl apply --json`（不传 `--restart`）。
+/// 应用配置：只跑用户级的 `umbra apply --json`（不传 `--restart`）。
 ///
 /// 为什么不在 Rust 里偷偷加 `--restart`：`apply --restart` 会以**当前用户**身份
 /// 重启内核，TUN 模式下必然因权限不足失败；即使侥幸成功，也绕过了特权助手的
@@ -979,7 +979,7 @@ fn helper_exit_error(cmd: &str, action: &str, result: &PrivResult) -> Option<App
     }
     Some(
         AppError::new(format!("helper_exit_{}", result.code), detail)
-            .hint("命令没有成功：看「日志」页，或在终端手跑同一条 proxyctl 命令"),
+            .hint("命令没有成功：看「日志」页，或在终端手跑同一条 umbra 命令"),
     )
 }
 
@@ -1033,7 +1033,7 @@ async fn install_or_uninstall(
                 }
             ),
         )
-        .hint("可以用 `sudo proxyctl helper install` 在终端里看完整报错"));
+        .hint("可以用 `sudo umbra helper install` 在终端里看完整报错"));
     }
 
     // 装完/卸完立刻刷新状态，别让用户盯着「未安装」等下一轮轮询。
@@ -1093,7 +1093,7 @@ fn apply_autostart(app: &AppHandle, enable: bool) {
     };
     if let Err(e) = result {
         // 登录项写失败不致命（可能被 MDM 策略禁用），但要在日志里留痕。
-        eprintln!("[proxyctl] 设置开机自启失败：{e}");
+        eprintln!("[umbra] 设置开机自启失败：{e}");
     }
 }
 
@@ -1124,7 +1124,7 @@ pub async fn open_main_window(app: AppHandle, page: Option<String>) -> AppResult
     if let Some(page) = page.filter(|p| MAIN_PAGES.contains(&p.as_str())) {
         let js = format!("window.location.hash = '#/{page}';");
         if let Err(e) = w.eval(&js) {
-            eprintln!("[proxyctl] 主窗口跳转 {page} 失败：{e}");
+            eprintln!("[umbra] 主窗口跳转 {page} 失败：{e}");
         }
     }
     Ok(())

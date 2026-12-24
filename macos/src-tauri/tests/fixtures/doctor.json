@@ -9,7 +9,7 @@
   },
   {
    "level": "info",
-   "message": "内核未公证（Gatekeeper 拒绝 spctl --add）——别在 Finder 里双击它，proxyctl 从终端启动不受影响"
+   "message": "内核未公证（Gatekeeper 拒绝 spctl --add）——别在 Finder 里双击它，umbra 从终端启动不受影响"
   },
   {
    "level": "ok",

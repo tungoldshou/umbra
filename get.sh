@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# proxyctl 引导安装脚本：下载发布包 → 校验 SHA256 → 解压 → 交给包内 install.sh。
+# umbra 引导安装脚本：下载发布包 → 校验 SHA256 → 解压 → 交给包内 install.sh。
 #
 # 用法：
-#   curl -fsSL https://raw.githubusercontent.com/zc/proxyctl/main/get.sh | bash
-#   curl -fsSL .../get.sh | bash -s -- --version 0.3.0 --prefix /opt/proxyctl
+#   curl -fsSL https://raw.githubusercontent.com/zc/umbra/main/get.sh | bash
+#   curl -fsSL .../get.sh | bash -s -- --version 0.3.0 --prefix /opt/umbra
 #
 # 选项：
 #   --version VER    指定版本（默认读 latest.txt）
@@ -14,29 +14,29 @@
 #   --dry-run        只打印不执行（透传给 install.sh）
 #   --force          跳过交互确认（透传给 install.sh）
 #   --no-deps        依赖缺失只警告（透传给 install.sh）
-#   --base-url URL   覆盖下载源（也可用环境变量 PROXYCTL_BASE_URL）
+#   --base-url URL   覆盖下载源（也可用环境变量 UMBRA_BASE_URL）
 #
 # 环境变量：
-#   PROXYCTL_BASE_URL   下载源，默认 GitHub Releases
-#   PROXYCTL_NO_COLOR   设为非空则不上色
+#   UMBRA_BASE_URL   下载源，默认 GitHub Releases
+#   UMBRA_NO_COLOR   设为非空则不上色
 #
 # 兼容 macOS 自带的 bash 3.2。
 set -euo pipefail
 
-DEFAULT_BASE_URL="https://github.com/zc/proxyctl/releases/latest/download"
-BASE_URL="${PROXYCTL_BASE_URL:-$DEFAULT_BASE_URL}"
-ALLOW_UNSIGNED="${PROXYCTL_ALLOW_UNSIGNED:-0}"
-PKG="proxyctl"
+DEFAULT_BASE_URL="https://github.com/zc/umbra/releases/latest/download"
+BASE_URL="${UMBRA_BASE_URL:-$DEFAULT_BASE_URL}"
+ALLOW_UNSIGNED="${UMBRA_ALLOW_UNSIGNED:-0}"
+PKG="umbra"
 WANT_VER=""
 PASSTHRU=""
 
 usage() {
   cat <<'USAGE'
-proxyctl 引导安装脚本：下载发布包 -> 校验 SHA256 -> 解压 -> 交给包内 install.sh
+umbra 引导安装脚本：下载发布包 -> 校验 SHA256 -> 解压 -> 交给包内 install.sh
 
 用法：
-  curl -fsSL https://raw.githubusercontent.com/zc/proxyctl/main/get.sh | bash
-  curl -fsSL .../get.sh | bash -s -- --version 0.3.0 --prefix /opt/proxyctl
+  curl -fsSL https://raw.githubusercontent.com/zc/umbra/main/get.sh | bash
+  curl -fsSL .../get.sh | bash -s -- --version 0.3.0 --prefix /opt/umbra
 
 选项：
   --version VER    指定版本（默认读 latest.txt）
@@ -48,13 +48,13 @@ proxyctl 引导安装脚本：下载发布包 -> 校验 SHA256 -> 解压 -> 交�
   --force          跳过交互确认（透传给 install.sh）
   --no-deps        依赖缺失只警告（透传给 install.sh）
   --no-services    不安装定时任务（透传给 install.sh，适合测试/容器）
-  --base-url URL   覆盖下载源（也可用环境变量 PROXYCTL_BASE_URL）
+  --base-url URL   覆盖下载源（也可用环境变量 UMBRA_BASE_URL）
   --allow-unsigned 允许没有 .sha256 的发布源 / 明文 http 源（默认拒绝）
 
 环境变量：
-  PROXYCTL_BASE_URL   下载源，默认 GitHub Releases
-  PROXYCTL_ALLOW_UNSIGNED  设为 1 等同于 --allow-unsigned
-  PROXYCTL_NO_COLOR   设为非空则不上色
+  UMBRA_BASE_URL   下载源，默认 GitHub Releases
+  UMBRA_ALLOW_UNSIGNED  设为 1 等同于 --allow-unsigned
+  UMBRA_NO_COLOR   设为非空则不上色
 USAGE
 }
 
@@ -86,7 +86,7 @@ done
 
 # ---- 输出 ----
 C_DIM=""; C_R=""; C_OK=""; C_WARN=""; C_ERR=""
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${PROXYCTL_NO_COLOR:-}" ]; then
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ -z "${UMBRA_NO_COLOR:-}" ]; then
   C_DIM=$'\033[2m'; C_R=$'\033[0m'; C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'
 fi
 step() { printf '\n%s=== %s ===%s\n' "$C_DIM" "$1" "$C_R"; }
@@ -112,7 +112,7 @@ OS_RAW="$(uname -s)"
 case "$OS_RAW" in
   Darwin) OS="darwin" ;;
   Linux)  OS="linux" ;;
-  *) die "不支持的系统：$OS_RAW" "proxyctl 只支持 macOS 与 Linux" ;;
+  *) die "不支持的系统：$OS_RAW" "umbra 只支持 macOS 与 Linux" ;;
 esac
 ARCH_RAW="$(uname -m)"
 case "$ARCH_RAW" in
@@ -135,7 +135,7 @@ fetch_text() {
   url="$1"
   case "$url" in
     http://*|https://*)
-      curl -fsSL --max-time 30 --retry 2 -A "proxyctl-get/1.0" "$url" ;;
+      curl -fsSL --max-time 30 --retry 2 -A "umbra-get/1.0" "$url" ;;
     *)
       [ -f "$url" ] || return 1
       cat "$url" ;;
@@ -147,7 +147,7 @@ fetch_file() {
   url="$1"; dest="$2"
   case "$url" in
     http://*|https://*)
-      curl -fsSL --max-time 600 --retry 3 --retry-delay 2 -A "proxyctl-get/1.0" -o "$dest" "$url" ;;
+      curl -fsSL --max-time 600 --retry 3 --retry-delay 2 -A "umbra-get/1.0" -o "$dest" "$url" ;;
     *)
       [ -f "$url" ] || return 1
       cp -f "$url" "$dest" ;;
@@ -199,7 +199,7 @@ case "$BASE_URL" in
 esac
 
 step "下载"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/proxyctl-get.XXXXXX")" || die "创建临时目录失败"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/umbra-get.XXXXXX")" || die "创建临时目录失败"
 info "临时目录：$TMP"
 info "下载：$URL"
 if ! fetch_file "$URL" "$TMP/$ARTIFACT"; then
@@ -249,8 +249,8 @@ TOP_COUNT="$(printf '%s' "$TOPS" | grep -c . || true)"
 PKG_DIR="$(printf '%s' "$TOPS" | head -1)"
 PKG_DIR="${PKG_DIR%/}"
 ok "解压到 $(basename "$PKG_DIR")"
-[ -f "$PKG_DIR/install.sh" ] || die "包里没有 install.sh" "不是有效的 proxyctl 发布包"
-[ -f "$PKG_DIR/proxyctl" ] || die "包里没有原生二进制 proxyctl" "不是有效的 proxyctl 发布包"
+[ -f "$PKG_DIR/install.sh" ] || die "包里没有 install.sh" "不是有效的 umbra 发布包"
+[ -f "$PKG_DIR/umbra" ] || die "包里没有原生二进制 umbra" "不是有效的 umbra 发布包"
 
 step "运行安装器"
 info "bash $PKG_DIR/install.sh $PASSTHRU"

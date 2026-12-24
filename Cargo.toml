@@ -1,16 +1,16 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/proxyctl-core",
-    "crates/proxyctl-sys",
-    "crates/proxyctl-sub",
-    "crates/proxyctl-ai",
-    "crates/proxyctl-ops",
-    "crates/proxyctl-cli",
+    "crates/umbra-core",
+    "crates/umbra-sys",
+    "crates/umbra-sub",
+    "crates/umbra-ai",
+    "crates/umbra-ops",
+    "crates/umbra-cli",
 ]
 
 [workspace.package]
-version = "0.3.6"
+version = "0.4.0"
 edition = "2021"
 authors = ["zc"]
 license = "MIT"
@@ -38,11 +38,11 @@ thiserror = "2"
 url = "2"
 urlencoding = "2"
 
-proxyctl-core = { path = "crates/proxyctl-core" }
-proxyctl-sys = { path = "crates/proxyctl-sys" }
-proxyctl-sub = { path = "crates/proxyctl-sub" }
-proxyctl-ai = { path = "crates/proxyctl-ai" }
-proxyctl-ops = { path = "crates/proxyctl-ops" }
+umbra-core = { path = "crates/umbra-core" }
+umbra-sys = { path = "crates/umbra-sys" }
+umbra-sub = { path = "crates/umbra-sub" }
+umbra-ai = { path = "crates/umbra-ai" }
+umbra-ops = { path = "crates/umbra-ops" }
 
 [profile.release]
 strip = true

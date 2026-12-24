@@ -872,118 +872,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proxyctl-ai"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "chrono",
- "proxyctl-core",
- "proxyctl-sys",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "url",
-]
-
-[[package]]
-name = "proxyctl-cli"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "libc",
- "proxyctl-ai",
- "proxyctl-core",
- "proxyctl-ops",
- "proxyctl-sub",
- "proxyctl-sys",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "proxyctl-core"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs",
- "hex",
- "libc",
- "once_cell",
- "rand 0.8.8",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "url",
- "urlencoding",
-]
-
-[[package]]
-name = "proxyctl-ops"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "chrono",
- "flate2",
- "hex",
- "proxyctl-core",
- "proxyctl-sub",
- "proxyctl-sys",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tar",
- "tempfile",
- "url",
-]
-
-[[package]]
-name = "proxyctl-sub"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "chrono",
- "proxyctl-core",
- "proxyctl-sys",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "url",
- "urlencoding",
-]
-
-[[package]]
-name = "proxyctl-sys"
-version = "0.3.6"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs",
- "libc",
- "proxyctl-core",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1598,6 +1486,118 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "umbra-ai"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "umbra-core",
+ "umbra-sys",
+ "url",
+]
+
+[[package]]
+name = "umbra-cli"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "umbra-ai",
+ "umbra-core",
+ "umbra-ops",
+ "umbra-sub",
+ "umbra-sys",
+]
+
+[[package]]
+name = "umbra-core"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "hex",
+ "libc",
+ "once_cell",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "url",
+ "urlencoding",
+]
+
+[[package]]
+name = "umbra-ops"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "hex",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "umbra-core",
+ "umbra-sub",
+ "umbra-sys",
+ "url",
+]
+
+[[package]]
+name = "umbra-sub"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "umbra-core",
+ "umbra-sys",
+ "url",
+ "urlencoding",
+]
+
+[[package]]
+name = "umbra-sys"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "umbra-core",
+]
 
 [[package]]
 name = "unicode-ident"

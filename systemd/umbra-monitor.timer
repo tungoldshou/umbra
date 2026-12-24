@@ -1,0 +1,12 @@
+# 对应 launchd 的 StartInterval 3600 + RunAtLoad=true
+[Unit]
+Description=每小时跑一次 umbra VPS 监控
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Unit=umbra-monitor.service
+
+[Install]
+WantedBy=timers.target

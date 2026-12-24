@@ -1,4 +1,4 @@
-//! 特权助手客户端（原生 Rust `proxyctl helper` 守护进程）。
+//! 特权助手客户端（原生 Rust `umbra helper` 守护进程）。
 //!
 //! 为什么需要助手：TUN、系统代理、系统 DNS、重启内核都要 root，但客户端**不能**常驻 root
 //! （GUI 以 root 跑会把 runtime/ 里的文件全变成 root 属主，反而读不到 api_secret）。
@@ -19,11 +19,11 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const SOCKET_PATH: &str = "/var/run/proxyctl-helper.sock";
-pub const STATE_PATH: &str = "/var/db/proxyctl/helper.json";
-pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.zc.proxyctl.helper.plist";
+pub const SOCKET_PATH: &str = "/var/run/umbra-helper.sock";
+pub const STATE_PATH: &str = "/var/db/umbra/helper.json";
+pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.zc.umbra.helper.plist";
 #[allow(dead_code)] // 审计日志路径：客户端不读，但要在代码里留档（排障时用）
-pub const AUDIT_LOG: &str = "/var/log/proxyctl-helper.log";
+pub const AUDIT_LOG: &str = "/var/log/umbra-helper.log";
 
 /// 助手只接受这些命令（与 Rust helperd 的白名单一致）。客户端先自己挡一遍，
 /// 免得发出必然被拒的请求。
@@ -49,7 +49,7 @@ pub struct HelperRequest {
 pub struct HelperResponse {
     #[serde(default)]
     pub ok: bool,
-    /// 成功是数字（proxyctl 退出码），失败是字符串短标识。
+    /// 成功是数字（umbra 退出码），失败是字符串短标识。
     #[serde(default)]
     pub code: Option<Value>,
     #[serde(default)]
@@ -239,12 +239,12 @@ pub fn admin_script(command_line: &str) -> String {
     )
 }
 
-/// 安装/卸载命令：`<root>/proxyctl helper install|uninstall`（原生二进制直接执行）。
+/// 安装/卸载命令：`<root>/umbra helper install|uninstall`（原生二进制直接执行）。
 pub fn install_command_line(root: &Path, uninstall: bool) -> String {
     let action = if uninstall { "uninstall" } else { "install" };
     format!(
         "{} helper {}",
-        shell_quote(&root.join("proxyctl").display().to_string()),
+        shell_quote(&root.join("umbra").display().to_string()),
         action
     )
 }
@@ -363,15 +363,12 @@ mod tests {
 
     #[test]
     fn install_command_line_quotes_paths() {
-        let line = install_command_line(Path::new("/Users/zc/My Projects/proxyctl"), false);
-        assert_eq!(
-            line,
-            "'/Users/zc/My Projects/proxyctl/proxyctl' helper install"
-        );
+        let line = install_command_line(Path::new("/Users/zc/My Projects/umbra"), false);
+        assert_eq!(line, "'/Users/zc/My Projects/umbra/umbra' helper install");
         assert!(install_command_line(Path::new("/r"), true).ends_with("helper uninstall"));
         // 路径里带单引号也要正确转义，不能截断成 shell 注入。
         let quoted = install_command_line(Path::new("/tmp/it's root"), false);
-        assert_eq!(quoted, "'/tmp/it'\\''s root/proxyctl' helper install");
+        assert_eq!(quoted, "'/tmp/it'\\''s root/umbra' helper install");
     }
 
     #[test]

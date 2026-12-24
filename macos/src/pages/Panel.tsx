@@ -238,7 +238,7 @@ export function Panel() {
         <button type="button" className="btn btn-primary btn-block" onClick={() => void openMainWindow()}>
           打开主界面
         </button>
-        <IconButton icon={LogOut} label="退出 ProxyCtl" onClick={() => void quitApp()} />
+        <IconButton icon={LogOut} label="退出 Umbra" onClick={() => void quitApp()} />
       </footer>
     </main>
   );

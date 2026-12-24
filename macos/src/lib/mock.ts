@@ -33,12 +33,12 @@ const helper: HelperState = {
   installed: true,
   running: true,
   version: "0.1.0",
-  socket: "/var/run/proxyctl-helper.sock",
+  socket: "/var/run/umbra-helper.sock",
   error: null,
 };
 
 const settings: Settings = {
-  root: "/Users/zc/Projects/proxyctl",
+  root: "/Users/zc/Projects/umbra",
   theme: "dark",
   tray_title: true,
   launch_at_login: false,
@@ -229,7 +229,7 @@ function doctor(): DoctorReport {
       { level: "ok", message: "TUN 已接管 utun9，系统 DNS 指向 172.19.0.2" },
       { level: "ok", message: "bootstrap DNS 已加密：https://doh.pub/dns-query" },
       { level: "ok", message: "Clash API 可访问：127.0.0.1:10813" },
-      { level: "info", message: "内核未公证，proxyctl 从终端启动不受影响" },
+      { level: "info", message: "内核未公证，umbra 从终端启动不受影响" },
       { level: "ok", message: "广告拦截规则集已加载（geosite:category-ads-all）" },
     ],
   };
@@ -366,7 +366,7 @@ export async function applyConfig(): Promise<ApplyResult> {
       restarted: false,
       downtime_ms: null,
       active: null,
-      detail: "内核没在跑，配置已写好（proxyctl up 后生效）",
+      detail: "内核没在跑，配置已写好（umbra up 后生效）",
     };
   }
   const pending = appliedState.cold.slice();

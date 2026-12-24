@@ -1,0 +1,21 @@
+# umbra 看门狗：内核挂了自动拉起（对应 launchd/com.zc.umbra.watchdog.plist）
+#
+# 本文件是模板：__ROOT__ 由 systemd/install.sh 渲染成安装目录。
+# 直接调用原生二进制 __ROOT__/umbra 的内置 watchdog 子命令，不依赖 Python。
+# 不要手改已安装的副本。
+[Unit]
+Description=umbra 看门狗（内核掉线自动拉起）
+Documentation=file://__ROOT__/README.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=__ROOT__
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+# runtime/ 可能被用户清掉；日志与 pid 都写在那儿，先兜底建一次
+ExecStartPre=/bin/mkdir -p __ROOT__/runtime
+ExecStart=__ROOT__/umbra watchdog
+SyslogIdentifier=umbra-watchdog
+# 看门狗自己会重试拉起内核，别让 systemd 的 90s 默认超时把它掐了
+TimeoutStartSec=15min
+# 后台维护任务：让出 CPU，别和用户上网抢
+Nice=10

@@ -122,7 +122,7 @@ export function TopBar({ onOpenAi }: { onOpenAi?: () => void }) {
             <circle cx="8" cy="8" r="1.6" fill="currentColor" />
           </svg>
         </span>
-        <span className="brand-name">ProxyCtl</span>
+        <span className="brand-name">Umbra</span>
         {version && <span className="brand-ver">v{version}</span>}
       </div>
 
@@ -213,7 +213,7 @@ export function TopBar({ onOpenAi }: { onOpenAi?: () => void }) {
               <div className="menu-sep" role="separator" />
               <button type="button" className="menu-item" role="menuitem" tabIndex={-1} data-danger="true" onClick={handleQuit}>
                 <Power aria-hidden="true" />
-                退出 ProxyCtl
+                退出 Umbra
               </button>
             </div>
           )}

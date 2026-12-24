@@ -1,4 +1,4 @@
-//! 设置持久化：`~/Library/Application Support/ProxyCtl/settings.json`。
+//! 设置持久化：`~/Library/Application Support/Umbra/settings.json`。
 //!
 //! 为什么要自己写而不是用 tauri-plugin-store：
 //! - 设置项就 7 个，自己写 30 行搞定，少一个依赖、少一处权限/路径差异；
@@ -15,7 +15,7 @@ pub fn settings_dir() -> PathBuf {
     // macOS 上 dirs::data_dir() = ~/Library/Application Support
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("ProxyCtl")
+        .join("Umbra")
 }
 
 pub fn settings_path() -> PathBuf {

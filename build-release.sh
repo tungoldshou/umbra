@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
-# 打包 proxyctl 发布归档。
+# 打包 umbra 发布归档。
 #
 # 用法：
 #   bash build-release.sh                      # 版本取 Cargo.toml 的 [workspace.package].version，产物进 dist/
 #   bash build-release.sh --version 0.3.1      # 覆盖版本号（仅改发布包标注，二进制内嵌版本仍来自 Cargo.toml）
-#   bash build-release.sh --skip-build         # 跳过 cargo build，复用 target/release/proxyctl
+#   bash build-release.sh --skip-build         # 跳过 cargo build，复用 target/release/umbra
 #   bash build-release.sh --out /tmp/rel       # 指定输出目录
 #   bash build-release.sh --all-arch           # 额外尝试交叉打包（默认只打本机）
 #
-# 构建：调用 `cargo build --release --bin proxyctl`，把 target/release/proxyctl
-# 作为包内原生二进制 `proxyctl` 打包。整个归档不包含任何 *.py 文件，
+# 构建：调用 `cargo build --release --bin umbra`，把 target/release/umbra
+# 作为包内原生二进制 `umbra` 打包。整个归档不包含任何 *.py 文件，
 # 打包与自检只依赖系统原生命令（awk/sed/find/tar/sha256sum|shasum|openssl），不依赖 Python。
 #
 # 产物（发布源就是一个能放这三个东西的目录）：
 #   latest.txt                              —— 最新版本号（一行）
-#   proxyctl-<ver>-<os>-<arch>.tar.gz       —— 发布归档
-#   proxyctl-<ver>-<os>-<arch>.tar.gz.sha256 —— 校验和（格式：<hex>␣␣<文件名>）
+#   umbra-<ver>-<os>-<arch>.tar.gz       —— 发布归档
+#   umbra-<ver>-<os>-<arch>.tar.gz.sha256 —— 校验和（格式：<hex>␣␣<文件名>）
 #
-# 归档内顶层恰好一个目录 proxyctl-<ver>-<os>-<arch>/，含 MANIFEST.json。
+# 归档内顶层恰好一个目录 umbra-<ver>-<os>-<arch>/，含 MANIFEST.json。
 # MANIFEST.json 的 files 数组是「升级时会被替换的程序本体」，**不含 MANIFEST.json 自身**
 # （自引用哈希不可能），也不含 nodes.json / subs.json / runtime/ / backups/。
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG="proxyctl"
+PKG="umbra"
 OUT_DIR="$REPO_ROOT/dist"
 WANT_VER=""
 SKIP_BUILD=0
@@ -33,18 +33,18 @@ CHECK_ROOT=""
 
 usage() {
   cat <<'USAGE'
-打包 proxyctl 发布归档。
+打包 umbra 发布归档。
 
 用法：
   bash build-release.sh                    # 版本取 Cargo.toml 的 [workspace.package].version，产物进 dist/
   bash build-release.sh --version 0.3.1    # 覆盖版本号
-  bash build-release.sh --skip-build       # 跳过 cargo build，复用 target/release/proxyctl
+  bash build-release.sh --skip-build       # 跳过 cargo build，复用 target/release/umbra
   bash build-release.sh --out /tmp/rel     # 指定输出目录
 
 产物：
   latest.txt
-  proxyctl-<ver>-<os>-<arch>.tar.gz
-  proxyctl-<ver>-<os>-<arch>.tar.gz.sha256
+  umbra-<ver>-<os>-<arch>.tar.gz
+  umbra-<ver>-<os>-<arch>.tar.gz.sha256
 USAGE
 }
 
@@ -128,11 +128,11 @@ case "$VER" in
   *[!0-9A-Za-z._-]*) die "版本号非法：$VER" "只允许数字、字母、点、下划线、连字符" ;;
 esac
 
-step "打包 proxyctl $VER ($OS/$ARCH)"
+step "打包 umbra $VER ($OS/$ARCH)"
 printf '  %-10s %s\n' "仓库" "$REPO_ROOT"
 printf '  %-10s %s\n' "输出目录" "$OUT_DIR"
 printf '  %-10s %s\n' "Cargo版本" "${CARGO_VER:-未读到}"
-printf '  %-10s %s\n' "构建方式" "$([ "$SKIP_BUILD" = 1 ] && echo '复用已有二进制 (--skip-build)' || echo 'cargo build --release --bin proxyctl')"
+printf '  %-10s %s\n' "构建方式" "$([ "$SKIP_BUILD" = 1 ] && echo '复用已有二进制 (--skip-build)' || echo 'cargo build --release --bin umbra')"
 
 # ---- 前置检查：必需文件都在 ----
 required_files="Cargo.toml monitor-vps.local.example.json README.md TUN.md install.sh get.sh bin/sing-box"
@@ -142,7 +142,7 @@ for f in $required_files; do
 done
 if [ -n "$missing" ]; then
   die "仓库缺少必需文件：$missing" \
-    "bin/sing-box 是 32MB 内核二进制，发布包必须带；先跑 proxyctl setup 或手动放入"
+    "bin/sing-box 是 32MB 内核二进制，发布包必须带；先跑 umbra setup 或手动放入"
 fi
 # 打包 / 自检用到的原生 sha256 工具（不依赖 Python）
 if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1 && ! command -v openssl >/dev/null 2>&1; then
@@ -160,7 +160,7 @@ sha256_file() {
 json_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 [ -d "$REPO_ROOT/assets/srss" ] || die "缺少 assets/srss/（分流规则集）"
 n_srs="$(ls -1 "$REPO_ROOT"/assets/srss/*.srs 2>/dev/null | wc -l | tr -d ' ')"
-[ "$n_srs" -gt 0 ] || die "assets/srss/ 里没有 .srs 规则集" "先跑 proxyctl rules update"
+[ "$n_srs" -gt 0 ] || die "assets/srss/ 里没有 .srs 规则集" "先跑 umbra rules update"
 
 # 平台任务目录：macOS 带 launchd/，Linux 带 systemd/；两个都带也无妨（体积很小），
 # 但严格按平台只带一个，包更干净、install.sh 的分支也更明确。
@@ -180,24 +180,24 @@ case "$TARGET_DIR" in
   /*) ;;
   *) TARGET_DIR="$REPO_ROOT/$TARGET_DIR" ;;
 esac
-BIN_SRC="$TARGET_DIR/release/proxyctl"
+BIN_SRC="$TARGET_DIR/release/umbra"
 if [ "$SKIP_BUILD" = 1 ]; then
   [ -x "$BIN_SRC" ] || die "--skip-build 需要已编译的二进制：$BIN_SRC" \
-    "先执行：cargo build --release --bin proxyctl"
+    "先执行：cargo build --release --bin umbra"
   info "跳过构建，复用已有二进制：$BIN_SRC"
 else
-  command -v cargo >/dev/null 2>&1 || die "找不到 cargo，无法构建 proxyctl" \
+  command -v cargo >/dev/null 2>&1 || die "找不到 cargo，无法构建 umbra" \
     "安装 Rust 工具链，或先手动编译后加 --skip-build"
-  info "执行：cargo build --release --bin proxyctl"
-  (cd "$REPO_ROOT" && cargo build --release --bin proxyctl) || die "cargo build --release --bin proxyctl 失败"
+  info "执行：cargo build --release --bin umbra"
+  (cd "$REPO_ROOT" && cargo build --release --bin umbra) || die "cargo build --release --bin umbra 失败"
   [ -x "$BIN_SRC" ] || die "构建完成但找不到可执行文件：$BIN_SRC" \
-    "检查 Cargo.toml / crates/proxyctl-cli/Cargo.toml 是否定义了 [[bin]] name = \"proxyctl\""
+    "检查 Cargo.toml / crates/umbra-cli/Cargo.toml 是否定义了 [[bin]] name = \"umbra\""
   ok "构建完成：$BIN_SRC"
 fi
 
 # ---- 暂存目录 ----
-STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/proxyctl-release.XXXXXX")" || die "创建暂存目录失败"
-PKG_NAME="proxyctl-$VER-$OS-$ARCH"
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/umbra-release.XXXXXX")" || die "创建暂存目录失败"
+PKG_NAME="umbra-$VER-$OS-$ARCH"
 STAGE="$STAGE_ROOT/$PKG_NAME"
 mkdir -p "$STAGE"
 
@@ -214,7 +214,7 @@ copy_into() {  # copy_into <源路径（仓库相对或绝对）> <包内相对�
 }
 
 # 程序本体：单一原生 Rust 二进制（升级时会被替换）
-copy_into "$BIN_SRC" proxyctl
+copy_into "$BIN_SRC" umbra
 copy_into monitor-vps.local.example.json
 copy_into README.md
 copy_into TUN.md
@@ -264,11 +264,11 @@ while IFS= read -r rel; do
   TOTAL_BYTES=$((TOTAL_BYTES + size))
 done < "$FILELIST"
 [ "$N_FILES" -gt 0 ] || die "暂存目录为空，无法生成 MANIFEST.json"
-# VERSION 必须进清单：proxyctl update 只按 files 清单替换文件，
+# VERSION 必须进清单：umbra update 只按 files 清单替换文件，
 # 不在清单里的 VERSION 升级后会停在旧版本号，和程序本体对不上。
 {
   printf '{\n'
-  printf '  "name": "proxyctl",\n'
+  printf '  "name": "umbra",\n'
   printf '  "version": "%s",\n' "$(json_escape "$VER")"
   printf '  "os": "%s",\n' "$OS"
   printf '  "arch": "%s",\n' "$ARCH"
@@ -281,7 +281,7 @@ ok "MANIFEST.json 已生成"
 info "files: $N_FILES, total $(awk -v b="$TOTAL_BYTES" 'BEGIN { printf "%.1f MB", b / 1048576 }')"
 
 # ---- 可执行位 ----
-chmod 755 "$STAGE/proxyctl" "$STAGE/bin/sing-box"
+chmod 755 "$STAGE/umbra" "$STAGE/bin/sing-box"
 [ -f "$STAGE/install.sh" ] && chmod 755 "$STAGE/install.sh"
 [ -f "$STAGE/get.sh" ] && chmod 755 "$STAGE/get.sh"
 [ -f "$STAGE/launchd/install.sh" ] && chmod 755 "$STAGE/launchd/install.sh"
@@ -316,7 +316,7 @@ ok "latest.txt = $VER"
 
 # ---- 自检：解压到临时目录，逐文件核对 ----
 step "自检"
-CHECK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/proxyctl-verify.XXXXXX")" || die "创建自检目录失败"
+CHECK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/umbra-verify.XXXXXX")" || die "创建自检目录失败"
 # CHECK_ROOT 的清理由上面的 cleanup 统一做，不要在这里再挂一个 trap（会吞掉失败码）
 
 tar -xzf "$TARBALL" -C "$CHECK_ROOT" || die "自检失败：归档解不开"
@@ -384,15 +384,15 @@ done < "$ACTUAL"
 ok "MANIFEST 与归档内容一致"
 
 # 关键文件必须在
-for f in proxyctl bin/sing-box VERSION MANIFEST.json install.sh; do
+for f in umbra bin/sing-box VERSION MANIFEST.json install.sh; do
   [ -f "$VERIFY_DIR/$f" ] || die "自检失败：包里缺少 $f"
 done
-[ -x "$VERIFY_DIR/proxyctl" ] || die "自检失败：proxyctl 不是可执行的原生二进制"
+[ -x "$VERIFY_DIR/umbra" ] || die "自检失败：umbra 不是可执行的原生二进制"
 PY_FOUND="$(cd "$VERIFY_DIR" && find . -name '*.py')"
 if [ -n "$PY_FOUND" ]; then
   die "自检失败：归档里不应包含任何 *.py 文件" "$PY_FOUND"
 fi
-ok "关键文件齐全（proxyctl / bin/sing-box / VERSION / MANIFEST.json / install.sh，无 *.py）"
+ok "关键文件齐全（umbra / bin/sing-box / VERSION / MANIFEST.json / install.sh，无 *.py）"
 
 # 平台任务目录对得上
 if [ "$OS" = "darwin" ]; then
@@ -437,7 +437,7 @@ ok "无用户数据/运行时垃圾（nodes.json、subs.json、runtime/、__pyca
 # 归档里不能有可疑路径
 tar -tzf "$TARBALL" > "$CHECK_ROOT/tar-list.txt"
 if grep -Eq '(^/|/\.\./|^\.\./)' "$CHECK_ROOT/tar-list.txt"; then
-  die "自检失败：归档里有绝对路径或 .. 路径" "proxyctl update 会拒绝这种包"
+  die "自检失败：归档里有绝对路径或 .. 路径" "umbra update 会拒绝这种包"
 fi
 ok "归档内路径安全（无绝对路径、无 ..）"
 
@@ -448,6 +448,6 @@ printf '  %-12s %s\n' "版本文件" "$OUT_DIR/latest.txt"
 printf '\n'
 info "发布源就是这个目录（${OUT_DIR}）：把这三个文件一起传上去即可。"
 info "本地验证升级："
-info "  proxyctl update --source $OUT_DIR --check"
-info "  proxyctl update --source $OUT_DIR"
+info "  umbra update --source $OUT_DIR --check"
+info "  umbra update --source $OUT_DIR"
 printf '\n'

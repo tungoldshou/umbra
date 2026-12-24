@@ -1,0 +1,15 @@
+# umbra VPS 监控：写运行状态 + 必要时发通知（对应 com.zc.umbra.monitor.plist）
+# 模板占位符：__ROOT__
+[Unit]
+Description=umbra VPS 监控
+Documentation=file://__ROOT__/README.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=__ROOT__
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+ExecStartPre=/bin/mkdir -p __ROOT__/runtime
+ExecStart=__ROOT__/umbra monitor-vps --quiet
+SyslogIdentifier=umbra-monitor
+TimeoutStartSec=10min
+Nice=10

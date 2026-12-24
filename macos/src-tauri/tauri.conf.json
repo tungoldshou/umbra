@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ProxyCtl",
+  "productName": "Umbra",
   "version": "0.1.0",
-  "identifier": "com.zc.proxyctl.client",
+  "identifier": "com.zc.umbra.client",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "ProxyCtl",
+        "title": "Umbra",
         "width": 1160,
         "height": 760,
         "minWidth": 960,
@@ -29,7 +29,7 @@
       },
       {
         "label": "panel",
-        "title": "ProxyCtl",
+        "title": "Umbra",
         "width": 380,
         "height": 560,
         "resizable": false,

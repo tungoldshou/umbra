@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn state_boots_even_without_proxyctl_root() {
+    fn state_boots_even_without_umbra_root() {
         let st = AppState::new();
         // 不 panic 就算过：根目录可能探测不到。
         assert!(!st.paths().root.display().to_string().is_empty());

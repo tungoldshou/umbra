@@ -68,13 +68,13 @@ fn tray_image() -> Option<Image<'static>> {
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let panel_item = MenuItem::with_id(app, "panel", "显示面板", true, None::<&str>)?;
     let main_item = MenuItem::with_id(app, "main", "打开主窗口…", true, None::<&str>)?;
-    let status_item = MenuItem::with_id(app, "status", "ProxyCtl 启动中…", false, None::<&str>)?;
+    let status_item = MenuItem::with_id(app, "status", "Umbra 启动中…", false, None::<&str>)?;
     let up_item = MenuItem::with_id(app, "up", "启动（TUN 模式）", true, None::<&str>)?;
     let down_item = MenuItem::with_id(app, "down", "停止", true, None::<&str>)?;
     let restart_item = MenuItem::with_id(app, "restart", "重启内核", true, None::<&str>)?;
     let doctor_item = MenuItem::with_id(app, "doctor", "体检…", true, None::<&str>)?;
     let settings_item = MenuItem::with_id(app, "settings", "设置…", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 ProxyCtl", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出 Umbra", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let sep3 = PredefinedMenuItem::separator(app)?;
@@ -99,7 +99,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("ProxyCtl")
+        .tooltip("Umbra")
         .show_menu_on_left_click(false)
         .icon_as_template(true)
         .on_menu_event(on_menu)
@@ -151,14 +151,14 @@ fn on_menu(app: &AppHandle, event: tauri::menu::MenuEvent) {
                     }
                     Ok(resp) => {
                         eprintln!(
-                            "[proxyctl] 托盘 {} 失败：{}",
+                            "[umbra] 托盘 {} 失败：{}",
                             action,
                             resp.error.unwrap_or_else(|| "未知原因".into())
                         );
                         show_main(&app);
                     }
                     Err(e) => {
-                        eprintln!("[proxyctl] 托盘 {} 失败：{e}", action);
+                        eprintln!("[umbra] 托盘 {} 失败：{e}", action);
                         show_main(&app);
                     }
                 }
@@ -238,7 +238,7 @@ fn navigate(app: &AppHandle, page: &str) {
     if let Some(win) = app.get_webview_window("main") {
         let js = format!("window.location.hash = '#/{page}';");
         if let Err(e) = win.eval(&js) {
-            eprintln!("[proxyctl] 托盘跳转 {page} 失败：{e}");
+            eprintln!("[umbra] 托盘跳转 {page} 失败：{e}");
         }
     }
 }
@@ -281,7 +281,7 @@ pub fn update_status(app: &AppHandle, snap: &Snapshot) {
     } else {
         "未运行".to_string()
     };
-    let _ = tray.set_tooltip(Some(format!("ProxyCtl — {status_text}")));
+    let _ = tray.set_tooltip(Some(format!("Umbra — {status_text}")));
 
     if settings.tray_title {
         let title = if snap.running {

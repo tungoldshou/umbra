@@ -1,6 +1,6 @@
-# ProxyCtl for Mac
+# Umbra for Mac
 
-proxyctl 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台。一眼看清当前出口、实时上下行、节点延迟、连接、规则与日志；需要 TUN 权限的操作通过一次性安装的特权助手免密完成。
+umbra 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台。一眼看清当前出口、实时上下行、节点延迟、连接、规则与日志；需要 TUN 权限的操作通过一次性安装的特权助手免密完成。
 
 - 设计规范：[DESIGN.md](DESIGN.md)（v0.4 · 近单色 + 单蓝）
 - 界面改版对照：[design/preview.html](design/preview.html)（浏览器直接打开，v0.3 → v0.4 截图）
@@ -9,18 +9,18 @@ proxyctl 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台�
 ## 架构
 
 ```
-┌────────────────────────── ProxyCtl.app (Tauri 2) ─────────────────────────┐
+┌────────────────────────── Umbra.app (Tauri 2) ─────────────────────────┐
 │  React 19 + TypeScript（WebView）                                          │
 │      │ invoke / event（仅本地 IPC，CSP 收紧）                               │
 │  Rust core                                                                │
 │      ├── nodes.json / runtime/config.json / runtime/api_secret（只读）      │
 │      ├── Clash API 127.0.0.1:10813（Bearer；/traffic SSE、/connections）    │
-│      ├── power.rs：睡眠唤醒检测 → proxyctl wake（默认只压日志，不重启内核） │
-│      ├── proxyctl CLI（用户级：list / test / stats / explain / route …）    │
-│      └── Unix socket /var/run/proxyctl-helper.sock                        │
+│      ├── power.rs：睡眠唤醒检测 → umbra wake（默认只压日志，不重启内核） │
+│      ├── umbra CLI（用户级：list / test / stats / explain / route …）    │
+│      └── Unix socket /var/run/umbra-helper.sock                        │
 │              │ NDJSON 单请求                                                │
-│  proxyctl helper serve --root（Rust root LaunchDaemon，安装一次后免密）     │
-│      └── proxyctl up --tun / down / dns / repair …（注入 SUDO_UID/GID）     │
+│  umbra helper serve --root（Rust root LaunchDaemon，安装一次后免密）     │
+│      └── umbra up --tun / down / dns / repair …（注入 SUDO_UID/GID）     │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -43,7 +43,7 @@ macos/
 - macOS 13+（本机 macOS 26.5 arm64）
 - Node 20+、pnpm 10
 - Rust 1.77+、Xcode Command Line Tools
-- 本仓库的原生 Rust `proxyctl` 二进制与 `bin/sing-box`（客户端直接调用 `./proxyctl`，零 Python 依赖）
+- 本仓库的原生 Rust `umbra` 二进制与 `bin/sing-box`（客户端直接调用 `./umbra`，零 Python 依赖）
 
 ## 开发
 
@@ -64,7 +64,7 @@ cd macos
 ./scripts/build.sh
 ```
 
-流程：`pnpm build` → `pnpm tauri build` → 复制到 `~/Applications/ProxyCtl.app` → ad-hoc 重签 → 去 quarantine → 启动。不做公证、不对外分发。
+流程：`pnpm build` → `pnpm tauri build` → 复制到 `~/Applications/Umbra.app` → ad-hoc 重签 → 去 quarantine → 启动。不做公证、不对外分发。
 
 改了图标源文件 `design/icon.svg` / `design/tray-template*.svg` 之后：
 
@@ -72,12 +72,12 @@ cd macos
 ./scripts/icons.sh   # 渲染 → 非黑校验（黑图直接失败）→ 生成全套图标到 src-tauri/icons/
 ```
 
-只想给**已安装**的 App 换图标、不重新编译：把 `src-tauri/icons/icon.icns` 覆盖到 `~/Applications/ProxyCtl.app/Contents/Resources/icon.icns`，然后
+只想给**已安装**的 App 换图标、不重新编译：把 `src-tauri/icons/icon.icns` 覆盖到 `~/Applications/Umbra.app/Contents/Resources/icon.icns`，然后
 
 ```bash
-codesign --force --deep --sign - ~/Applications/ProxyCtl.app
-touch ~/Applications/ProxyCtl.app && killall Dock
-open ~/Applications/ProxyCtl.app   # Dock / Finder 的图标在 App 重启后才刷新
+codesign --force --deep --sign - ~/Applications/Umbra.app
+touch ~/Applications/Umbra.app && killall Dock
+open ~/Applications/Umbra.app   # Dock / Finder 的图标在 App 重启后才刷新
 ```
 
 ## 首次运行与特权助手
@@ -90,20 +90,20 @@ open ~/Applications/ProxyCtl.app   # Dock / Finder 的图标在 App 重启后才
 CLI 等价操作：
 
 ```bash
-sudo ./proxyctl helper install
-./proxyctl helper status
-sudo ./proxyctl helper uninstall
+sudo ./umbra helper install
+./umbra helper status
+sudo ./umbra helper uninstall
 ```
 
-助手安装到 `/Library/LaunchDaemons/com.zc.proxyctl.helper.plist`，socket 为 `/var/run/proxyctl-helper.sock`（0660 root:staff），只接受安装者 uid 与 root；审计日志 `/var/log/proxyctl-helper.log`（JSONL，2MB 轮转）。
+助手安装到 `/Library/LaunchDaemons/com.zc.umbra.helper.plist`，socket 为 `/var/run/umbra-helper.sock`（0660 root:staff），只接受安装者 uid 与 root；审计日志 `/var/log/umbra-helper.log`（JSONL，2MB 轮转）。
 
 ## 权限三档
 
 | 档位 | 例子 | 实现 |
 | --- | --- | --- |
 | 只读 | 状态、连接、流量、日志 | 读 nodes.json / runtime、Clash API、日志文件 |
-| 用户级 | 切节点、启停节点、测速、规则增删、explain、更新检查 | 以当前用户跑 proxyctl 子进程 |
-| 特权 | 启停 TUN、DNS/系统代理、repair、doctor --fix | 助手 socket → root 跑 proxyctl |
+| 用户级 | 切节点、启停节点、测速、规则增删、explain、更新检查 | 以当前用户跑 umbra 子进程 |
+| 特权 | 启停 TUN、DNS/系统代理、repair、doctor --fix | 助手 socket → root 跑 umbra |
 
 ## 数据来源
 
@@ -113,11 +113,11 @@ sudo ./proxyctl helper uninstall
 - `runtime/stats.json`：5 分钟采样、保留 24 小时（累计字节，图表用相邻差分算速率）
 - `runtime/sing-box.log`：内核日志（带 ANSI 色码，Rust 侧解析）
 - `runtime/wake.json`：上次唤醒自愈的记录（睡眠时长、跳过原因、压缩字节数），节流与提示用
-- `proxyctl --json` 子命令：status / list / test / stats / explain / doctor / route / update
+- `umbra --json` 子命令：status / list / test / stats / explain / doctor / route / update
 
 ## 设置
 
-`~/Library/Application Support/ProxyCtl/settings.json`
+`~/Library/Application Support/Umbra/settings.json`
 
 ```json
 {
@@ -141,13 +141,13 @@ cd macos/src-tauri && cargo test
 
 ## 排障
 
-- **概览显示未连接**：内核没跑。用户级启动 `./proxyctl up`；TUN 模式用 App 里的「启动 TUN」或 `sudo ./proxyctl up --tun`。
-- **助手未安装 / forbidden**：设置里安装助手；`./proxyctl helper status` 查看状态。
-- **Clash API 401**：`runtime/api_secret` 属主不是当前用户（历史上被 root 写过）。用助手重启一次内核会自动 chown；或 `sudo ./proxyctl down && ./proxyctl up`。
-- **找不到 proxyctl 二进制**：先在仓库根执行 `cargo build --release --bin proxyctl` 并将 `target/release/proxyctl` 放到仓库根 `./proxyctl`，或在设置里手动指定仓库目录。
-- **端口冲突**：mixed 10808、Clash API 10813 被占用时先看 `./proxyctl status`。
-- **刚睡醒弹「已从睡眠恢复」**：正常现象 —— 睡眠会掐断所有连接。`power.rs` 发现墙钟跳变后会以普通用户身份跑一次 `proxyctl wake --gap 5 --json`，**默认只压缩日志、刷新快照，不重启内核**（TUN 下普通用户也没有权限重启）。所以它不会替你修复睡死的内核；需要异常自动重启请用 CLI `proxyctl wake --restart-if-unhealthy`，或在 App 里手动点「重启内核」。失败只在控制台打日志、绝不弹错误框。
-- **日志**：内核 `runtime/sing-box.log`（默认上限 8MB，原地截断）；助手 `/var/log/proxyctl-helper.log`。
+- **概览显示未连接**：内核没跑。用户级启动 `./umbra up`；TUN 模式用 App 里的「启动 TUN」或 `sudo ./umbra up --tun`。
+- **助手未安装 / forbidden**：设置里安装助手；`./umbra helper status` 查看状态。
+- **Clash API 401**：`runtime/api_secret` 属主不是当前用户（历史上被 root 写过）。用助手重启一次内核会自动 chown；或 `sudo ./umbra down && ./umbra up`。
+- **找不到 umbra 二进制**：先在仓库根执行 `cargo build --release --bin umbra` 并将 `target/release/umbra` 放到仓库根 `./umbra`，或在设置里手动指定仓库目录。
+- **端口冲突**：mixed 10808、Clash API 10813 被占用时先看 `./umbra status`。
+- **刚睡醒弹「已从睡眠恢复」**：正常现象 —— 睡眠会掐断所有连接。`power.rs` 发现墙钟跳变后会以普通用户身份跑一次 `umbra wake --gap 5 --json`，**默认只压缩日志、刷新快照，不重启内核**（TUN 下普通用户也没有权限重启）。所以它不会替你修复睡死的内核；需要异常自动重启请用 CLI `umbra wake --restart-if-unhealthy`，或在 App 里手动点「重启内核」。失败只在控制台打日志、绝不弹错误框。
+- **日志**：内核 `runtime/sing-box.log`（默认上限 8MB，原地截断）；助手 `/var/log/umbra-helper.log`。
 
 ## 安全
 

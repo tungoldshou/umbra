@@ -1,8 +1,8 @@
 # TUN 全局接管 + DNS 防泄漏（2026-10-22 起）
 
-> 架构：全 Rust 原生单二进制 `proxyctl` + sing-box 内核 + Tauri 2 macOS 桌面端，零 Python 运行时依赖。
-> 根 `Cargo.toml` 是 workspace（`crates/proxyctl-core`、`proxyctl-sys`、`proxyctl-sub`、`proxyctl-ai`、`proxyctl-ops`、`proxyctl-cli`），
-> 用 `cargo build --release --bin proxyctl` 构建。`proxyctl watchdog` 与 `proxyctl monitor-vps` 是内置子命令，
+> 架构：全 Rust 原生单二进制 `umbra` + sing-box 内核 + Tauri 2 macOS 桌面端，零 Python 运行时依赖。
+> 根 `Cargo.toml` 是 workspace（`crates/umbra-core`、`umbra-sys`、`umbra-sub`、`umbra-ai`、`umbra-ops`、`umbra-cli`），
+> 用 `cargo build --release --bin umbra` 构建。`umbra watchdog` 与 `umbra monitor-vps` 是内置子命令，
 > 不再有独立的 `watchdog.py` / `monitor-vps.py` 脚本。
 
 ## 现在是什么状态
@@ -17,38 +17,38 @@
 ## 日常命令
 
 ```sh
-sudo proxyctl up --tun     # 开：全局接管 + DNS 指向 TUN
-sudo proxyctl down         # 关：还原 DNS → 停内核 → 清 TUN 标记
-sudo proxyctl restart --no-tun   # 退出 TUN 但仍要用代理：还原 DNS → 内核重启成系统代理模式
-sudo proxyctl restart --tun      # 反向：从系统代理模式切进 TUN（同样走预检 + 失败回滚）
-proxyctl status            # 看状态（普通用户即可）
-proxyctl dns state         # 每张网卡的 DNS 现状
-sudo proxyctl dns off      # 只救 DNS（TUN 异常时的急救）
-proxyctl repair            # 自动判断：TUN 没跑却把 DNS 指过去就还原（登录时自动跑）
-proxyctl apply             # 应用配置：能热的真热（名单/规则集/切节点），其余列出来等重启
+sudo umbra up --tun     # 开：全局接管 + DNS 指向 TUN
+sudo umbra down         # 关：还原 DNS → 停内核 → 清 TUN 标记
+sudo umbra restart --no-tun   # 退出 TUN 但仍要用代理：还原 DNS → 内核重启成系统代理模式
+sudo umbra restart --tun      # 反向：从系统代理模式切进 TUN（同样走预检 + 失败回滚）
+umbra status            # 看状态（普通用户即可）
+umbra dns state         # 每张网卡的 DNS 现状
+sudo umbra dns off      # 只救 DNS（TUN 异常时的急救）
+umbra repair            # 自动判断：TUN 没跑却把 DNS 指过去就还原（登录时自动跑）
+umbra apply             # 应用配置：能热的真热（名单/规则集/切节点），其余列出来等重启
 ```
 
-`proxyctl switch` / `proxyctl sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题）。
+`umbra switch` / `umbra sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题）。
 改完**分流名单**（`allow`/`deny`/`route`）想立刻生效，什么都不用做：名单藏在
 `runtime/rulesets/pc-*.json` 里，写盘就被内核的 fswatch 换载，TUN 模式下同样**不需要 sudo**。
-手工编辑 nodes.json 的 `client` 段之后跑 `proxyctl apply`：能热的当场热，剩下的告诉你
+手工编辑 nodes.json 的 `client` 段之后跑 `umbra apply`：能热的当场热，剩下的告诉你
 「必须重启」（退出码 3）；要**重建 utun**（改 TUN 地址/MTU/`tun.enabled`）就得
-`sudo proxyctl restart`（或 `sudo proxyctl apply --restart`）。`restart --tun` / `--no-tun`
+`sudo umbra restart`（或 `sudo umbra apply --restart`）。`restart --tun` / `--no-tun`
 不是"绕过预检直接重启"：参数会合进内存里的配置，仍旧先 `sing-box check`、再最短空窗重启，
 失败自动回滚，并且 `--port` / `--api-port` / `--node` 也走同一条路径。
 
 `apply` / `restart` 的退出码是同一套契约：`0` 全部生效；`3` 热的部分已生效或 dry-run 检出
 待重启（`restart` 不会返回 3，它总是尝试重启）；`1` 零停机失败（校验没过 / 非 root / 内核拒收，
-什么都没动）；`4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `sudo proxyctl up`）。
+什么都没动）；`4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `sudo umbra up`）。
 
 ## 重启之后
 
 `networksetup` 改的 DNS 是持久化的，root 内核不是开机自启的。所以重启后：
 
-1. 登录时 `com.zc.proxyctl.repair`（`RunAtLoad`）自动检查：TUN 没跑就把 DNS 还原成系统默认
+1. 登录时 `com.zc.umbra.repair`（`RunAtLoad`）自动检查：TUN 没跑就把 DNS 还原成系统默认
    → 机器至少能正常上网；
-2. 看门狗 2 小时内也会做同样的事，并弹窗提示手动执行 `sudo proxyctl up --tun`；
-3. 想恢复代理：`sudo proxyctl up --tun`。
+2. 看门狗 2 小时内也会做同样的事，并弹窗提示手动执行 `sudo umbra up --tun`；
+3. 想恢复代理：`sudo umbra up --tun`。
 
 **不会**出现"重启后整机无法解析域名"的黑屏状态——这正是 `repair` 存在的理由。
 
@@ -143,20 +143,20 @@ DNS 直接回 NXDOMAIN（而不是 0.0.0.0），应用侧看到「域名不存�
 
 ```bash
 # 关闭：nodes.json → client.ad_block: false
-./proxyctl rules update     # 刷新规则集（上游 2026-10 起不再发 .srs，自动回退到 geosite.db 导出）
-./proxyctl gen              # 重新生成 + sing-box check
-sudo ./proxyctl up --tun    # TUN 模式重启内核后才生效（会短暂断网）
-./proxyctl doctor           # 检查规则集是否就绪
+./umbra rules update     # 刷新规则集（上游 2026-10 起不再发 .srs，自动回退到 geosite.db 导出）
+./umbra gen              # 重新生成 + sing-box check
+sudo ./umbra up --tun    # TUN 模式重启内核后才生效（会短暂断网）
+./umbra doctor           # 检查规则集是否就绪
 ```
 
-`proxyctl status` 会显示广告拦截开关状态；`proxyctl doctor` 在开启但缺规则集时给警告。
+`umbra status` 会显示广告拦截开关状态；`umbra doctor` 在开启但缺规则集时给警告。
 
 **规则集来源与覆盖差异**：`setup` 从 v2rayN 的 `bin/srss` 复制本地资产
 （`geosite-category-ads-all.srs` 约 1.2 MB，含 cnzz 这类国内广告联盟）；上游 SagerNet
 自 2026-10 起只发 `geosite.db`/`geoip.db`，`rules update` 会回退到
 `geosite export category-ads-all` + `rule-set compile`，生成约 8 KB 的 v2 列表——更权威但更窄
 （实测少了 cnzz 等国内条目）。体积骤降时 `rules update` 会提示；想恢复旧覆盖就重新
-`proxyctl setup`（从 v2rayN 拷回）或从备份恢复。`geosite-gfw` 在上游 db 里没有对应分类，
+`umbra setup`（从 v2rayN 拷回）或从备份恢复。`geosite-gfw` 在上游 db 里没有对应分类，
 只能保持 v2rayN 资产，`rules update` 不会覆盖它。
 
 局限：只按域名拦，拦不住纯 IP 广告、同域路径广告（`site.com/ads/...`），
@@ -266,7 +266,7 @@ sudo tcpdump -i utun9 -n -X 'udp port 5353'        # 看报文内容与来源端
 
 **影响**：包被丢弃，不进代理、不泄漏，代理功能完全正常。**配置层面消不掉** —— 除非
 把 `hijack-dns` 整个去掉（那就没法做 DNS 分流和广告拦截了）。所以现在把它归类成
-「会话级 sniff 噪音」，`proxyctl log --errors` 单独列一段并附归因，`doctor` 里
+「会话级 sniff 噪音」，`umbra log --errors` 单独列一段并附归因，`doctor` 里
 单独统计、**不计入待处理项**；真正可能指向故障的 DNS 失败（`exchange failed ... timeout`、
 `connection reset by peer`）仍然算真实报错。
 
@@ -302,14 +302,14 @@ print("delta =", count() - b)                          # 期望 +5；去掉上�
 已直接报 "This operation is no longer supported"；ad-hoc 重签也照样 rejected）。
 
 **影响范围**：只影响**走 LaunchServices 的启动路径** —— Finder 双击、`open`、或某个 GUI
-程序把它当 App 打开。`proxyctl`（Rust 原生二进制）直接以 `execve` 启动内核，**不经过
-LaunchServices**，所以 `sudo proxyctl up --tun` 完全不受影响。
+程序把它当 App 打开。`umbra`（Rust 原生二进制）直接以 `execve` 启动内核，**不经过
+LaunchServices**，所以 `sudo umbra up --tun` 完全不受影响。
 
 **处置**：
-1. 点「完成」。**千万别点「移到废纸篓」** —— 那会把内核二进制删掉（`proxyctl up` 会报
-   「内核缺失」，得从 v2rayN 目录重新 `proxyctl setup`）。
-2. 不要去 Finder 里双击 `bin/sing-box`，它是给 proxyctl 调用的，不是独立 App。
-3. `proxyctl doctor` 会检查这件事：带 `com.apple.quarantine` 隔离属性算待处理项
+1. 点「完成」。**千万别点「移到废纸篓」** —— 那会把内核二进制删掉（`umbra up` 会报
+   「内核缺失」，得从 v2rayN 目录重新 `umbra setup`）。
+2. 不要去 Finder 里双击 `bin/sing-box`，它是给 umbra 调用的，不是独立 App。
+3. `umbra doctor` 会检查这件事：带 `com.apple.quarantine` 隔离属性算待处理项
    （`doctor --fix` 自动 `xattr -d`）；只是未公证则只打一行提示、不计入失败。
 4. 从浏览器下载的发布包解压后可能带 quarantine，`install.sh` 会**先查 xattr 再决定跑不跑**
    内核 —— 带隔离就直接给 `xattr -d com.apple.quarantine <路径>` 提示，不会把安装脚本挂住。
@@ -324,7 +324,7 @@ DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to int
 
 处置分两层（0.3.6）：
 
-1. **内核层 `proxyctl wake`**：默认只把日志压回 `client.log_max_mb`（默认 8MB）—— 内核没有
+1. **内核层 `umbra wake`**：默认只把日志压回 `client.log_max_mb`（默认 8MB）—— 内核没有
    「重建 outbound」这类接口，所以**不假装**重载传输层。加 `--restart-if-unhealthy` 时先测一次
    延迟，失败后隔 2s 复测；**两次都不通**才走预检重启（新配置起不来会自动回滚旧配置），成功时
    日志里留 `--- wake <时间>：睡了 Ns，延迟不通，已预检重启内核 ---`。20s 内重复唤醒只做一次
@@ -332,10 +332,10 @@ DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to int
    `needs_recovery: true`；下次 `wake --restart-if-unhealthy` 发现没有 pid 且带这个标记时，
    会先尝试恢复启动，而不是一直拿"延迟不通"去测一个根本没跑的内核。
 2. **客户端层 `macos/src-tauri/src/power.rs`**：1s 心跳比对墙钟（睡着时 `Instant` 停走、
-   `SystemTime` 照走），跳变 ≥5s 判定刚睡醒 → 调 `proxyctl wake` → 推 `power` 事件弹
+   `SystemTime` 照走），跳变 ≥5s 判定刚睡醒 → 调 `umbra wake` → 推 `power` 事件弹
    「已从睡眠恢复」。刻意不用 NSWorkspace/IOKit：不加新依赖、不写 unsafe，也不需要 root。
 
-排查时手动跑一次 `./proxyctl wake --json`；日志体积先用 `./proxyctl log-trim --dry-run --json` 看。
+排查时手动跑一次 `./umbra wake --json`；日志体积先用 `./umbra log-trim --dry-run --json` 看。
 **注意**：自愈只让后续请求早点走新连接，不会重放睡眠期间已经失败的那批请求。
 
 ## 已知边界
@@ -343,4 +343,4 @@ DNS 查询与 dial 就整批失败（`network is unreachable` / `no route to int
 - 多播规则（`224.0.0.0/4`、`ff00::/8`）实际不命中——sing-box 不装多播路由，AirDrop/mDNS 走 en0 本来就正常。
 - TUN 只配 IPv4：本机有原生 IPv6 时，v6 流量会绕过 TUN 直连，不再有防泄漏。
 - 新插网卡 / 新 Wi-Fi 的 DNS 会回落到 DHCP，看门狗会在 2 小时内复查并重新强制。
-- 卸载要按顺序：`sudo proxyctl down`（还原 DNS）→ 再删 launchd 项。先删守护进程会让 DNS 停在死 TUN 上。
+- 卸载要按顺序：`sudo umbra down`（还原 DNS）→ 再删 launchd 项。先删守护进程会让 DNS 停在死 TUN 上。

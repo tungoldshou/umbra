@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  ProxyCtl 应用图标 · 1024 × 1024（v0.4）
+  Umbra 应用图标 · 1024 × 1024（v0.4）
   构图：石墨圆角方形（Apple macOS 图标网格：1024 画布 / 824 主体 / 圆角 185）
         + 一枚蓝色六边形描边 + 中心点，与界面里的品牌标同构。
   颜色只取 tokens.css 的 v0.4 单蓝（accent 5c98ff）；底色取 bg-deep 121316。
   没有渐变、发光、彩色投影 —— 与 v0.4「近单色 + 单蓝」一致；四周留 100px 透明边距。
 -->
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="ProxyCtl">
-  <title>ProxyCtl</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Umbra">
+  <title>Umbra</title>
   <g>
     <rect x="100" y="100" width="824" height="824" rx="185" fill="#121316" />
     <rect x="100.75" y="100.75" width="822.5" height="822.5" rx="184.25" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5" />

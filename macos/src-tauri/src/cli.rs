@@ -1,7 +1,7 @@
-//! proxyctl CLI 调用与输出解析。
+//! umbra CLI 调用与输出解析。
 //!
 //! 三层职责分开，方便测试：
-//! 1. `Cli::run` —— 直接执行原生二进制 `<root>/proxyctl`，只用 **argv 数组**
+//! 1. `Cli::run` —— 直接执行原生二进制 `<root>/umbra`，只用 **argv 数组**
 //!    （绝不过 shell），带超时、`kill_on_drop`，子进程退出码非 0 时把 stderr 包成 AppError。
 //! 2. `parse_*` —— 纯函数，输入 CLI 的 JSON（或文本），输出 dto 类型。全部有单测，
 //!    因为 CLI 的字段类型会漂（比如 sysproxy.port 是字符串、doctor.problems 是数字），
@@ -32,7 +32,7 @@ pub struct CmdOutput {
 
 #[derive(Debug, Clone)]
 pub struct Cli {
-    /// 原生可执行文件：`<root>/proxyctl`。
+    /// 原生可执行文件：`<root>/umbra`。
     pub script: PathBuf,
     pub root: PathBuf,
 }
@@ -40,11 +40,11 @@ pub struct Cli {
 impl Cli {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root: PathBuf = root.into();
-        let script = root.join("proxyctl");
+        let script = root.join("umbra");
         Self { script, root }
     }
 
-    /// 跑一条 proxyctl 子命令。`args` 是 argv（不要带引号，绝不拼 shell）。
+    /// 跑一条 umbra 子命令。`args` 是 argv（不要带引号，绝不拼 shell）。
     pub async fn run(&self, args: &[String], timeout: Duration) -> AppResult<CmdOutput> {
         let mut cmd = tokio::process::Command::new(&self.script);
         cmd.args(args)
@@ -66,7 +66,7 @@ impl Cli {
             }
             Err(_) => {
                 return Err(AppError::timeout(
-                    &format!("proxyctl {}", args.first().cloned().unwrap_or_default()),
+                    &format!("umbra {}", args.first().cloned().unwrap_or_default()),
                     timeout.as_secs(),
                 ))
             }
@@ -100,7 +100,7 @@ impl Cli {
         Err(AppError::new(
             "cli_failed",
             format!(
-                "proxyctl {} 失败（退出码 {}）：{}",
+                "umbra {} 失败（退出码 {}）：{}",
                 args.first().cloned().unwrap_or_default(),
                 out.code,
                 truncate(detail, 400)
@@ -116,7 +116,7 @@ impl Cli {
             return Err(AppError::new(
                 "cli_failed",
                 format!(
-                    "proxyctl {} 失败（退出码 {}）：{}",
+                    "umbra {} 失败（退出码 {}）：{}",
                     args.first().cloned().unwrap_or_default(),
                     out.code,
                     truncate(out.stderr.trim(), 400)
@@ -310,7 +310,7 @@ pub fn parse_status(v: &Value) -> StatusJson {
 
 /// 解析 `status --json` 的 `applied`；`null`/缺失都表示内核没在跑。
 ///
-/// 精确结构以 proxyctl 的 `applied_status()` 为准：
+/// 精确结构以 umbra 的 `applied_status()` 为准：
 /// `{at, pid, core_version, cold:[{key,label}], drift:[...], baseline}`。
 pub fn parse_applied_status(value: Option<&Value>) -> Option<AppliedStatus> {
     let obj = value?.as_object()?;
@@ -842,7 +842,7 @@ pub fn parse_update(v: &Value, current_version: &str) -> UpdateInfo {
 
 // ---------------------------------------------------------------- log --errors（文本）
 
-/// 解析 `proxyctl log --errors` 的三段文本。
+/// 解析 `umbra log --errors` 的三段文本。
 ///
 /// 真实格式（缩进有讲究）：
 /// ```text
@@ -971,8 +971,8 @@ pub fn parse_log_line(raw: &str) -> LogEntry {
             raw: clean,
         };
     }
-    // 非标准行：`--- proxyctl up 2026-10-29 02:14:14 ---` 或堆栈续行。
-    if let Some(rest) = clean.strip_prefix("--- proxyctl up ") {
+    // 非标准行：`--- umbra up 2026-10-29 02:14:14 ---` 或堆栈续行。
+    if let Some(rest) = clean.strip_prefix("--- umbra up ") {
         let ts = rest.trim_end_matches('-').trim();
         let time = ts.rsplit(' ').next().unwrap_or("").to_string();
         return LogEntry {
@@ -1000,7 +1000,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("pc-cli-native-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("proxyctl");
+        let bin = dir.join("umbra");
         // 假原生 CLI：把收到的 argv 原样打回来，证明没过 shell、没经过解释器。
         std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1036,7 +1036,7 @@ mod tests {
             .block_on(Cli::new(dir.clone()).run(&["status".into()], Duration::from_secs(5)))
             .unwrap_err();
         assert_eq!(err.code, "io");
-        assert!(err.message.contains("proxyctl"));
+        assert!(err.message.contains("umbra"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1261,7 +1261,7 @@ mod tests {
 
     #[test]
     fn log_line_handles_start_marker_and_plain_lines() {
-        let m = parse_log_line("--- proxyctl up 2026-10-29 02:14:14 ---");
+        let m = parse_log_line("--- umbra up 2026-10-29 02:14:14 ---");
         assert_eq!(m.ts, "02:14:14");
         assert_eq!(m.level, "INFO");
         let p = parse_log_line("    at foo.bar (x.py:1)");

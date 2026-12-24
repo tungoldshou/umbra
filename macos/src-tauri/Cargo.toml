@@ -1,13 +1,13 @@
 [package]
-name = "proxyctl-mac"
+name = "umbra-mac"
 version = "0.1.0"
-description = "ProxyCtl for Mac - a native client for proxyctl"
+description = "Umbra for Mac - private tunnel guardian"
 authors = ["zc"]
 edition = "2021"
 rust-version = "1.77"
 
 [lib]
-name = "proxyctl_mac_lib"
+name = "umbra_mac_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

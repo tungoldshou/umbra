@@ -1,0 +1,22 @@
+# umbra 开机自救：TUN 没跑却把 DNS 指过去时把 DNS 还原（对应 com.zc.umbra.repair.plist）
+#
+# 这是一次性任务，没有配套 .timer —— 由 WantedBy=default.target 在登录后跑一次。
+# 模板占位符：__ROOT__
+[Unit]
+Description=umbra 开机自救（还原被 TUN 带偏的 DNS）
+Documentation=file://__ROOT__/README.md
+After=default.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__ROOT__
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+ExecStartPre=/bin/mkdir -p __ROOT__/runtime
+ExecStart=__ROOT__/umbra repair
+SyslogIdentifier=umbra-repair
+TimeoutStartSec=2min
+# 一次性：跑完就退。失败也不重启（repair 本身会写日志，systemd 反复拉起没意义）
+RemainAfterExit=false
+
+[Install]
+WantedBy=default.target
