@@ -9,7 +9,7 @@ macOS / Linux 上的自建轻量代理客户端：**全 Rust 原生单二进制*
 原 `helperd.py`、`watchdog.py`、`monitor-vps.py`、`subcmd.py`、`urilib.py`、`ai_tools.py`、`mcp_server.py`
 全部合并进单一 Rust 可执行文件 `umbra`，运行时不再需要 Python 解释器或第三方 Python 包。
 
-- 版本：0.4.0（`./umbra -V`）
+- 版本：0.4.1（`./umbra -V`）
 - 本机路径：`~/Projects/umbra`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移，2026-12-24 由 `~/Projects/proxyctl` 改名）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -304,6 +304,11 @@ plutil -lint launchd/*.plist     # macOS plist 模板语法检查
 ## 更新记录
 
 > 说明：以下 0.3.6 及更早条目中的 `.py` 文件名是迁移前 Python 实现的历史名称；现已全部合并进单一 Rust 原生二进制 `umbra`，发布包与运行时不再包含任何 Python 文件。
+
+### 0.4.1（2026-12-24）
+
+- **修复默认更新源与安装地址**：仓库更名为 `tungoldshou/umbra`，`umbra update` 默认源、`get.sh`
+  与相关测试夹具由不存在的 `github.com/zc/umbra` 改为 `github.com/tungoldshou/umbra`。
 
 ### 0.4.0（2026-12-24）
 

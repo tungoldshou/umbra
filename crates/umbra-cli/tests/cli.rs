@@ -179,10 +179,10 @@ fn version_prints_exact_string() {
     let sb = Sandbox::new();
     let (code, stdout, _) = sb.run(&["--version"]);
     assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "umbra 0.4.0");
+    assert_eq!(stdout.trim(), "umbra 0.4.1");
     let (code, stdout, _) = sb.run(&["-V"]);
     assert_eq!(code, 0);
-    assert_eq!(stdout.trim(), "umbra 0.4.0");
+    assert_eq!(stdout.trim(), "umbra 0.4.1");
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn status_json_when_stopped() {
     let sb = Sandbox::new();
     let (code, v) = sb.run_json(&["status", "--json"]);
     assert_eq!(code, 0);
-    assert_eq!(v["version"], "0.4.0");
+    assert_eq!(v["version"], "0.4.1");
     assert_eq!(v["running"], false);
     assert!(v["pid"].is_null());
     assert_eq!(v["port"], 10808);
@@ -661,7 +661,7 @@ fn snapshot_create_list_verify() {
     let (code, v) = sb.run_json(&["snapshot", "create", "--json"]);
     assert_eq!(code, 0);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["version"], "0.4.0");
+    assert_eq!(v["version"], "0.4.1");
     let snap_path = v["path"].as_str().unwrap().to_string();
     assert!(Path::new(&snap_path).exists());
 

@@ -22,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 use tar::Archive;
 
-pub const DEFAULT_UPDATE_SOURCE: &str = "https://github.com/zc/umbra/releases/latest/download";
+pub const DEFAULT_UPDATE_SOURCE: &str = "https://github.com/tungoldshou/umbra/releases/latest/download";
 const PROTECTED_PREFIXES: &[&str] = &["nodes.json", "subs.json", "runtime", "backups"];
 
 #[derive(Debug, Clone, Default)]

@@ -2,7 +2,7 @@
 # umbra 引导安装脚本：下载发布包 → 校验 SHA256 → 解压 → 交给包内 install.sh。
 #
 # 用法：
-#   curl -fsSL https://raw.githubusercontent.com/zc/umbra/main/get.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/tungoldshou/umbra/main/get.sh | bash
 #   curl -fsSL .../get.sh | bash -s -- --version 0.3.0 --prefix /opt/umbra
 #
 # 选项：
@@ -23,7 +23,7 @@
 # 兼容 macOS 自带的 bash 3.2。
 set -euo pipefail
 
-DEFAULT_BASE_URL="https://github.com/zc/umbra/releases/latest/download"
+DEFAULT_BASE_URL="https://github.com/tungoldshou/umbra/releases/latest/download"
 BASE_URL="${UMBRA_BASE_URL:-$DEFAULT_BASE_URL}"
 ALLOW_UNSIGNED="${UMBRA_ALLOW_UNSIGNED:-0}"
 PKG="umbra"
@@ -35,7 +35,7 @@ usage() {
 umbra 引导安装脚本：下载发布包 -> 校验 SHA256 -> 解压 -> 交给包内 install.sh
 
 用法：
-  curl -fsSL https://raw.githubusercontent.com/zc/umbra/main/get.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/tungoldshou/umbra/main/get.sh | bash
   curl -fsSL .../get.sh | bash -s -- --version 0.3.0 --prefix /opt/umbra
 
 选项：
