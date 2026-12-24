@@ -127,6 +127,8 @@ case "$CMD" in
         echo "  $name: 未安装"
       elif grep -q "__ROOT__" "$dst"; then
         echo "  $name: 已安装，但占位符没替换干净（重跑 install）"
+      elif ! grep -q "__ROOT__" "$src"; then
+        echo "  $name: 已安装"
       elif grep -q "$ROOT" "$dst"; then
         echo "  $name: 已安装，路径匹配当前目录"
       else
