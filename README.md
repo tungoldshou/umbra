@@ -19,11 +19,11 @@ macOS / Linux 上的自建轻量代理客户端：**全 Rust 原生单二进制*
 
 ```bash
 # 方式一：curl | bash（从发布源拉最新版）
-curl -fsSL https://example.com/umbra/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/tungoldshou/umbra/main/get.sh | bash
 
 # 方式二：下载发布包，本地安装
-curl -fsSLO https://example.com/umbra/umbra-0.3.0-darwin-arm64.tar.gz
-tar xzf umbra-0.3.0-darwin-arm64.tar.gz && cd umbra-0.3.0-darwin-arm64
+curl -fsSLO https://github.com/tungoldshou/umbra/releases/download/v0.4.1/umbra-0.4.1-darwin-arm64.tar.gz
+tar xzf umbra-0.4.1-darwin-arm64.tar.gz && cd umbra-0.4.1-darwin-arm64
 bash install.sh                    # 默认装到 ~/.umbra
 bash install.sh --system           # 系统级：/opt/umbra + /usr/local/bin（需 root）
 bash install.sh --dry-run          # 只看会做什么，不写文件
