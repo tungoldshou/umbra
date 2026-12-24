@@ -9,7 +9,7 @@ macOS / Linux 上的自建轻量代理客户端：**全 Rust 原生单二进制*
 原 `helperd.py`、`watchdog.py`、`monitor-vps.py`、`subcmd.py`、`urilib.py`、`ai_tools.py`、`mcp_server.py`
 全部合并进单一 Rust 可执行文件 `umbra`，运行时不再需要 Python 解释器或第三方 Python 包。
 
-- 版本：0.4.1（`./umbra -V`）
+- 版本：0.4.2（`./umbra -V`）
 - 本机路径：`~/Projects/umbra`（2026-10-22 从 `~/Projects/test/proxyctl` 迁移，2026-12-24 由 `~/Projects/proxyctl` 改名）
 - 设计文档：[TUN.md](TUN.md)
 
@@ -22,8 +22,8 @@ macOS / Linux 上的自建轻量代理客户端：**全 Rust 原生单二进制*
 curl -fsSL https://raw.githubusercontent.com/tungoldshou/umbra/main/get.sh | bash
 
 # 方式二：下载发布包，本地安装
-curl -fsSLO https://github.com/tungoldshou/umbra/releases/download/v0.4.1/umbra-0.4.1-darwin-arm64.tar.gz
-tar xzf umbra-0.4.1-darwin-arm64.tar.gz && cd umbra-0.4.1-darwin-arm64
+curl -fsSLO https://github.com/tungoldshou/umbra/releases/download/v0.4.2/umbra-0.4.2-darwin-arm64.tar.gz
+tar xzf umbra-0.4.2-darwin-arm64.tar.gz && cd umbra-0.4.2-darwin-arm64
 bash install.sh                    # 默认装到 ~/.umbra
 bash install.sh --system           # 系统级：/opt/umbra + /usr/local/bin（需 root）
 bash install.sh --dry-run          # 只看会做什么，不写文件
@@ -304,6 +304,11 @@ plutil -lint launchd/*.plist     # macOS plist 模板语法检查
 ## 更新记录
 
 > 说明：以下 0.3.6 及更早条目中的 `.py` 文件名是迁移前 Python 实现的历史名称；现已全部合并进单一 Rust 原生二进制 `umbra`，发布包与运行时不再包含任何 Python 文件。
+
+### 0.4.2（2026-12-24）
+
+- **清理公开历史**：重写 git 历史，把测试夹具与 mock 中的 VPS IP 替换为文档保留地址 `203.0.113.10`。
+- **修复 systemd 任务状态**：`systemd/install.sh status` 不再误报不含 `__ROOT__` 占位符的 timer 路径不匹配。
 
 ### 0.4.1（2026-12-24）
 
