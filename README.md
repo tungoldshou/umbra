@@ -274,8 +274,8 @@ bash launchd/install.sh uninstall # 全部卸载
 
 `umbra watchdog` 的自动恢复范围：内核没跑时自动拉起（非 TUN 直接 `up`；TUN 优先走特权助手，失败退
 `sudo -n up --tun`），非 TUN 下检测到系统代理被关闭时自动重新打开，TUN 下系统 DNS 未全部指向 TUN 时自动纠回。
-节点首次探测失败后会快速复核 3 轮，确认故障才切换（优先主用 hy2，尊重手动切换偏好并在恢复后切回）；
-到期订阅自动本地更新，成功不弹通知，失败才告警。
+节点首次探测失败后会快速复核 3 轮，确认故障才切换（优先偏好节点与主用 hy2，尊重手动切换偏好并在恢复后切回）；
+节点正常时自动更新到期订阅，成功不弹通知，失败才告警。
 
 日志：`runtime/launchd-*.log`、`runtime/watchdog.log`、`runtime/monitor.log`；
 `stats` 采样输出在 `/tmp/umbra-stats.log`，`repair` 的输出在 `/tmp/umbra-repair.log`。
