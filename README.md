@@ -144,7 +144,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `umbra snapshot [list\|create\|verify\|restore]` | 程序本体快照（升级/回滚用）；`restore` 不带参数回滚到最新一份 |
 | `umbra update [--check\|--auto]` | 检查/安装新版本：校验 sha256 + MANIFEST，升级前自动快照，健康检查失败自动回滚 |
 | `umbra sub add/update/list` | 订阅管理（拉取→去重→实测→排序） |
-| `umbra watchdog` | 内置看门狗：当前节点挂了自动切换，全挂则告警（launchd/systemd 定时调用） |
+| `umbra watchdog` | 内置看门狗：内核/系统代理/DNS 自愈、节点故障切换、到期订阅自动更新；全挂则告警（launchd/systemd 定时调用） |
 | `umbra monitor-vps [--speed] [--quiet]` | 内置 VPS 流量/服务健康/线路延迟巡检（`--speed` 额外测速） |
 | `umbra helper [install\|uninstall\|status\|serve --root]` | 特权助手管理（macOS root LaunchDaemon / 本机免密操作） |
 | `umbra mcp` | 以 MCP stdio server 方式启动 AI 工具接口 |
@@ -266,11 +266,16 @@ bash launchd/install.sh uninstall # 全部卸载
 | Label | 频率 | 作用 |
 | --- | --- | --- |
 | `com.zc.umbra.repair` | 登录时 | DNS 自救：TUN 没跑却把 DNS 指向 TUN 时自动还原 |
-| `com.zc.umbra.watchdog` | 每 2 小时 + 登录 | 当前节点挂了自动切换；全挂则告警 |
+| `com.zc.umbra.watchdog` | 每 2 小时 + 登录 | 自愈：内核未运行自动拉起、系统代理/TUN DNS 自动纠正、节点故障切换、到期订阅更新；全挂则告警 |
 | `com.zc.umbra.monitor` | 每小时 | VPS 流量/服务健康/线路延迟巡检 |
 | `com.zc.umbra.monitor-speed` | 每周一 05:10 | 额外做一次 10MB 测速（消耗流量） |
 | `com.zc.umbra.stats` | 每 5 分钟 | 采样流量与连接历史（`umbra stats --sample`） |
 | `com.zc.umbra.update` | 每日 | 自动检查并安装更新（`umbra update --auto`，失败自动回滚） |
+
+`umbra watchdog` 的自动恢复范围：内核没跑时自动拉起（非 TUN 直接 `up`；TUN 优先走特权助手，失败退
+`sudo -n up --tun`），非 TUN 下检测到系统代理被关闭时自动重新打开，TUN 下系统 DNS 未全部指向 TUN 时自动纠回。
+节点首次探测失败后会快速复核 3 轮，确认故障才切换（优先偏好节点与主用 hy2，尊重手动切换偏好并在恢复后切回）；
+节点正常时自动更新到期订阅，成功不弹通知，失败才告警。
 
 日志：`runtime/launchd-*.log`、`runtime/watchdog.log`、`runtime/monitor.log`；
 `stats` 采样输出在 `/tmp/umbra-stats.log`，`repair` 的输出在 `/tmp/umbra-repair.log`。

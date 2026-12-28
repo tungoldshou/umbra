@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# 安装 / 重装 / 卸载 umbra 的 launchd 守护任务。
+# 安装 / 重装 / 卸载 umbra 的 launchd 常驻维护任务（不含 autostart / helper）。
+# com.zc.umbra.autostart 由 `umbra agent install` 管理；com.zc.umbra.helper 是 root
+# LaunchDaemon，由 `sudo umbra helper install` 管理。
 #
 # 用法：
-#   bash launchd/install.sh            # 渲染并加载全部任务（可重复执行）
+#   bash launchd/install.sh            # 渲染并加载常驻维护任务（不含 autostart / helper，可重复执行）
 #   bash launchd/install.sh status     # 查看加载状态与路径是否匹配当前仓库
-#   bash launchd/install.sh uninstall  # 全部卸载并删除生成的 plist
+#   bash launchd/install.sh uninstall  # 卸载本脚本管理的任务并删除生成的 plist
 #
 # 说明：launchd/ 下的 *.plist 是模板，__ROOT__ 是唯一的占位符；本脚本按仓库实际位置渲染到
 # ~/Library/LaunchAgents 再加载。仓库搬家后重跑一次即可，不要手改 ~/Library 里的副本。
