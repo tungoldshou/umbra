@@ -133,7 +133,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `umbra stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
 | `umbra explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
 | `umbra allow [--ai] / deny <域名>` | 一键让域名走代理 / AI 专用分组 / 直连（名单互斥；**立刻热生效，不用重启内核也不需要 root**；`--restart` 才重启） |
-| `umbra route [--kind proxy\|direct\|ai\|all] [list\|rm\|clear]` | 查看 / 清理显式分流名单（默认 `all`；清 AI 名单用 `--kind ai`，注意 `route clear --kind all` 当前只清 `proxy_domains` + `direct_domains`，不含 `ai_domains`） |
+| `umbra route [--kind proxy\|direct\|ai\|all] [list\|rm\|clear]` | 查看 / 清理显式分流名单（默认 `all`；`rm` / `clear` 的 `all` 都包含 `proxy_domains` + `direct_domains` + `ai_domains`，只清 AI 名单用 `--kind ai`） |
 | `umbra process [list\|allow\|deny\|rm\|clear] [--kind proxy\|direct\|all]` | 按进程名（可执行文件名）设直连 / 强制代理（互斥；热生效；需 TUN 识别进程） |
 | `umbra agent install` | 开机自启（与 `launchd/` 模板同一套机制；TUN 模式需 root，不会静默降级） |
 | `umbra rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出）；内核在跑时文件换掉即被 fswatch 换载，会报「已换载（没重启）」 |
@@ -257,11 +257,12 @@ TUN.md                  TUN / DNS 接管的设计与踩坑记录
 ```bash
 bash launchd/install.sh            # 安装 / 重装常驻维护任务（不含 autostart / helper）
 bash launchd/install.sh status    # 查看加载状态、路径是否匹配当前仓库
-bash launchd/install.sh uninstall # 全部卸载
+bash launchd/install.sh uninstall # 只卸载本脚本管理的常驻维护任务（不含 autostart / helper）
 ```
 
-`launchd/install.sh` 安装 / 重装的常驻维护任务不含 `com.zc.umbra.autostart`（开机自启用
-`umbra agent install`）与 `com.zc.umbra.helper`（root LaunchDaemon，用 `sudo umbra helper install`）。
+`launchd/install.sh` 只管理 6 个常驻维护任务，不含 `com.zc.umbra.autostart`（开机自启用
+`umbra agent install` / `umbra agent uninstall`）与 `com.zc.umbra.helper`（root LaunchDaemon，用
+`sudo umbra helper install` / `sudo umbra helper uninstall`）；装了这两项时需另跑对应命令。
 
 | Label | 频率 | 作用 |
 | --- | --- | --- |
@@ -274,7 +275,9 @@ bash launchd/install.sh uninstall # 全部卸载
 
 `umbra watchdog` 的自动恢复范围：内核没跑时自动拉起（非 TUN 直接 `up`；TUN 优先走特权助手，失败退
 `sudo -n up --tun`），非 TUN 下检测到系统代理被关闭时自动重新打开，TUN 下系统 DNS 未全部指向 TUN 时自动纠回。
-节点首次探测失败后会快速复核 3 轮，确认故障才切换（优先偏好节点与主用 hy2，尊重手动切换偏好并在恢复后切回）；
+节点首次探测失败后会快速复核 3 轮，3 轮全部失败才确认故障并切换（优先偏好节点与主用 hy2）。
+自动故障切换离开偏好节点后会保留原偏好并记录待切回，后续任意一次巡检（包括默认 2 小时周期，冷却期外）发现偏好节点恢复健康即切回；
+偏好仍不可用或不在节点列表时继续使用当前备用节点且不覆盖偏好；手动 `umbra switch` 会更新偏好并清除待切回，不会被旧偏好切回。
 节点正常时自动更新到期订阅，成功不弹通知，失败才告警。
 
 日志：`runtime/launchd-*.log`、`runtime/watchdog.log`、`runtime/monitor.log`；
@@ -324,7 +327,7 @@ plutil -lint launchd/*.plist     # macOS plist 模板语法检查
 
 1. 整体移动目录（同一磁盘内 `mv`，不会打断正在运行的内核）。
 2. `./umbra gen`：重新生成 `runtime/config.json`，把规则集/cache 的绝对路径刷新到新位置。
-3. `bash launchd/install.sh`：按新路径重渲染并重载全部守护任务。
+3. `bash launchd/install.sh`：按新路径重渲染并重载本脚本管理的常驻维护任务（如装了开机自启 / 特权助手，另跑 `umbra agent install` / `sudo umbra helper install`）。
 4. 可选：`sudo ./umbra down && sudo ./umbra up --tun`，让内核进程的启动参数也指向新路径。
 5. `./umbra status && ./umbra doctor` 验证；`bash launchd/install.sh status` 确认路径匹配。
 

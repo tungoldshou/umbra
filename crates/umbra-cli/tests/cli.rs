@@ -394,7 +394,7 @@ fn allow_deny_route_process_flow() {
         .iter()
         .any(|d| d == "example.com"));
 
-    // route clear --kind all 只清 proxy+direct，保留 ai
+    // route clear --kind all 与 rm 的 all 一致：清 proxy+direct+ai
     let (code, v) = sb.run_json(&["route", "clear", "--kind", "all", "--no-gen", "--json"]);
     assert_eq!(code, 0);
     assert_eq!(v["action"], "clear");
@@ -405,13 +405,16 @@ fn allow_deny_route_process_flow() {
         .map(|x| x.as_str().unwrap().to_string())
         .collect();
     assert!(removed.contains(&"googleapis.cn".to_string()));
-    assert!(!removed.contains(&"api.openai.com".to_string()));
+    assert!(removed.contains(&"gstatic.com".to_string()));
+    assert!(removed.contains(&"api.openai.com".to_string()));
     let cfg = read_nodes(sb.root());
-    assert!(cfg["client"]["ai_domains"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d == "api.openai.com"));
+    for key in ["proxy_domains", "direct_domains", "ai_domains"] {
+        assert!(
+            cfg["client"][key].as_array().map(|a| a.is_empty()).unwrap_or(true),
+            "{key} 应已清空：{}",
+            cfg["client"][key]
+        );
+    }
 
     // 再次 clear：空名单
     let (code, v) = sb.run_json(&["route", "clear", "--kind", "all", "--no-gen", "--json"]);
