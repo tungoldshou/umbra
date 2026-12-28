@@ -272,7 +272,7 @@ v1 的 20 / 26px 不再出现；任何「卡片套卡片」的圆角叠加都是
 
 | 区 | 内容 |
 |---|---|
-| 页头 | desc `强制代理 N · 强制直连 N · AI 专用 N · 进程 N`；动作 **更新规则集**（ghost sm）+ 刷新 IconButton |
+| 页头 | desc `强制代理 N · 强制直连 N · AI 专用 N · 进程 N`；动作两个带文字常规 `btn` 按钮：「更新规则集」（Download 图标，更新中显示「更新中…」并禁用）+「刷新」（RefreshCw 图标，加载中禁用） |
 | 探测卡 | 标题「域名分流探测」，subtitle「同时展示 DNS 分流、解析 IP 与路由命中」，`card-hd-action` 三个 chip（代理 / 直连 / AI）；工具条：输入（域名或 URL，如 `https://api.openai.com/v1`，Enter 即探测）+ **探测**（primary）；结果留最近 5 条，重复域名置顶 |
 | 探测表 | 26% / 22% / 36% / 16%：域名（mono）· DNS / 解析（`server · 首个 IP`，title 给全部 IP 或原因）· 命中规则（`#index` + reason + `→ outbound`；未命中「未命中 · 走默认 final」）· 结论 pill（`已拦截` danger / `AI 分组` accent / `走代理` accent / `直连` 中性 / `默认代理` muted） |
 | AI 顾问卡 | 标题「AI 智能分流顾问」；subtitle 默认「分析当前活动连接与日志报错，发现误绕海外的国内/CDN 域名与 AI 服务」，分析后显示「已分析 N 条活动连接（M 条落入默认 final）」+ `· LLM 增强`（用 LLM 时）；动作「分析当前流量」+「LLM 深度分析」；诊断逐条 + 建议列表（域名 + confidence chip + `N 条连接` + reason + 操作按钮「加直连」/「加 AI 组」/「加代理」，采纳后变「已采纳」并禁用） |

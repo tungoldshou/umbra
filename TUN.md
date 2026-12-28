@@ -64,7 +64,7 @@ umbra apply             # 应用配置：能热的真热（名单/规则集/切�
 ## DNS 层屏蔽 AAAA（2026-10-22 18:20 加）
 
 ```jsonc
-{"action": "predefined", "rcode": "NOERROR", "query_type": [28]}   # 28 = AAAA
+{"action": "predefined", "rcode": "NOERROR", "query_type": [28]}   // 28 = AAAA
 ```
 
 TUN 模式下节点（VPS）**没有 IPv6 出口**。浏览器拿到 AAAA 记录后会优先连 IPv6，
@@ -105,15 +105,15 @@ TUN 里的 `ip_version: 6 → reject` 会把它打回，微信图片就加载失
 回 `NOTIMP`、TUN + `block_ipv6` 时 AAAA 回 `NOERROR` 空应答，以及 Clash `Direct` / `Global` 模式分支）：
 
 ```jsonc
-{"server": "remote", "domain": [...], "domain_suffix": [...]}   # proxy_domains 强制远程（pc-proxy-domains）
-{"server": "direct", "domain": [...], "domain_suffix": [...]}   # direct_domains 强制国内（pc-direct-domains）
-{"server": "remote", "rule_set": ["pc-ai-domains"]}             # AI 专用域名 → 远程 DNS
-{"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}  # 广告
-{"server": "direct", "rule_set": ["geosite-private"]}           # 私网/局域网域名 → 直连
-{"server": "remote", "rule_set": ["geosite-gfw"]}               # 被墙域名 → 远程 DNS
-{"server": "remote", "domain": [...], "domain_suffix": [...]}   # Apple 排除域名（apple_cn_direct 时）
-{"server": "direct", "domain": [...], "domain_suffix": [...]}   # Apple/iCloud 国内 CDN（apple_cn_direct 时）
-{"server": "direct", "rule_set": ["geosite-cn"]}                # 国内域名 → 国内 DNS
+{"server": "remote", "domain": [...], "domain_suffix": [...]}   // proxy_domains 强制远程（pc-proxy-domains）
+{"server": "direct", "domain": [...], "domain_suffix": [...]}   // direct_domains 强制国内（pc-direct-domains）
+{"server": "remote", "rule_set": ["pc-ai-domains"]}             // AI 专用域名 → 远程 DNS
+{"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}  // 广告
+{"server": "direct", "rule_set": ["geosite-private"]}           // 私网/局域网域名 → 直连
+{"server": "remote", "rule_set": ["geosite-gfw"]}               // 被墙域名 → 远程 DNS
+{"server": "remote", "domain": [...], "domain_suffix": [...]}   // Apple 排除域名（apple_cn_direct 时）
+{"server": "direct", "domain": [...], "domain_suffix": [...]}   // Apple/iCloud 国内 CDN（apple_cn_direct 时）
+{"server": "direct", "rule_set": ["geosite-cn"]}                // 国内域名 → 国内 DNS
 ```
 
 路由层（`build_rules()`）与之一致：
@@ -150,9 +150,9 @@ gfw 优先后这批域名改走代理。实测都能连上（部分站点本身�
 `client.ad_block`（默认 `true`）开启后，`geosite-category-ads-all` 规则集同时挂到 DNS 和路由两层：
 
 ```jsonc
-# render_dns()：显式名单与 AI 组之后、geosite-private/gfw 之前
+// render_dns()：显式名单与 AI 组之后、geosite-private/gfw 之前
 {"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}
-# render_config() 路由：进程与显式域名名单（含 AI 组）之后、block_quic 之前
+// render_config() 路由：进程与显式域名名单（含 AI 组）之后、block_quic 之前
 {"action": "reject", "rule_set": ["geosite-category-ads-all"]}
 ```
 
@@ -189,7 +189,7 @@ sudo ./umbra up --tun    # TUN 模式重启内核后才生效（会短暂断网�
 ## 为什么规则顺序不能乱
 
 ```jsonc
-{"ip_version": 6, "action": "reject"}     # 必须在 geoip-cn / geosite-cn 之前
+{"ip_version": 6, "action": "reject"}     // 必须在 geoip-cn / geosite-cn 之前
 ```
 
 TUN 现在只配 v4，正常情况下 v6 包进不了 utun9；这条规则留作兜底。万一某个版本/平台仍装了
@@ -215,8 +215,8 @@ proxy_domains 走远程）、广告拦截（规则集加载、NXDOMAIN/reject �
 ## hijack-dns 只收 53 端口（2026-10-23 修）
 
 ```jsonc
-{"network": ["udp"], "port": [5353, 5355], "outbound": "direct"}   # mDNS / LLMNR 先直连
-{"protocol": ["dns"], "port": [53], "action": "hijack-dns"}        # 只劫持真正的 DNS 端口
+{"network": ["udp"], "port": [5353, 5355], "outbound": "direct"}   // mDNS / LLMNR 先直连
+{"protocol": ["dns"], "port": [53], "action": "hijack-dns"}        // 只劫持真正的 DNS 端口
 ```
 
 **症状**：日志里成串出现

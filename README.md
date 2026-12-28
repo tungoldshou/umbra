@@ -133,7 +133,7 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `umbra stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
 | `umbra explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
 | `umbra allow [--ai] / deny <域名>` | 一键让域名走代理 / AI 专用分组 / 直连（名单互斥；**立刻热生效，不用重启内核也不需要 root**；`--restart` 才重启） |
-| `umbra route [--kind proxy\|direct\|ai\|all] [list\|rm\|clear]` | 查看 / 清理显式分流名单（默认 `all`；只操作 AI 名单用 `--kind ai`） |
+| `umbra route [--kind proxy\|direct\|ai\|all] [list\|rm\|clear]` | 查看 / 清理显式分流名单（默认 `all`；清 AI 名单用 `--kind ai`，注意 `route clear --kind all` 当前只清 `proxy_domains` + `direct_domains`，不含 `ai_domains`） |
 | `umbra process [list\|allow\|deny\|rm\|clear] [--kind proxy\|direct\|all]` | 按进程名（可执行文件名）设直连 / 强制代理（互斥；热生效；需 TUN 识别进程） |
 | `umbra agent install` | 开机自启（与 `launchd/` 模板同一套机制；TUN 模式需 root，不会静默降级） |
 | `umbra rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出）；内核在跑时文件换掉即被 fswatch 换载，会报「已换载（没重启）」 |
