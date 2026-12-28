@@ -2,8 +2,9 @@
 //!
 //! * 内核未运行 → 非 TUN 直接 `up`；TUN 优先走特权助手（免密），再退 `sudo -n up --tun`；
 //! * 非 TUN 模式下系统代理被关闭 → 自动重新打开；TUN 下 DNS 未指向 TUN → 自动纠回；
-//! * 当前节点快速 3 次复核多数失败才判定故障，避免网络抖动误切；
-//! * 尊重用户手动切换的偏好（写入 `runtime/autopilot.json`），故障恢复后自动切回偏好节点；
+//! * 当前节点快速复核 3 轮全部失败才判定故障，避免网络抖动误切；
+//! * 尊重用户手动切换的偏好（写入 `runtime/autopilot.json`）；自动故障切换离开偏好后，
+//!   后续巡检发现偏好节点恢复健康即切回；
 //! * 故障切换时优先非 backup 的 hy2，再非 backup，最后 backup；切后真实流量验证，全挂切回原节点；
 //! * 自动切换有冷却时间防来回横跳；检测到期订阅 → 本地自动更新（成功不弹通知）。
 
@@ -440,6 +441,8 @@ fn sleep_millis(ms: u64) {
 pub struct AutopilotState {
     pub preferred: Option<String>,
     pub last_switch_ts: f64,
+    /// 自动故障切换离开偏好节点后置位；切回成功、回到偏好或手动切换后清除。
+    pub pending_switch_back: bool,
 }
 
 fn state_path(paths: &Paths) -> std::path::PathBuf {
@@ -467,6 +470,10 @@ pub fn load_state(paths: &Paths) -> AutopilotState {
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         last_switch_ts: v.get("last_switch_ts").and_then(Value::as_f64).unwrap_or(0.0),
+        pending_switch_back: v
+            .get("pending_switch_back")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     }
 }
 
@@ -474,22 +481,112 @@ pub fn save_state(paths: &Paths, st: &AutopilotState) {
     let v = json!({
         "preferred": st.preferred,
         "last_switch_ts": st.last_switch_ts,
+        "pending_switch_back": st.pending_switch_back,
     });
     if let Ok(bytes) = serde_json::to_vec(&v) {
         let _ = secure_write(&state_path(paths), &bytes);
     }
 }
 
-/// 手动 `umbra switch` 后记录偏好，清掉自动切换时间戳，避免看门狗把节点切回旧偏好。
+/// 手动 `umbra switch` 后记录偏好，清掉自动切换时间戳与待切回标记，避免看门狗把节点切回旧偏好。
 pub fn record_manual_preference(paths: &Paths, node: &str) {
     let mut st = load_state(paths);
     st.preferred = Some(node.to_string());
     st.last_switch_ts = 0.0;
+    st.pending_switch_back = false;
     save_state(paths, &st);
 }
 
 fn in_cooldown(st: &AutopilotState, now: f64) -> bool {
     st.last_switch_ts > 0.0 && now - st.last_switch_ts < SWITCH_COOLDOWN_SECS as f64
+}
+
+/// 自动切换后的状态记账：保留原偏好；若当前节点不是偏好节点则置待切回标记。
+fn mark_auto_switch(
+    st: &mut AutopilotState,
+    pref_before: Option<String>,
+    current: Option<&str>,
+    now: f64,
+) {
+    st.preferred = pref_before;
+    st.last_switch_ts = now;
+    st.pending_switch_back = st.preferred.is_some() && st.preferred.as_deref() != current;
+}
+
+/// 当前节点健康时的状态处理结果（便于单测真实时间逻辑）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HealthyAction {
+    Noop,
+    LearnedPreferred(String),
+    ClearedPending,
+    KeptBackup,
+    SkippedCooldown(String),
+    PreferredUnavailable(String),
+    DryRunSwitchBack { node: String, delay: i64 },
+    SwitchedBack { node: String, delay: i64 },
+    SwitchBackFailed { node: String, error: String },
+}
+
+/// 当前节点健康时处理自动切回与偏好学习。
+///
+/// * 自动故障切换留下待切回标记后，只要偏好节点恢复健康（无论过了多久、是否已超过冷却），
+///   下一次巡检就切回偏好并清除标记；待切回期间偏好仍不可用或不在列表时保持备用节点与原偏好，
+///   以便节点恢复（重新启用或改回原名）后继续切回。
+/// * 手动切换（`record_manual_preference`）会更新偏好并清除待切回标记，因此不会被旧偏好切回。
+/// * 无待切回标记时延续基线行为：偏好为空、失效或与当前节点不同（如 `up --node` /
+///   `apply --node` 换节点）时把偏好学习为当前 active，避免永久保留已删除/禁用节点的失效偏好。
+fn handle_healthy_state(
+    st: &mut AutopilotState,
+    active: Option<&str>,
+    pref_valid: bool,
+    now: f64,
+    dry_run: bool,
+    probe: impl Fn(&str) -> Option<i64>,
+    switch_fn: impl Fn(&str) -> (bool, String),
+) -> HealthyAction {
+    if st.pending_switch_back {
+        let Some(pname) = st.preferred.clone() else {
+            st.pending_switch_back = false;
+            return HealthyAction::ClearedPending;
+        };
+        if active == Some(pname.as_str()) {
+            st.pending_switch_back = false;
+            return HealthyAction::ClearedPending;
+        }
+        if !pref_valid {
+            return HealthyAction::KeptBackup;
+        }
+        if in_cooldown(st, now) {
+            return HealthyAction::SkippedCooldown(pname);
+        }
+        let Some(delay) = probe(&pname) else {
+            return HealthyAction::PreferredUnavailable(pname);
+        };
+        if dry_run {
+            return HealthyAction::DryRunSwitchBack { node: pname, delay };
+        }
+        let (good, out) = switch_fn(&pname);
+        if good {
+            st.last_switch_ts = now;
+            st.pending_switch_back = false;
+            HealthyAction::SwitchedBack { node: pname, delay }
+        } else {
+            HealthyAction::SwitchBackFailed {
+                node: pname,
+                error: out,
+            }
+        }
+    } else if !pref_valid || st.preferred.as_deref() != active {
+        if let Some(a) = active {
+            st.preferred = Some(a.to_string());
+            HealthyAction::LearnedPreferred(a.to_string())
+        } else {
+            st.preferred = None;
+            HealthyAction::Noop
+        }
+    } else {
+        HealthyAction::Noop
+    }
 }
 
 fn node_priority(n: &Value) -> (u8, u8) {
@@ -537,21 +634,24 @@ pub fn recovery_order(
     list.into_iter().map(|n| node_name(&n)).collect()
 }
 
-/// 快速复核 3 轮（每轮间隔 2 秒）：≥2 轮失败才判定真故障，避免瞬时抖动误切。
-fn confirm_failure(paths: &Paths) -> bool {
+/// 快速复核 3 轮（每轮间隔 2 秒）：3 轮全部失败才判定真故障，任一轮成功即判定为瞬时抖动。
+fn confirm_failure_with(mut probe: impl FnMut() -> bool, mut sleep: impl FnMut()) -> bool {
     let mut fails = 0;
     for i in 0..CONFIRM_FAIL_ROUNDS {
-        let (ok, _) = health_with(paths, 1, 6);
-        if !ok {
+        if !probe() {
             fails += 1;
         } else {
             return false;
         }
         if i + 1 < CONFIRM_FAIL_ROUNDS {
-            sleep_secs(2);
+            sleep();
         }
     }
-    fails * 2 >= CONFIRM_FAIL_ROUNDS
+    fails == CONFIRM_FAIL_ROUNDS
+}
+
+fn confirm_failure(paths: &Paths) -> bool {
+    confirm_failure_with(|| health_with(paths, 1, 6).0, || sleep_secs(2))
 }
 
 /// 拉起内核：非 TUN 走 `up`；TUN 优先 helperd（免密），再退 `sudo -n`。
@@ -667,40 +767,49 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
     let now = now_secs();
 
     if ok {
-        // 当前已在偏好节点 → 若 preferred 为空则补齐并结束；不在偏好节点时，若近期发生过自动切换，
-        // 说明正在临时备用上，尝试切回偏好；若近期无自动切换且用户手动切到了别处，则尊重并更新 preferred。
         let pref_valid = st
             .preferred
             .as_ref()
             .map(|p| nodes.iter().any(|n| node_name(n) == *p))
             .unwrap_or(false);
-        let recent_auto = now - st.last_switch_ts < 3600.0;
-
-        if pref_valid && st.preferred.as_deref() != active.as_deref() && recent_auto && !in_cooldown(&st, now) {
-            if let Some(pname) = st.preferred.clone() {
-                if let Some(d) = probe_node_delay(paths, &pname) {
-                    if args.dry_run {
-                        log(paths, &format!("[dry-run] 偏好节点 {pname} 可用（{d} ms），将切回"), true);
-                    } else {
-                        let (good, out) = switch(paths, &pname);
-                        if good {
-                            st.last_switch_ts = now_secs();
-                            save_state(paths, &st);
-                            log(paths, &format!("已自动切回偏好节点 {pname}（{d} ms）"), true);
-                        } else {
-                            log(paths, &format!("切回偏好 {pname} 失败：{out}"), true);
-                        }
-                    }
-                }
+        let action = handle_healthy_state(
+            &mut st,
+            active.as_deref(),
+            pref_valid,
+            now,
+            args.dry_run,
+            |name| probe_node_delay(paths, name),
+            |name| switch(paths, name),
+        );
+        match action {
+            HealthyAction::SwitchedBack { node, delay } => {
+                log(paths, &format!("已自动切回偏好节点 {node}（{delay} ms）"), true);
             }
-        } else if !pref_valid || (!recent_auto && st.preferred.as_deref() != active.as_deref()) {
-            st.preferred = active.clone();
-            save_state(paths, &st);
+            HealthyAction::SwitchBackFailed { node, error } => {
+                log(paths, &format!("切回偏好 {node} 失败：{error}"), true);
+            }
+            HealthyAction::DryRunSwitchBack { node, delay } => {
+                log(paths, &format!("[dry-run] 偏好节点 {node} 可用（{delay} ms），将切回"), true);
+            }
+            HealthyAction::PreferredUnavailable(node) => {
+                log(paths, &format!("偏好节点 {node} 仍不可用，继续使用当前节点"), true);
+            }
+            HealthyAction::KeptBackup => {
+                log(paths, "偏好节点不在节点列表中，继续使用当前节点", true);
+            }
+            HealthyAction::SkippedCooldown(node) => {
+                log(paths, &format!("距上次切换不足冷却时间，暂不切回偏好 {node}"), true);
+            }
+            HealthyAction::LearnedPreferred(_)
+            | HealthyAction::ClearedPending
+            | HealthyAction::Noop => {}
         }
 
-        save_state(paths, &st);
         log(paths, &format!("当前节点 {active_display} 正常（{target}）"), true);
-        update_due_subs(paths, args.quiet);
+        if !args.dry_run {
+            save_state(paths, &st);
+            update_due_subs(paths, args.quiet);
+        }
         return 0;
     }
 
@@ -708,11 +817,15 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
     log(paths, &format!("当前节点 {active_display} 首次探测失败，开始复核…"), true);
     if !confirm_failure(paths) {
         log(paths, "复核期间恢复，判定为瞬时抖动，不切换", true);
-        save_state(paths, &st);
-        update_due_subs(paths, args.quiet);
+        if !args.dry_run {
+            save_state(paths, &st);
+            update_due_subs(paths, args.quiet);
+        }
         return 0;
     }
-    save_state(paths, &st);
+    if !args.dry_run {
+        save_state(paths, &st);
+    }
 
     if in_cooldown(&st, now) {
         log(paths, "距上次切换不足冷却时间，跳过本次故障切换", true);
@@ -752,8 +865,7 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
         sleep_millis(600);
         let (alive, _) = health_with(paths, 1, 6);
         if alive {
-            st.preferred = pref_before.clone();
-            st.last_switch_ts = now_secs();
+            mark_auto_switch(&mut st, pref_before.clone(), Some(name.as_str()), now_secs());
             save_state(paths, &st);
             log(paths, &format!("{active_display} 故障 → 已静默切到 {name}"), true);
             return 0;
@@ -765,8 +877,7 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
     if let Some(active_name) = active.as_deref().filter(|s| !s.is_empty()) {
         let (good, _) = switch(paths, active_name);
         if good {
-            st.preferred = pref_before;
-            st.last_switch_ts = now_secs();
+            mark_auto_switch(&mut st, pref_before, Some(active_name), now_secs());
             save_state(paths, &st);
         }
     }
@@ -781,6 +892,7 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::RefCell;
     use std::sync::{Arc, Mutex};
     use tempfile::TempDir;
 
@@ -1029,10 +1141,12 @@ mod tests {
         let st = AutopilotState {
             preferred: Some("vps-hy2".into()),
             last_switch_ts: now - 10.0,
+            pending_switch_back: true,
         };
         save_state(&paths, &st);
         let loaded = load_state(&paths);
         assert_eq!(loaded.preferred.as_deref(), Some("vps-hy2"));
+        assert!(loaded.pending_switch_back);
         assert!(in_cooldown(&loaded, now));
         assert!(!in_cooldown(&loaded, now + SWITCH_COOLDOWN_SECS as f64 + 1.0));
     }
@@ -1046,12 +1160,379 @@ mod tests {
             &AutopilotState {
                 preferred: Some("old".into()),
                 last_switch_ts: now - 5.0,
+                pending_switch_back: true,
             },
         );
         record_manual_preference(&paths, "manual");
         let loaded = load_state(&paths);
         assert_eq!(loaded.preferred.as_deref(), Some("manual"));
         assert_eq!(loaded.last_switch_ts, 0.0);
+        assert!(!loaded.pending_switch_back);
         assert!(!in_cooldown(&loaded, now));
+    }
+
+    #[test]
+    fn load_state_accepts_legacy_json_without_pending_field() {
+        let (_td, paths) = setup();
+        // 旧版 autopilot.json 没有 pending_switch_back 字段，必须安全加载为 false。
+        fs::write(
+            state_path(&paths),
+            r#"{"preferred":"vps-hy2","last_switch_ts":1234.5}"#,
+        )
+        .unwrap();
+        let loaded = load_state(&paths);
+        assert_eq!(loaded.preferred.as_deref(), Some("vps-hy2"));
+        assert_eq!(loaded.last_switch_ts, 1234.5);
+        assert!(!loaded.pending_switch_back);
+    }
+
+    #[test]
+    fn mark_auto_switch_preserves_preferred_and_tracks_pending() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState::default();
+        mark_auto_switch(&mut st, Some("pref".into()), Some("backup"), t0);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert_eq!(st.last_switch_ts, t0);
+        assert!(st.pending_switch_back);
+
+        // 自动切换后已落在偏好节点本身，无需待切回。
+        let mut st = AutopilotState::default();
+        mark_auto_switch(&mut st, Some("pref".into()), Some("pref"), t0);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert!(!st.pending_switch_back);
+    }
+
+    #[test]
+    fn auto_failover_switches_back_after_long_delay_and_does_not_loop() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        let called = RefCell::new(Vec::new());
+        let now = t0 + 7200.0; // 默认 2 小时巡检周期
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            now,
+            false,
+            |name| {
+                assert_eq!(name, "pref");
+                Some(42)
+            },
+            |name| {
+                called.borrow_mut().push(name.to_string());
+                (true, String::new())
+            },
+        );
+        assert_eq!(
+            action,
+            HealthyAction::SwitchedBack {
+                node: "pref".into(),
+                delay: 42
+            }
+        );
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert!(!st.pending_switch_back);
+        assert_eq!(st.last_switch_ts, now);
+        assert_eq!(*called.borrow(), vec!["pref".to_string()]);
+
+        // 切回后的后续巡检不再探测/切换，不产生切回循环。
+        let action = handle_healthy_state(
+            &mut st,
+            Some("pref"),
+            true,
+            now + 86_400.0,
+            false,
+            |_| panic!("已回到偏好节点，不应再探测偏好"),
+            |_| panic!("已回到偏好节点，不应再切换"),
+        );
+        assert_eq!(action, HealthyAction::Noop);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert!(!st.pending_switch_back);
+        assert_eq!(st.last_switch_ts, now);
+
+        // 即使距离自动切换已过数天，待切回仍会在下一次健康巡检切回。
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            t0 + 5.0 * 86_400.0,
+            false,
+            |_| Some(10),
+            |_| (true, String::new()),
+        );
+        assert_eq!(
+            action,
+            HealthyAction::SwitchedBack {
+                node: "pref".into(),
+                delay: 10
+            }
+        );
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert!(!st.pending_switch_back);
+    }
+
+    #[test]
+    fn auto_failover_keeps_backup_when_preferred_unavailable_or_missing() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        // 偏好节点仍在列表但探测不通：保持备用节点与原偏好，待切回标记保留。
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            t0 + 7200.0,
+            false,
+            |_| None,
+            |_| panic!("偏好不可用时不应切换"),
+        );
+        assert_eq!(action, HealthyAction::PreferredUnavailable("pref".into()));
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert_eq!(st.last_switch_ts, t0);
+        assert!(st.pending_switch_back);
+
+        // 偏好节点不在节点列表：同样保持备用节点与原偏好，不覆盖 preferred。
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            false,
+            t0 + 7200.0,
+            false,
+            |_| panic!("偏好不在列表时不应探测"),
+            |_| panic!("偏好不在列表时不应切换"),
+        );
+        assert_eq!(action, HealthyAction::KeptBackup);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert_eq!(st.last_switch_ts, t0);
+        assert!(st.pending_switch_back);
+    }
+
+    #[test]
+    fn switch_back_failure_preserves_pending_and_last_switch_ts() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        let probes = RefCell::new(0);
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            t0 + 7200.0,
+            false,
+            |name| {
+                assert_eq!(name, "pref");
+                *probes.borrow_mut() += 1;
+                Some(33)
+            },
+            |name| {
+                assert_eq!(name, "pref");
+                (false, "switch boom".into())
+            },
+        );
+        assert_eq!(
+            action,
+            HealthyAction::SwitchBackFailed {
+                node: "pref".into(),
+                error: "switch boom".into()
+            }
+        );
+        assert_eq!(*probes.borrow(), 1);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert_eq!(st.last_switch_ts, t0);
+        assert!(st.pending_switch_back);
+    }
+
+    #[test]
+    fn manual_switch_is_not_reverted_by_old_preference() {
+        let (_td, paths) = setup();
+        let t0 = now_secs();
+        // 模拟自动故障切换后的待切回状态：旧偏好 pref，当前在 backup。
+        save_state(
+            &paths,
+            &AutopilotState {
+                preferred: Some("pref".into()),
+                last_switch_ts: t0,
+                pending_switch_back: true,
+            },
+        );
+        // 用户手动切到 manual 节点：偏好更新、待切回清除、自动切换时间戳清零。
+        record_manual_preference(&paths, "manual");
+        let mut st = load_state(&paths);
+        assert_eq!(st.preferred.as_deref(), Some("manual"));
+        assert_eq!(st.last_switch_ts, 0.0);
+        assert!(!st.pending_switch_back);
+
+        // 之后的健康巡检不会切回旧偏好 pref，preferred 保持手动选择。
+        let action = handle_healthy_state(
+            &mut st,
+            Some("manual"),
+            true,
+            t0 + 7200.0,
+            false,
+            |name| panic!("手动切换后不应探测旧偏好 {name}"),
+            |name| panic!("手动切换后不应切回旧偏好 {name}"),
+        );
+        assert_eq!(action, HealthyAction::Noop);
+        assert_eq!(st.preferred.as_deref(), Some("manual"));
+        assert_eq!(st.last_switch_ts, 0.0);
+        assert!(!st.pending_switch_back);
+    }
+
+    #[test]
+    fn dry_run_and_cooldown_preserve_pending_switch_back() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        // 冷却期内不切回，状态不变。
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            t0 + 30.0,
+            false,
+            |_| panic!("冷却期内不应探测"),
+            |_| panic!("冷却期内不应切换"),
+        );
+        assert_eq!(action, HealthyAction::SkippedCooldown("pref".into()));
+        assert!(st.pending_switch_back);
+        assert_eq!(st.last_switch_ts, t0);
+
+        // dry-run 只报告将切回，不真正切换、不改状态。
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            t0 + 7200.0,
+            true,
+            |_| Some(25),
+            |_| panic!("dry-run 不应真正切换"),
+        );
+        assert_eq!(
+            action,
+            HealthyAction::DryRunSwitchBack {
+                node: "pref".into(),
+                delay: 25
+            }
+        );
+        assert!(st.pending_switch_back);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert_eq!(st.last_switch_ts, t0);
+    }
+
+    #[test]
+    fn healthy_check_learns_new_active_without_pending_switch_back() {
+        let t0 = 1_800_000_000.0_f64;
+        // 用户经 up --node / apply --node 换节点：无待切回标记时学习新偏好。
+        let mut st = AutopilotState {
+            preferred: Some("old".into()),
+            last_switch_ts: 0.0,
+            pending_switch_back: false,
+        };
+        let action = handle_healthy_state(
+            &mut st,
+            Some("new"),
+            true,
+            t0,
+            false,
+            |_| panic!("学习偏好时不应探测"),
+            |_| panic!("学习偏好时不应切换"),
+        );
+        assert_eq!(action, HealthyAction::LearnedPreferred("new".into()));
+        assert_eq!(st.preferred.as_deref(), Some("new"));
+        assert!(!st.pending_switch_back);
+
+        // 已有待切回标记但当前已在偏好节点：清理标记，不再切换。
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        let action = handle_healthy_state(
+            &mut st,
+            Some("pref"),
+            true,
+            t0 + 7200.0,
+            false,
+            |_| panic!("已在偏好节点，不应探测"),
+            |_| panic!("已在偏好节点，不应切换"),
+        );
+        assert_eq!(action, HealthyAction::ClearedPending);
+        assert!(!st.pending_switch_back);
+    }
+
+    #[test]
+    fn healthy_check_without_pending_learns_active_when_preferred_invalid() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("removed".into()),
+            last_switch_ts: t0,
+            pending_switch_back: false,
+        };
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            false,
+            t0 + 7200.0,
+            false,
+            |_| panic!("无待切回且偏好失效时不应探测"),
+            |_| panic!("无待切回且偏好失效时不应切换"),
+        );
+        assert_eq!(action, HealthyAction::LearnedPreferred("backup".into()));
+        assert_eq!(st.preferred.as_deref(), Some("backup"));
+        assert!(!st.pending_switch_back);
+        assert_eq!(st.last_switch_ts, t0);
+    }
+
+    #[test]
+    fn confirm_failure_requires_all_three_rounds_to_fail() {
+        let mut probe_calls = 0;
+        let mut sleeps = 0;
+        let failed = confirm_failure_with(
+            || {
+                probe_calls += 1;
+                false
+            },
+            || sleeps += 1,
+        );
+        assert!(failed);
+        assert_eq!(probe_calls, CONFIRM_FAIL_ROUNDS);
+        assert_eq!(sleeps, CONFIRM_FAIL_ROUNDS - 1);
+    }
+
+    #[test]
+    fn confirm_failure_returns_false_when_any_round_succeeds() {
+        for success_round in 0..CONFIRM_FAIL_ROUNDS {
+            let mut round = 0;
+            let mut sleeps = 0;
+            let failed = confirm_failure_with(
+                || {
+                    let ok = round == success_round;
+                    round += 1;
+                    ok
+                },
+                || sleeps += 1,
+            );
+            assert!(!failed, "第 {} 轮成功应判瞬时抖动", success_round + 1);
+            assert_eq!(round, success_round + 1);
+            assert_eq!(sleeps, success_round);
+        }
     }
 }

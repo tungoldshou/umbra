@@ -108,7 +108,7 @@ sudo ./umbra helper uninstall
 - 配置入口：**设置 → AI 助手与 MCP**。协议可选 `OpenAI 兼容` / `Anthropic` / `Ollama`，填写接口地址、模型与 API Key（仅存本地 `nodes.json` 的 `client.ai`，`0600`；Key 只显示掩码、不回显明文，留空保存表示不修改，Ollama 可留空）。
 - 「复制 MCP 配置」复制 `{"mcpServers":{"umbra":{"command":"<root>/umbra","args":["mcp"]}}}`，可粘贴到 Claude Code / Cursor 等 MCP 配置中。
 
-## 权限三档
+## 权限四档
 
 | 档位 | 例子 | 实现 |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ sudo ./umbra helper uninstall
 - `runtime/stats.json`：5 分钟采样、保留 24 小时（累计字节，图表用相邻差分算速率）
 - `runtime/sing-box.log`：内核日志（带 ANSI 色码，Rust 侧解析）
 - `runtime/wake.json`：上次唤醒自愈的记录（睡眠时长、跳过原因、压缩字节数），节流与提示用
-- `umbra --json` 子命令：status / list / test / stats / explain / doctor / route / update / switch / process / apply / ask / advise / ai-config
+- `umbra <子命令> --json`（没有全局 `--json`）：status / list / apply / reload / switch / mode / test / doctor / rules / stats / allow / deny / route / process / explain / check-ai / advise / ask / ai-config / log-trim / wake / backup / restore / snapshot / update / helper / monitor-vps
 
 ## 设置
 

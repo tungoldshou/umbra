@@ -51,7 +51,9 @@ umbra apply             # 应用配置：能热的真热（名单/规则集/切�
 
 1. 登录时 `com.zc.umbra.repair`（`RunAtLoad`）自动检查：TUN 没跑就把 DNS 还原成系统默认
    → 机器至少能正常上网；
-2. 看门狗 2 小时内也会做同样的事，并弹窗提示手动执行 `sudo umbra up --tun`；
+2. 看门狗每 2 小时巡检时发现内核没跑也会先自动尝试拉起（TUN 优先走特权助手，失败退
+   `sudo -n umbra up --tun`）；仍失败时 TUN 下会 `umbra dns off` 还原系统 DNS，并弹窗提示
+   「自动拉起失败，请点击菜单栏图标重试或重启 App」；
 3. 想恢复代理：`sudo umbra up --tun`。
 
 **不会**出现"重启后整机无法解析域名"的黑屏状态——这正是 `repair` 存在的理由。
@@ -200,7 +202,7 @@ v6 路由，放后面的话，CN 站的 AAAA 会先命中 `geoip-cn → direct`�
 
 ```sh
 cargo test --workspace        # Rust workspace 回归测试
-bash -n install.sh get.sh build-release.sh launchd/install.sh systemd/install.sh
+bash -n install.sh get.sh build-release.sh migrate-to-umbra.sh launchd/install.sh systemd/install.sh
 plutil -lint launchd/*.plist
 ```
 

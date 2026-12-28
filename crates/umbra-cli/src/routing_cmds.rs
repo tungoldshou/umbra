@@ -205,7 +205,7 @@ fn route_kind_keys(kind: &str) -> Vec<&'static str> {
         "proxy" => vec!["proxy_domains"],
         "direct" => vec!["direct_domains"],
         "ai" => vec!["ai_domains"],
-        _ => vec!["proxy_domains", "direct_domains"],
+        _ => vec!["proxy_domains", "direct_domains", "ai_domains"],
     }
 }
 
@@ -286,11 +286,7 @@ pub fn cmd_route(paths: &Paths, args: &RouteArgs) -> i32 {
             .map(|d| routing::norm_domain(d))
             .filter(|d| !d.is_empty())
             .collect();
-        let rm_keys: Vec<&str> = if kind != "all" {
-            route_kind_keys(kind)
-        } else {
-            vec!["proxy_domains", "direct_domains", "ai_domains"]
-        };
+        let rm_keys = route_kind_keys(kind);
         let mut removed: Vec<String> = Vec::new();
         for key in &rm_keys {
             let old = client_list(&cfg, key);
