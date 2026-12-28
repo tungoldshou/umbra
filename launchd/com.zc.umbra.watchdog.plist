@@ -20,7 +20,7 @@
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>
-    <integer>60</integer>
+    <integer>7200</integer>
     <key>ThrottleInterval</key>
     <integer>30</integer>
     <key>StandardOutPath</key>

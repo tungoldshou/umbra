@@ -89,7 +89,7 @@ if grep -q '"type": "tun"' "$ROOT/runtime/config.json" 2>/dev/null; then
     local $/; my $r = <$s>;
     print $r // "";
     exit(($r // "") =~ /"ok":true/ ? 0 : 1);
-  ' /var/run/umbra-helper.sock "$CMD" || say "! 内核重启失败，watchdog 会在 60 秒内重试"
+  ' /var/run/umbra-helper.sock "$CMD" || say "! 内核重启失败，watchdog 会在下次巡检时尝试拉起（每 2 小时）"
 fi
 
 say

@@ -28,7 +28,7 @@ bash install.sh                    # 默认装到 ~/.umbra
 bash install.sh --system           # 系统级：/opt/umbra + /usr/local/bin（需 root）
 bash install.sh --dry-run          # 只看会做什么，不写文件
 bash install.sh --rollback         # 回滚到上一份快照
-bash install.sh --uninstall        # 卸载（不动 nodes.json / .snapshots/）
+bash install.sh --uninstall        # 卸载：先备份 nodes.json/subs.json/MANIFEST.json/VERSION 到 ~/.umbra-uninstalled-<时间戳>，再删安装目录（含 .snapshots/，快照不备份）
 ```
 
 `install.sh` 会自动检测 OS/架构/init 系统（launchd / systemd）/依赖，
@@ -76,17 +76,40 @@ cargo test --workspace                 # 运行 Rust workspace 测试
 ## DNS 分流与广告拦截
 
 DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理），国内域名走国内 DoH（阿里），
-`proxy_domains` / `direct_domains` 显式名单最优先。默认同时拦截广告/追踪域名
+`proxy_domains` / `direct_domains` / AI 专用域名（`ai_domains`）显式名单最优先，
+私有/局域网域名（`geosite-private`）与 Apple/iCloud 国内 CDN 直连。默认同时拦截广告/追踪域名
 （`geosite-category-ads-all`：DNS 回 NXDOMAIN + 路由 reject）。
 
 - 开关：`nodes.json` → `client.ad_block`（默认 `true`）
 - 局域网共享：默认只监听 `127.0.0.1`（`client.listen` 仅保留回环地址）；需要让同局域网设备使用代理时，
   在 `nodes.json` 的 `client` 里设 `"allow_lan": true`（改为监听 `0.0.0.0`，无鉴权，只在可信网络开启）
-- 误杀放行 / 强制分流：`./umbra allow <域名>`（走代理）、`./umbra deny <域名>`（直连）
-- 生效：**自动热生效，不用重启内核、不需要 root**（名单落在运行时规则集文件，内核 fswatch 换载）；
-  直接改 `nodes.json` 的 `client.direct_domains` / `client.proxy_domains` 后跑一次 `./umbra apply` 等价
+- 误杀放行 / 强制分流：`./umbra allow <域名>`（走代理）、`./umbra allow --ai <域名>`（走 AI 专用分组）、
+  `./umbra deny <域名>`（直连）
+- 生效：**自动热生效，不用重启内核、不需要 root**（名单落在运行时规则集文件 `pc-proxy-domains` /
+  `pc-direct-domains` / `pc-ai-domains` / `pc-proxy-processes` / `pc-direct-processes`，内核 fswatch 换载）；
+  直接改 `nodes.json` 的 `client.direct_domains` / `client.proxy_domains` / `client.ai_domains` /
+  `client.proxy_processes` / `client.direct_processes` 后跑一次 `./umbra apply` 等价
 - 规则集刷新：`./umbra rules update`（上游 2026-10 起 `.srs` 直链下架，自动回退到 `geosite.db` 导出；导出的 ads 列表比 `setup` 自带的 v2rayN 版窄，体积骤降时会提示）
 - 细节与坑：[TUN.md](TUN.md) 的「广告拦截」「DNS 分流」两节
+
+### AI 专用分流、按进程分流与 Clash 模式
+
+- **AI 专用分流组**：`client.ai_group`（默认 `true`）开启独立 `ai` 策略组，`client.ai_domains`
+  默认内置 OpenAI / Anthropic / Gemini / Grok / Cursor 等常见 AI 域名；命中域名路由走 `ai` 出站、
+  DNS 走远程 DoH，与强制代理 / 直连名单互斥。`umbra allow --ai <域名>` 加入、`umbra route --kind ai`
+  查看 / 清理；`umbra switch --group ai <proxy|auto|节点名>` 设置 `client.ai_node`（可绑独立纯净节点
+  防风控，`proxy` 跟随主出口，`auto` 自动择优）
+- **按进程分流**：`client.proxy_processes` / `client.direct_processes` 按可执行文件名（如 `WeChat`、
+  `DingTalk`、`Cursor`）设直连 / 强制代理，用 `umbra process [list|allow|deny|rm|clear] [--kind proxy|direct|all]`
+  管理，热生效；**需要 TUN 模式**由内核识别进程，规则排在域名规则之前
+- **Clash 分流模式**：`umbra mode [rule|global|direct]` 查看 / 切换当前分流模式（不带参数读取当前值；
+  `global` 全局代理、`direct` 全部直连，走 Clash API 实时生效）
+- **DNS 顺序**：Clash Direct/Global 模式 → `proxy_domains` → `direct_domains` → AI 域名
+  （`pc-ai-domains` → 远程 DoH）→ 广告 NXDOMAIN → `geosite-private` 直连 → `geosite-gfw` 远程 →
+  Apple CN 例外 / 国内直连 → `geosite-cn` 直连 → 默认 remote
+- **路由顺序**：局域网与节点自身直连 → Clash Direct → STUN/IPv6 reject → Clash Global →
+  进程名单（代理 / 直连）→ 显式域名名单（`proxy_domains` / `direct_domains`）→ AI 专用（`ai_domains` → `ai` 出站）→
+  广告 reject → `block_quic` reject → `geosite-gfw` → Apple CN → `geosite-cn` / `geoip-cn` → 默认出口
 
 ## 常用命令
 
@@ -97,8 +120,9 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `umbra list / show <node>` | 节点列表 / 详情（脱敏） |
 | `umbra up [--node us] [--tun]` | 启动；默认开系统代理，`--tun` 为全局接管 |
 | `umbra down / restart` | 停止 / 重启（重启 TUN 需要 root；`restart --no-tun` 退出 TUN 回到系统代理模式） |
-| `umbra apply [-r]` | **应用配置**：能热的真热（运行时规则集 / 切节点，内核不重启），必须重启的先校验新配置再最短空窗重启，起不来自动回滚；`-r/--restart` 允许重启，`--dry-run` 只看不改。退出码 `0` 全生效 / `3` 热已生效或 dry-run 检出待重启 / `1` 零停机失败（什么都没动） / `4` 重启失败已回滚 / `5` 重启失败且内核已停（`reload` 是它的别名） |
-| `umbra switch <node>` | 热切换节点（不重启内核） |
+| `umbra apply [-r]` | **应用配置**：能热的真热（运行时规则集 / 切节点 / 切模式，内核不重启），必须重启的先校验新配置再最短空窗重启，起不来自动回滚；`-r/--restart` 允许重启，`--dry-run` 只看不改。退出码 `0` 全生效 / `3` 热已生效或 dry-run 检出待重启 / `1` 未发生重启且未完成全部应用（热路径可能已部分生效，以 `--json` 的 `applied`/`state` 为准） / `4` 重启失败已回滚 / `5` 重启失败且内核已停（`reload` 是它的别名） |
+| `umbra switch [--group proxy\|ai] <node>` | 热切换节点（不重启内核）；`--group ai` 写 `client.ai_node` 并切 `ai` 策略组 |
+| `umbra mode [rule\|global\|direct]` | 查看 / 切换 Clash 分流模式（不带参数读当前模式） |
 | `umbra test [node...]` | 延迟测试（走 clash API） |
 | `umbra speed [--parallel 4]` | 单连接 / 多并发下载测速 |
 | `umbra tune [node]` | 实测 hysteria2 的 up/down_mbps 最优值并写回 nodes.json |
@@ -108,8 +132,9 @@ DNS 按规则集分流：被墙域名走远程 DoH（Cloudflare，经代理）�
 | `umbra wake [--gap N]` | 睡眠唤醒：压日志（默认不动内核）；`--restart-if-unhealthy` 时先测延迟，确实不通才走预检重启（失败自动回滚） |
 | `umbra stats [--sample]` | 实时流量/活动连接 + 采样历史（launchd 每 5 分钟采一次） |
 | `umbra explain <域名>` | 解释域名会命中哪条规则、走代理还是直连（与真实配置同一份规则） |
-| `umbra allow / deny <域名>` | 一键让域名走代理 / 直连（两个名单互斥；**立刻热生效，不用重启内核也不需要 root**；`--restart` 才重启） |
-| `umbra route [list\|rm\|clear]` | 查看 / 清理显式分流名单 |
+| `umbra allow [--ai] / deny <域名>` | 一键让域名走代理 / AI 专用分组 / 直连（名单互斥；**立刻热生效，不用重启内核也不需要 root**；`--restart` 才重启） |
+| `umbra route [--kind proxy\|direct\|ai\|all] [list\|rm\|clear]` | 查看 / 清理显式分流名单（默认 `all`；清 AI 名单用 `--kind ai`，注意 `route clear --kind all` 当前只清 `proxy_domains` + `direct_domains`，不含 `ai_domains`） |
+| `umbra process [list\|allow\|deny\|rm\|clear] [--kind proxy\|direct\|all]` | 按进程名（可执行文件名）设直连 / 强制代理（互斥；热生效；需 TUN 识别进程） |
 | `umbra agent install` | 开机自启（与 `launchd/` 模板同一套机制；TUN 模式需 root，不会静默降级） |
 | `umbra rules update` | 更新 geosite/geoip/广告规则集（.srs 失效时回退 geo db 导出）；内核在跑时文件换掉即被 fswatch 换载，会报「已换载（没重启）」 |
 | `umbra dns state / on / off` | 系统 DNS 指向 TUN / 还原（TUN 排障用） |
@@ -134,10 +159,13 @@ sing-box **没有整体热重载**。`experimental/clashapi/configs.go` 里 `PUT
 
 **真热（内核 fswatch 监听本地规则集文件，改文件即换载）**
 
-- `proxy_domains` / `direct_domains` —— 落到 `runtime/rulesets/pc-proxy-domains.json`、
-  `pc-direct-domains.json`，route 与 DNS 规则只**引用**它们；名单增删永远不产生冷改动
+- `proxy_domains` / `direct_domains` / `ai_domains` / `proxy_processes` / `direct_processes` —— 落到
+  `runtime/rulesets/pc-proxy-domains.json`、`pc-direct-domains.json`、`pc-ai-domains.json`、
+  `pc-proxy-processes.json`、`pc-direct-processes.json`，route 与 DNS 规则只**引用**它们；
+  名单增删永远不产生冷改动
 - `umbra rules update` 换掉的 `.srs`（binary 规则集走同一条 `reloadFile` 路径）
-- 切节点（`PUT /proxies/proxy`，`umbra switch` 一直在用）
+- 切节点（`PUT /proxies/proxy`；AI 专用分组走 `umbra switch --group ai` → `PUT /proxies/ai`）
+  与分流模式切换（`umbra mode`，实时 PATCH Clash `/configs`）
 
 **必须重启（预检 → 最短空窗 → 健康检查 → 失败回滚）**
 
@@ -164,14 +192,15 @@ umbra apply --restart   # 允许重启：先 sing-box check 新配置 → 停 �
 `applied.json`、不碰 `config.json`**。`status` 与 `doctor` 都显示「有改动还没生效」和规则集漂移。
 
 退出码契约（脚本/App 只看它，不要解析文案）：`0` 全部生效；`3` 热的部分已生效，或 dry-run
-检出「有改动必须重启」；`1` 零停机失败（没校验过 / 没有 root / 内核拒收，什么都没动）；
+检出「有改动必须重启」；`1` 未发生重启且未完成全部应用（没校验过 / 没有 root / 内核拒收等；
+热路径可能已部分生效，以 `--json` 的 `applied`/`state` 为准）；
 `4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `umbra up`）。
 `reload --json` 保留向后兼容字段 `reloaded`（是否真的热生效或重启）与 `reason`（即 `state`），
 老客户端不用改也能读。
 
 ## Mac 客户端（Umbra.app）
 
-Tauri 2 + React 原生菜单栏客户端：概览、节点、连接、流量、规则、日志、设置，外加一个菜单栏面板；TUN 等特权操作通过一次性安装的 root 助手免密执行。
+Tauri 2 + React 原生菜单栏客户端：概览、节点、连接、流量、规则、日志、设置，外加一个菜单栏面板和 AI 助手（⌘K，自然语言排障与分流建议，支持 LLM 与 MCP 配置）；TUN 等特权操作通过一次性安装的 root 助手免密执行。
 
 ```bash
 cd macos
@@ -207,9 +236,10 @@ systemd/                Linux 守护任务模板（.service/.timer，__ROOT__ �
 install.sh              顶层安装器：检测 OS/架构/init/依赖，安装原生二进制、升级、回滚、卸载
 get.sh                  curl | bash 引导安装（UMBRA_BASE_URL 可换下载源）
 build-release.sh        打发布包：cargo build --release --bin umbra → tar.gz + .sha256 + latest.txt
+migrate-to-umbra.sh     一次性迁移脚本：把旧 proxyctl 安装与守护任务迁到 umbra（以登录用户运行，不要 sudo）
 monitor-vps.local.example.json  VPS 连接信息示例（真实值放 monitor-vps.local.json，不入库）
 monitor-vps.local.json  真实的 VPS 地址/SSH 端口/trafficStats secret（0600，不入库）
-tests/                  开发期回归测试（不随发布包分发；运行时不依赖 Python）
+tests/                  共享测试夹具（tests/fixtures/ 供各 crate 的 Rust 测试引用；测试代码在各 crate 内）
 TUN.md                  TUN / DNS 接管的设计与踩坑记录
 ```
 
@@ -225,10 +255,13 @@ TUN.md                  TUN / DNS 接管的设计与踩坑记录
 仓库搬家后重跑一次，不要手改 `~/Library` 里的副本。
 
 ```bash
-bash launchd/install.sh            # 安装 / 重装全部
+bash launchd/install.sh            # 安装 / 重装常驻维护任务（不含 autostart / helper）
 bash launchd/install.sh status    # 查看加载状态、路径是否匹配当前仓库
 bash launchd/install.sh uninstall # 全部卸载
 ```
+
+`launchd/install.sh` 安装 / 重装的常驻维护任务不含 `com.zc.umbra.autostart`（开机自启用
+`umbra agent install`）与 `com.zc.umbra.helper`（root LaunchDaemon，用 `sudo umbra helper install`）。
 
 | Label | 频率 | 作用 |
 | --- | --- | --- |
@@ -236,9 +269,11 @@ bash launchd/install.sh uninstall # 全部卸载
 | `com.zc.umbra.watchdog` | 每 2 小时 + 登录 | 当前节点挂了自动切换；全挂则告警 |
 | `com.zc.umbra.monitor` | 每小时 | VPS 流量/服务健康/线路延迟巡检 |
 | `com.zc.umbra.monitor-speed` | 每周一 05:10 | 额外做一次 10MB 测速（消耗流量） |
+| `com.zc.umbra.stats` | 每 5 分钟 | 采样流量与连接历史（`umbra stats --sample`） |
+| `com.zc.umbra.update` | 每日 | 自动检查并安装更新（`umbra update --auto`，失败自动回滚） |
 
 日志：`runtime/launchd-*.log`、`runtime/watchdog.log`、`runtime/monitor.log`；
-`repair` 的输出在 `/tmp/umbra-repair.log`。
+`stats` 采样输出在 `/tmp/umbra-stats.log`，`repair` 的输出在 `/tmp/umbra-repair.log`。
 
 ## 维护
 
@@ -247,7 +282,7 @@ bash launchd/install.sh uninstall # 全部卸载
 ./umbra tune                  # 换了线路/服务端后重测 hysteria2 带宽
 ./umbra sub update --all      # 订阅节点更新
 cargo test --workspace           # Rust workspace 测试
-bash -n install.sh get.sh build-release.sh launchd/install.sh systemd/install.sh
+bash -n install.sh get.sh build-release.sh migrate-to-umbra.sh launchd/install.sh systemd/install.sh
 plutil -lint launchd/*.plist     # macOS plist 模板语法检查
 ```
 
@@ -336,7 +371,8 @@ plutil -lint launchd/*.plist     # macOS plist 模板语法检查
 - **冷改动走预检重启**：先 `sing-box check`（不碰运行中的 config.json）→ 停 → 起 →
   `/version` + `/proxies` 复核 → 失败用 `runtime/rollback-config.json` 回滚并如实说「已回滚」。
   校验不过时内核一次都不停。
-- **退出码定死**：`0` 全部生效、`3` 热已生效或 dry-run 检出待重启、`1` 零停机失败（什么都没动）、
+- **退出码定死**：`0` 全部生效、`3` 热已生效或 dry-run 检出待重启、`1` 未发生重启且未完成全部应用
+  （热路径可能已部分生效，以 `--json` 的 `applied`/`state` 为准）、
   `4` 重启失败已回滚、`5` 重启失败且内核已停。脚本与 App 据此判断，不再靠人读文案。
 - **`wake` 诚实化**：删掉「热重载传输层」那条假路径（内核根本没有这个接口），改为默认只压日志，
   `--restart-if-unhealthy` 时先测延迟，失败后隔 2s 复测一次，两次都不通才预检重启；重启把内核

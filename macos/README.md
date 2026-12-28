@@ -14,7 +14,7 @@ umbra 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台。�
 │      │ invoke / event（仅本地 IPC，CSP 收紧）                               │
 │  Rust core                                                                │
 │      ├── nodes.json / runtime/config.json / runtime/api_secret（只读）      │
-│      ├── Clash API 127.0.0.1:10813（Bearer；/traffic SSE、/connections）    │
+│      ├── Clash API 127.0.0.1:10813（Bearer；/traffic、/connections）        │
 │      ├── power.rs：睡眠唤醒检测 → umbra wake（默认只压日志，不重启内核） │
 │      ├── umbra CLI（用户级：list / test / stats / explain / route …）    │
 │      └── Unix socket /var/run/umbra-helper.sock                        │
@@ -24,6 +24,8 @@ umbra 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台。�
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
+Clash API 的 `/traffic` 是逐行裸 JSON 流量流（每秒一行 `{"up":N,"down":N}`，非标准 SSE，没有 `data:` 前缀）；`/connections` 返回活动连接。
+
 为什么需要助手：TUN 模式必须 root 启动 sing-box，而普通用户进程无法提权。助手是 root LaunchDaemon，只暴露一个 socket，按 uid 白名单与命令白名单执行固定 argv，不拼接 shell。
 
 ## 目录
@@ -31,7 +33,7 @@ umbra 的原生 macOS 客户端：菜单栏常驻、深色优先的控制台。�
 ```
 macos/
 ├── src/                 React 前端（页面 / 组件 / store / backend 契约）
-├── src-tauri/           Rust 后端（命令、Clash API、SSE、托盘、日志）
+├── src-tauri/           Rust 后端（命令、Clash API、逐行 JSON 流量流、托盘、日志）
 ├── design/              DESIGN 预览、图标源文件、截图
 ├── scripts/             dev.sh / dev-mock.sh / build.sh / icons.sh
 ├── DESIGN.md            设计规范
@@ -97,12 +99,22 @@ sudo ./umbra helper uninstall
 
 助手安装到 `/Library/LaunchDaemons/com.zc.umbra.helper.plist`，socket 为 `/var/run/umbra-helper.sock`（0660 root:staff），只接受安装者 uid 与 root；审计日志 `/var/log/umbra-helper.log`（JSONL，2MB 轮转）。
 
+## AI 助手（⌘K）
+
+顶栏右侧的「AI 助手」按钮或 `⌘K` / `Ctrl+K` 打开模态框「AI 分流与排障助手」（Esc 关闭）：
+
+- 用自然语言排查分流与网络问题（示例：查某个域名走哪条规则、为什么打开网页很慢、把域名加入代理、切到全局模式）；回答里的「可执行建议」可一键热生效：加入强制代理 / 强制直连 / AI 专用分组、切换节点（proxy / ai）、切换分流模式。
+- 默认走本地引擎（`umbra ask` / `advise`）；在设置页配置 LLM 后启用「LLM 增强」，外部 LLM 不可用时自动回退本地引擎并在结果里提示原因。
+- 配置入口：**设置 → AI 助手与 MCP**。协议可选 `OpenAI 兼容` / `Anthropic` / `Ollama`，填写接口地址、模型与 API Key（仅存本地 `nodes.json` 的 `client.ai`，`0600`；Key 只显示掩码、不回显明文，留空保存表示不修改，Ollama 可留空）。
+- 「复制 MCP 配置」复制 `{"mcpServers":{"umbra":{"command":"<root>/umbra","args":["mcp"]}}}`，可粘贴到 Claude Code / Cursor 等 MCP 配置中。
+
 ## 权限三档
 
 | 档位 | 例子 | 实现 |
 | --- | --- | --- |
 | 只读 | 状态、连接、流量、日志 | 读 nodes.json / runtime、Clash API、日志文件 |
 | 用户级 | 切节点、启停节点、测速、规则增删、explain、更新检查 | 以当前用户跑 umbra 子进程 |
+| AI 助手 | 自然语言排障、分流建议、一键改名单 / 切节点 / 切模式 | 本地引擎走用户级 `umbra ask` / `advise`；配置 LLM 后由 CLI 请求外部接口 |
 | 特权 | 启停 TUN、DNS/系统代理、repair、doctor --fix | 助手 socket → root 跑 umbra |
 
 ## 数据来源
@@ -113,7 +125,7 @@ sudo ./umbra helper uninstall
 - `runtime/stats.json`：5 分钟采样、保留 24 小时（累计字节，图表用相邻差分算速率）
 - `runtime/sing-box.log`：内核日志（带 ANSI 色码，Rust 侧解析）
 - `runtime/wake.json`：上次唤醒自愈的记录（睡眠时长、跳过原因、压缩字节数），节流与提示用
-- `umbra --json` 子命令：status / list / test / stats / explain / doctor / route / update
+- `umbra --json` 子命令：status / list / test / stats / explain / doctor / route / update / switch / process / apply / ask / advise / ai-config
 
 ## 设置
 
@@ -122,14 +134,16 @@ sudo ./umbra helper uninstall
 ```json
 {
   "root": null,
-  "theme": "system",
-  "tray_title": false,
+  "theme": "dark",
+  "tray_title": true,
   "launch_at_login": false,
   "reduce_motion": false,
   "poll": { "snapshot": 3, "connections": 2, "logs": 500 }
 }
 ```
 （旧配置中若残留 `"python"` 字段会自动忽略，不影响加载。）
+
+设置页卡片包括「通用 / 连接 / 内核 / 特权助手 / AI 助手与 MCP / 数据与更新 / 关于」；其中 AI 接口配置不在 `settings.json`，保存在 `nodes.json` 的 `client.ai`（`0600`）。
 
 ## 测试
 
@@ -160,4 +174,4 @@ cd macos/src-tauri && cargo test
 
 单机单用户；中文 UI；不含订阅管理 / 导入 / 测速页（v1.1）；不公证、不分发、不做自动更新；不内嵌 sing-box。
 
-系统代理开关只读：TUN 模式下它本来就不该开（会绕开 TUN 的 DNS 劫持），v1 只展示 `sysproxy.en0` 状态。
+系统代理开关只读：TUN 模式下它本来就不该开（会绕开 TUN 的 DNS 劫持），设置页只读展示当前已开启系统代理的所有网络服务名（按服务名返回；没有则显示「全部关闭」）。
