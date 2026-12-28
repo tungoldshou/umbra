@@ -199,7 +199,7 @@ v1 的 20 / 26px 不再出现；任何「卡片套卡片」的圆角叠加都是
 |---|---|
 | 尺寸 / 最小 | 1160 × 760 / 960 × 640（`tauri.conf.json`） |
 | 标题栏 | `titleBarStyle: "Overlay"` + `hiddenTitle: true`；交通灯浮在 `(18,20)`，故顶栏左内边距 84 |
-| 顶栏 / 侧栏 | `--topbar-h` 46，`--bg` + 底部 1px `--line`，整条 `.drag`；`--sidebar-w` 208，`--bg-deep` + 右侧 1px 线，分组「监控 / 配置」，底部内核/助手状态 + 版本 |
+| 顶栏 / 侧栏 | `--topbar-h` 46，`--bg` + 底部 1px `--line`，整条 `.drag`；顶栏右侧含「AI 助手」按钮（Sparkles，`⌘K` / `Ctrl+K` 打开 AI 模态框）；`--sidebar-w` 208，`--bg-deep` + 右侧 1px 线，分组「监控 / 配置」，底部内核/助手状态 + 版本 |
 | 内容区 / 填满 | `.page` 纵向滚动、横向隐藏，`padding: 14px 20px 24px`；`.page-body.fill` + `.fill` + `.card.fill > .card-body` 让表格/图表吃掉剩余高度，不把空白留在底部 |
 
 ### 6.2 菜单栏面板 `panel`
@@ -272,11 +272,13 @@ v1 的 20 / 26px 不再出现；任何「卡片套卡片」的圆角叠加都是
 
 | 区 | 内容 |
 |---|---|
-| 页头 | desc `强制代理 4 · 强制直连 2 · 探测实时`；动作 **刷新** |
-| 探测卡 | 标题「域名分流探测」，`card-hd-action` 两个 chip（蓝：代理 n / 中性：直连 m）；工具条：输入（域名或 URL，Enter 即探测）+ **探测**（primary）；结果留最近 5 条，重复域名置顶 |
-| 探测表 | 34% / 50% / 16%：域名（mono）· 命中规则（`#index` + reason + 出站 mono；未命中「未命中 · 走默认策略」）· 结论 pill（`走代理` 蓝 / `直连` 中性 / `默认` 灰） |
-| 两列 | `.grid-2.fill`（内容高度，不硬撑窗口）：强制代理 / 强制直连；`card-hd-action` = 计数「N 个」+ `清空`（ghost sm → 确认 Modal）；body 顶部「输入 + 添加」，中间单行规则列表（域名 mono + hover 出现删除 IconButton），卡底一行 `.rule-note` 写该名单的真实行为（代理：远程 DNS + 与直连互斥；直连：排在规则集之前，可放行误杀） |
-| 判定顺序 | 底部「判定顺序」卡：四格（1 强制代理 → 2 强制直连 → 3 规则集与广告拦截 → 4 默认出口），静态说明「命中即停」，给页面收尾 |
+| 页头 | desc `强制代理 N · 强制直连 N · AI 专用 N · 进程 N`；动作 **更新规则集**（ghost sm）+ 刷新 IconButton |
+| 探测卡 | 标题「域名分流探测」，subtitle「同时展示 DNS 分流、解析 IP 与路由命中」，`card-hd-action` 三个 chip（代理 / 直连 / AI）；工具条：输入（域名或 URL，如 `https://api.openai.com/v1`，Enter 即探测）+ **探测**（primary）；结果留最近 5 条，重复域名置顶 |
+| 探测表 | 26% / 22% / 36% / 16%：域名（mono）· DNS / 解析（`server · 首个 IP`，title 给全部 IP 或原因）· 命中规则（`#index` + reason + `→ outbound`；未命中「未命中 · 走默认 final」）· 结论 pill（`已拦截` danger / `AI 分组` accent / `走代理` accent / `直连` 中性 / `默认代理` muted） |
+| AI 顾问卡 | 标题「AI 智能分流顾问」；subtitle 默认「分析当前活动连接与日志报错，发现误绕海外的国内/CDN 域名与 AI 服务」，分析后显示「已分析 N 条活动连接（M 条落入默认 final）」+ `· LLM 增强`（用 LLM 时）；动作「分析当前流量」+「LLM 深度分析」；诊断逐条 + 建议列表（域名 + confidence chip + `N 条连接` + reason + 操作按钮「加直连」/「加 AI 组」/「加代理」，采纳后变「已采纳」并禁用） |
+| 强制名单（两列） | `.grid-2.fill`：强制代理 / 强制直连；`card-hd-action` = 计数「N 个」+ `清空`（ghost sm → 确认 Modal）；body 顶部「输入 + 添加」，中间单行规则列表（`RuleCard`，域名 mono + hover 删除 IconButton），卡底 `.rule-note`（代理：命中优先代理 + 远程 DNS，与直连 / AI 互斥；直连：排在规则集之前，可放行广告误杀或国内 AI/业务域名） |
+| AI / 进程（两列） | `.grid-2.fill`：①「AI 专用分流」subtitle「可绑定独立纯净节点（防止 OpenAI / Claude 风控）」，action 为出口节点选择（`proxy` 跟随主出口 / `auto` 自动择优 / 节点名，变更即 `switch --group ai`）+ 清空（确认 Modal），输入（placeholder「例如 claude.ai / openai.com」）+ 添加，单行列表，note「走独立 ai 策略组并用远程 DoH 解析；与强制直连/代理互斥，热生效」；②「按进程分流」subtitle「输入可执行文件名（如 WeChat / DingTalk / Cursor），零重启热生效」，action 计数「N 个」，两段「直连进程（不走代理）」与「强制代理进程」（各 input +「加直连」/「加代理」+ 列表 `maxHeight 96`），note「按进程分流排在域名规则之前，需在 TUN 模式下由内核自动识别进程」 |
+| 判定顺序 | 底部「判定顺序」卡（subtitle「按从上到下匹配，命中即停」）：四格 1 局域网与节点自身 → 2 分流模式 & 进程 & 显式名单（Direct/Global 模式、进程名单、强制代理/直连/AI 专用名单，均支持热更新）→ 3 规则集与 Apple CN（广告拦截 → geosite-gfw → Apple/iCloud 国内 CDN → geosite-cn → geoip-cn）→ 4 默认出口 |
 
 ### 7.6 日志 `#/logs`
 
@@ -292,9 +294,12 @@ v1 的 20 / 26px 不再出现；任何「卡片套卡片」的圆角叠加都是
 | 区 | 内容 |
 |---|---|
 | 页头 | desc「外观、连接、内核与特权助手」；动作 重新读取（ghost） |
-| 布局 / 设置项 | `.grid-2`：左 `.stack`（通用 / 连接），右 `.stack`（内核 / 特权助手 / 数据与更新 / 关于）；设置项统一 `.field`（label 12.5 + hint 11.5 `--text-3`，右控件，行高 ≥34，`1px --line-soft` 分隔，末行无线） |
-| 长值行 | `.field-trail-long` + `.field-item`：DNS、系统代理服务名、安装目录、Python、Socket —— 右对齐、可换行、`overflow-wrap: anywhere` |
+| 布局 / 设置项 | `.grid-2`：左 `.stack`（通用 / 连接），右 `.stack`（内核 / 特权助手 / AI 助手与 MCP / 数据与更新 / 关于）；设置项统一 `.field`（label 12.5 + hint 11.5 `--text-3`，右控件，行高 ≥34，`1px --line-soft` 分隔，末行无线） |
+| AI 助手与 MCP | 卡标题「AI 助手与 MCP」，subtitle「不配置也可使用本地分流引擎；配置后开启 LLM 深度分析」；协议 Segmented（OpenAI 兼容 / Anthropic / Ollama）· 接口地址 · 模型 · API Key（仅存本地 `nodes.json` `0600`，已保存显示掩码、留空不改；Ollama 可留空）· 保存 AI 配置 + 复制 MCP 配置（`{"mcpServers":{"umbra":{"command":"<root>/umbra","args":["mcp"]}}}`） |
+| 长值行 | `.field-trail-long` + `.field-item`：DNS、系统代理服务名、安装目录、Socket、数据目录 —— 右对齐、可换行、`overflow-wrap: anywhere` |
 | 关于卡 | 24px 单色品牌图形 + 「Umbra」+ `v0.1.0 · 内核 x.y` + 一句本地优先说明 + 数据目录（mono）+ 退出（ghost） |
+
+TopBar 右侧「AI 助手」按钮与 `⌘K` / `Ctrl+K` 打开 `AiCopilotModal`（标题「AI 分流与排障助手」，`role="dialog"`、`aria-modal`、Esc 关闭）：显示「本地引擎」或「LLM 增强」chip、问题输入与示例、回答，以及可一键热生效的「可执行建议」（`allow` / `deny` / `ai_domain` / `switch` / `switch_ai` / `mode`）。
 
 保留全部原控件：主题 Segmented（深色/浅色/跟随系统）、减少动效、菜单栏速率、开机自启、重启内核、修复安装、体检并修复、助手安装/卸载、检查更新、日志目录、退出。**没有**渐变 logo，没有卡片内嵌卡片。
 

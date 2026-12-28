@@ -29,17 +29,21 @@ umbra apply             # 应用配置：能热的真热（名单/规则集/切�
 ```
 
 `umbra switch` / `umbra sub` 等热操作在 TUN 模式下**不会**重启内核（root 权限问题）。
-改完**分流名单**（`allow`/`deny`/`route`）想立刻生效，什么都不用做：名单藏在
-`runtime/rulesets/pc-*.json` 里，写盘就被内核的 fswatch 换载，TUN 模式下同样**不需要 sudo**。
+改完**分流名单**（`allow`/`deny`/`route`/`process`、`switch --group ai`）想立刻生效，什么都不用做：
+名单藏在 `runtime/rulesets/pc-*.json`（`pc-proxy-domains` / `pc-direct-domains` / `pc-ai-domains` /
+`pc-proxy-processes` / `pc-direct-processes`）里，写盘就被内核的 fswatch 换载，TUN 模式下同样**不需要 sudo**。
 手工编辑 nodes.json 的 `client` 段之后跑 `umbra apply`：能热的当场热，剩下的告诉你
-「必须重启」（退出码 3）；要**重建 utun**（改 TUN 地址/MTU/`tun.enabled`）就得
-`sudo umbra restart`（或 `sudo umbra apply --restart`）。`restart --tun` / `--no-tun`
+「必须重启」（退出码 3）；要**重建 utun**（改 `tun.enabled` / `dns_addr` / `block_ipv6`）就得
+`sudo umbra restart`（或 `sudo umbra apply --restart`）。TUN 地址 `172.19.0.1/30` 与 MTU `9000`
+写死在 `crates/umbra-core/src/render.rs`，`nodes.json` 里可配的只有 `tun.enabled` / `tun.dns_addr` /
+`tun.block_ipv6`，要改地址或 MTU 需要改代码并重新构建。`restart --tun` / `--no-tun`
 不是"绕过预检直接重启"：参数会合进内存里的配置，仍旧先 `sing-box check`、再最短空窗重启，
 失败自动回滚，并且 `--port` / `--api-port` / `--node` 也走同一条路径。
 
 `apply` / `restart` 的退出码是同一套契约：`0` 全部生效；`3` 热的部分已生效或 dry-run 检出
-待重启（`restart` 不会返回 3，它总是尝试重启）；`1` 零停机失败（校验没过 / 非 root / 内核拒收，
-什么都没动）；`4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `sudo umbra up`）。
+待重启（`restart` 不会返回 3，它总是尝试重启）；`1` 未发生重启且未完成全部应用（校验没过 /
+非 root / 内核拒收等；热路径可能已部分生效，以 `--json` 的 `applied`/`state` 为准）；
+`4` 重启失败但已回滚到旧配置；`5` 重启失败且内核当前已停（需要 `sudo umbra up`）。
 
 ## 重启之后
 
@@ -59,7 +63,7 @@ umbra apply             # 应用配置：能热的真热（名单/规则集/切�
 
 ## DNS 层屏蔽 AAAA（2026-10-22 18:20 加）
 
-```py
+```jsonc
 {"action": "predefined", "rcode": "NOERROR", "query_type": [28]}   # 28 = AAAA
 ```
 
@@ -97,21 +101,41 @@ TUN 里的 `ip_version: 6 → reject` 会把它打回，微信图片就加载失
 2. **国内站拿到海外 CDN 节点**。Cloudflare 给的 IP 离本机很远，直连过去反而慢：
    实测千川 7.6s、compass 6.8s。改用国内 DNS 后拿到本省电信节点，降到 0.2–0.4s。
 
-现在的 DNS 规则顺序（`render_dns()`）：
+现在的 DNS 规则顺序（`render_dns()`；更靠前还有节点域名 `bootstrap`、`hosts`、`query_type [64,65]`
+回 `NOTIMP`、TUN + `block_ipv6` 时 AAAA 回 `NOERROR` 空应答，以及 Clash `Direct` / `Global` 模式分支）：
 
-```py
-{"server": "remote", "domain": [...], "domain_suffix": [...]}   # proxy_domains 强制远程
-{"server": "direct", "domain": [...], "domain_suffix": [...]}   # direct_domains 强制国内
+```jsonc
+{"server": "remote", "domain": [...], "domain_suffix": [...]}   # proxy_domains 强制远程（pc-proxy-domains）
+{"server": "direct", "domain": [...], "domain_suffix": [...]}   # direct_domains 强制国内（pc-direct-domains）
+{"server": "remote", "rule_set": ["pc-ai-domains"]}             # AI 专用域名 → 远程 DNS
 {"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}  # 广告
+{"server": "direct", "rule_set": ["geosite-private"]}           # 私网/局域网域名 → 直连
 {"server": "remote", "rule_set": ["geosite-gfw"]}               # 被墙域名 → 远程 DNS
+{"server": "remote", "domain": [...], "domain_suffix": [...]}   # Apple 排除域名（apple_cn_direct 时）
+{"server": "direct", "domain": [...], "domain_suffix": [...]}   # Apple/iCloud 国内 CDN（apple_cn_direct 时）
 {"server": "direct", "rule_set": ["geosite-cn"]}                # 国内域名 → 国内 DNS
+```
+
+路由层（`build_rules()`）与之一致：
+
+```text
+1. 局域网与节点自身 → 直连：嗅探、mDNS/LLMNR、hijack-dns、私有 IP / geosite-private、
+   节点 IP 与域名、多播、国内 DNS IP / 域名
+2. 分流模式 & 进程 & 显式名单：Clash Direct → STUN reject → IPv6 reject → Clash Global →
+   proxy_processes → direct_processes（先于域名）→ proxy_domains → direct_domains →
+   ai_domains（outbound: ai）→ 广告 reject → block_quic reject
+3. 规则集与 Apple CN：geosite-gfw → Apple 排除域名（proxy）→ Apple/iCloud 国内 CDN（direct）
+   → geosite-cn → geoip-cn
+4. 默认出口：proxy
 ```
 
 `geosite-gfw` 必须排在 `geosite-cn` 之前：Google 系那 104 条域名同时被两个规则集收录，
 gfw 先判才能拿远程 DNS。路由层同理，`geosite-gfw → proxy` 也要排在 `geoip-cn`/`geosite-cn` 之前。
 
-显式名单（`proxy_domains`/`direct_domains`）一律排在规则集之前，广告拦截也排在显式名单之后：
-这样误杀时把域名加进名单就能放行。`direct_domains` 原先排在 gfw 之后，22:16 挪到 gfw 之前与路由层对齐；
+显式名单（`proxy_domains`/`direct_domains`）与 AI 组一律排在规则集之前，广告拦截也排在它们之后：
+这样误杀时把域名加进名单就能放行。AI 组（`ai_group`）在 DNS 层走远程 DoH、路由层走独立 `ai` 出站；
+按进程名单排在域名名单之前（需 TUN 由内核识别进程）。
+`direct_domains` 原先排在 gfw 之后，22:16 挪到 gfw 之前与路由层对齐；
 挪之前用临时内核实测现有 5 个域名（`opencode.ai`、`z.ai`、`zcode-ai.com`、`bigmodel.cn`、`chatglm.site`）
 都不在 gfw 列表里，解析结果不变。
 
@@ -125,10 +149,10 @@ gfw 优先后这批域名改走代理。实测都能连上（部分站点本身�
 
 `client.ad_block`（默认 `true`）开启后，`geosite-category-ads-all` 规则集同时挂到 DNS 和路由两层：
 
-```py
-# render_dns()：显式名单之后、geosite-gfw 之前
+```jsonc
+# render_dns()：显式名单与 AI 组之后、geosite-private/gfw 之前
 {"action": "predefined", "rcode": "NXDOMAIN", "rule_set": ["geosite-category-ads-all"]}
-# render_config() 路由：direct_domains 之后、block_quic 之前
+# render_config() 路由：进程与显式域名名单（含 AI 组）之后、block_quic 之前
 {"action": "reject", "rule_set": ["geosite-category-ads-all"]}
 ```
 
@@ -164,7 +188,7 @@ sudo ./umbra up --tun    # TUN 模式重启内核后才生效（会短暂断网�
 
 ## 为什么规则顺序不能乱
 
-```py
+```jsonc
 {"ip_version": 6, "action": "reject"}     # 必须在 geoip-cn / geosite-cn 之前
 ```
 
@@ -190,7 +214,7 @@ proxy_domains 走远程）、广告拦截（规则集加载、NXDOMAIN/reject �
 
 ## hijack-dns 只收 53 端口（2026-10-23 修）
 
-```py
+```jsonc
 {"network": ["udp"], "port": [5353, 5355], "outbound": "direct"}   # mDNS / LLMNR 先直连
 {"protocol": ["dns"], "port": [53], "action": "hijack-dns"}        # 只劫持真正的 DNS 端口
 ```
@@ -235,7 +259,7 @@ router: process DNS packet: unpack request: bad question name: dns: buffer size 
 
 ```sh
 sudo tcpdump -i utun9 -n -X 'udp port 5353'        # 看报文内容与来源端口
-# 或者临时把 runtime/config.json 的 log.level 改成 debug 后 restart
+# 或者临时把 nodes.json 的 client.log_level 改成 debug，再 umbra apply --restart（或 umbra restart）；排查完改回 warn
 ```
 
 ## 剩下那点 bad rdata 是会话级 sniff（2026-10-23 结案）
