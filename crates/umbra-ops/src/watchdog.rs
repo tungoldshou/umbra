@@ -530,9 +530,11 @@ enum HealthyAction {
 /// 当前节点健康时处理自动切回与偏好学习。
 ///
 /// * 自动故障切换留下待切回标记后，只要偏好节点恢复健康（无论过了多久、是否已超过冷却），
-///   下一次巡检就切回偏好并清除标记；偏好仍不可用或不在列表时保持备用节点与原偏好。
+///   下一次巡检就切回偏好并清除标记；待切回期间偏好仍不可用或不在列表时保持备用节点与原偏好，
+///   以便节点恢复（重新启用或改回原名）后继续切回。
 /// * 手动切换（`record_manual_preference`）会更新偏好并清除待切回标记，因此不会被旧偏好切回。
-/// * 无待切回标记且当前节点与偏好不同（如 `up --node` / `apply --node` 换节点）时学习新偏好。
+/// * 无待切回标记时延续基线行为：偏好为空、失效或与当前节点不同（如 `up --node` /
+///   `apply --node` 换节点）时把偏好学习为当前 active，避免永久保留已删除/禁用节点的失效偏好。
 fn handle_healthy_state(
     st: &mut AutopilotState,
     active: Option<&str>,
@@ -574,11 +576,12 @@ fn handle_healthy_state(
                 error: out,
             }
         }
-    } else if st.preferred.is_none() || (st.preferred.as_deref() != active && pref_valid) {
+    } else if !pref_valid || st.preferred.as_deref() != active {
         if let Some(a) = active {
             st.preferred = Some(a.to_string());
             HealthyAction::LearnedPreferred(a.to_string())
         } else {
+            st.preferred = None;
             HealthyAction::Noop
         }
     } else {
@@ -632,20 +635,23 @@ pub fn recovery_order(
 }
 
 /// 快速复核 3 轮（每轮间隔 2 秒）：3 轮全部失败才判定真故障，任一轮成功即判定为瞬时抖动。
-fn confirm_failure(paths: &Paths) -> bool {
+fn confirm_failure_with(mut probe: impl FnMut() -> bool, mut sleep: impl FnMut()) -> bool {
     let mut fails = 0;
     for i in 0..CONFIRM_FAIL_ROUNDS {
-        let (ok, _) = health_with(paths, 1, 6);
-        if !ok {
+        if !probe() {
             fails += 1;
         } else {
             return false;
         }
         if i + 1 < CONFIRM_FAIL_ROUNDS {
-            sleep_secs(2);
+            sleep();
         }
     }
     fails == CONFIRM_FAIL_ROUNDS
+}
+
+fn confirm_failure(paths: &Paths) -> bool {
+    confirm_failure_with(|| health_with(paths, 1, 6).0, || sleep_secs(2))
 }
 
 /// 拉起内核：非 TUN 走 `up`；TUN 优先 helperd（免密），再退 `sudo -n`。
@@ -777,7 +783,6 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
         );
         match action {
             HealthyAction::SwitchedBack { node, delay } => {
-                save_state(paths, &st);
                 log(paths, &format!("已自动切回偏好节点 {node}（{delay} ms）"), true);
             }
             HealthyAction::SwitchBackFailed { node, error } => {
@@ -800,9 +805,11 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
             | HealthyAction::Noop => {}
         }
 
-        save_state(paths, &st);
         log(paths, &format!("当前节点 {active_display} 正常（{target}）"), true);
-        update_due_subs(paths, args.quiet);
+        if !args.dry_run {
+            save_state(paths, &st);
+            update_due_subs(paths, args.quiet);
+        }
         return 0;
     }
 
@@ -810,11 +817,15 @@ pub fn cmd_watchdog(paths: &Paths, args: &WatchdogArgs) -> i32 {
     log(paths, &format!("当前节点 {active_display} 首次探测失败，开始复核…"), true);
     if !confirm_failure(paths) {
         log(paths, "复核期间恢复，判定为瞬时抖动，不切换", true);
-        save_state(paths, &st);
-        update_due_subs(paths, args.quiet);
+        if !args.dry_run {
+            save_state(paths, &st);
+            update_due_subs(paths, args.quiet);
+        }
         return 0;
     }
-    save_state(paths, &st);
+    if !args.dry_run {
+        save_state(paths, &st);
+    }
 
     if in_cooldown(&st, now) {
         log(paths, "距上次切换不足冷却时间，跳过本次故障切换", true);
@@ -1309,6 +1320,44 @@ mod tests {
     }
 
     #[test]
+    fn switch_back_failure_preserves_pending_and_last_switch_ts() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("pref".into()),
+            last_switch_ts: t0,
+            pending_switch_back: true,
+        };
+        let probes = RefCell::new(0);
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            true,
+            t0 + 7200.0,
+            false,
+            |name| {
+                assert_eq!(name, "pref");
+                *probes.borrow_mut() += 1;
+                Some(33)
+            },
+            |name| {
+                assert_eq!(name, "pref");
+                (false, "switch boom".into())
+            },
+        );
+        assert_eq!(
+            action,
+            HealthyAction::SwitchBackFailed {
+                node: "pref".into(),
+                error: "switch boom".into()
+            }
+        );
+        assert_eq!(*probes.borrow(), 1);
+        assert_eq!(st.preferred.as_deref(), Some("pref"));
+        assert_eq!(st.last_switch_ts, t0);
+        assert!(st.pending_switch_back);
+    }
+
+    #[test]
     fn manual_switch_is_not_reverted_by_old_preference() {
         let (_td, paths) = setup();
         let t0 = now_secs();
@@ -1427,5 +1476,63 @@ mod tests {
         );
         assert_eq!(action, HealthyAction::ClearedPending);
         assert!(!st.pending_switch_back);
+    }
+
+    #[test]
+    fn healthy_check_without_pending_learns_active_when_preferred_invalid() {
+        let t0 = 1_800_000_000.0_f64;
+        let mut st = AutopilotState {
+            preferred: Some("removed".into()),
+            last_switch_ts: t0,
+            pending_switch_back: false,
+        };
+        let action = handle_healthy_state(
+            &mut st,
+            Some("backup"),
+            false,
+            t0 + 7200.0,
+            false,
+            |_| panic!("无待切回且偏好失效时不应探测"),
+            |_| panic!("无待切回且偏好失效时不应切换"),
+        );
+        assert_eq!(action, HealthyAction::LearnedPreferred("backup".into()));
+        assert_eq!(st.preferred.as_deref(), Some("backup"));
+        assert!(!st.pending_switch_back);
+        assert_eq!(st.last_switch_ts, t0);
+    }
+
+    #[test]
+    fn confirm_failure_requires_all_three_rounds_to_fail() {
+        let mut probe_calls = 0;
+        let mut sleeps = 0;
+        let failed = confirm_failure_with(
+            || {
+                probe_calls += 1;
+                false
+            },
+            || sleeps += 1,
+        );
+        assert!(failed);
+        assert_eq!(probe_calls, CONFIRM_FAIL_ROUNDS);
+        assert_eq!(sleeps, CONFIRM_FAIL_ROUNDS - 1);
+    }
+
+    #[test]
+    fn confirm_failure_returns_false_when_any_round_succeeds() {
+        for success_round in 0..CONFIRM_FAIL_ROUNDS {
+            let mut round = 0;
+            let mut sleeps = 0;
+            let failed = confirm_failure_with(
+                || {
+                    let ok = round == success_round;
+                    round += 1;
+                    ok
+                },
+                || sleeps += 1,
+            );
+            assert!(!failed, "第 {} 轮成功应判瞬时抖动", success_round + 1);
+            assert_eq!(round, success_round + 1);
+            assert_eq!(sleeps, success_round);
+        }
     }
 }

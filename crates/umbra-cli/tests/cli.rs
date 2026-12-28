@@ -410,7 +410,10 @@ fn allow_deny_route_process_flow() {
     let cfg = read_nodes(sb.root());
     for key in ["proxy_domains", "direct_domains", "ai_domains"] {
         assert!(
-            cfg["client"][key].as_array().map(|a| a.is_empty()).unwrap_or(true),
+            cfg["client"][key]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true),
             "{key} 应已清空：{}",
             cfg["client"][key]
         );
